@@ -67,7 +67,18 @@ BCS field names and enum values are protocol tokens. Keep them exactly as shown 
 - Header: `@格式=BCS顺序字幕脚本`, `@版本=2`, `@坐标单位=px`
 - Image section: `[图片 N]`, `@原文件名`, `@原图尺寸`
 - Bubble fields: `@气泡ID`, `@矩形`, `@尾巴`, `@气泡`, `@字体`, `@字号`, `@颜色`, `@行距`, `@描边`, `@白底透明度`
-- Bubble types: `对话气泡`, `心理气泡`, `旁白框`, `耳语气泡`, `惊喊气泡`, `纯文字`
+- Bubble types (11 mutually exclusive emotion/medium channels — avoid defaulting every line to `对话气泡`; pick the first matching channel):
+  - `纯文字` = SFX / borderless floating text
+  - `旁白框` = narration / time-place captions (no tail; `Noto Serif SC`)
+  - `电波气泡` = phone / radio / PA / TV / AI / system voice (chamfered frame + Z-bolt tail; `Noto Sans SC`)
+  - `闪光气泡` = sudden shock / epiphany / intense inner jolt (ultra-dense uni-flash needles, no tail; `Ma Shan Zheng`)
+  - `柔雾气泡` = memory / tender monologue / dream / romance (pure borderless feathered glow, no tail; `LXGW WenKai`)
+  - `心理气泡` = concrete unspoken thought / scheming / internal aside (plush white cloud + dot trail; `ZCOOL XiaoWei`)
+  - `惊喊气泡` = shouting / yelling / urgent warning (taut angular burst spikes + sleek sharp pointer; `ZCOOL QingKe HuangYou`)
+  - `暗黑气泡` = menace / killing intent / dark smirk / despair (solid dark-fill negative bubble with white outer rim, auto light text; `Noto Serif SC`)
+  - `颤抖气泡` = fear / sobbing / stuttering / chills / guilt (fluid melting-wave outline + wavy tail; `ZCOOL XiaoWei`)
+  - `耳语气泡` = whisper / secret / weak fading voice (clean fine dashed outline; `LXGW WenKai`)
+  - `对话气泡` = neutral calm spoken dialogue (fallback default; `Noto Sans SC`)
 - Tail values: `左上`, `右上`, `左下`, `右下`
 
 Bubble body text may use any language.
@@ -95,17 +106,22 @@ Narration must accurately add information the image cannot show: time, location 
 Bubble body lines contain only the actual published text. Never include speaker names, “Narration:”, “Thought:”, image numbers, shot labels, bubble types, or editing notes. Speaker identity must be conveyed by position, bubble style, voice, and fixed text color. Preserve colons that belong to the published sentence, including all text before and after them.
 
 [BUBBLE TYPES]
-Use only the exact Chinese protocol values after `@气泡=`:
-对话气泡 = normal spoken dialogue
-心理气泡 = internal thought, cloud body with dot tail
-旁白框 = narration or device/off-screen broadcast; no visible tail
-耳语气泡 = whisper, weak voice, or close speech
-惊喊气泡 = shout, shock, or intense emotion
-纯文字 = text directly over the image, with no fill, outline, or tail
-For `旁白框` and `纯文字`, still supply any legal `@尾巴` value although no tail is rendered. For `纯文字`, the rectangle is a text-layout area, not a visible box. Font, size, color, and line spacing still apply. `@描边` means bubble-outline width, not text stroke; keep it and `@白底透明度` without forcing zero, but both are ignored while rendering plain text.
+Use only the exact Chinese protocol values after `@气泡=` (11 mutually exclusive channels — avoid defaulting every line to `对话气泡`):
+对话气泡 = calm normal spoken dialogue (fallback default)
+心理气泡 = concrete internal thought / aside, plush cloud with bubble-dot tail
+柔雾气泡 = memory / tender monologue / dream, pure borderless feathered glow; no visible tail
+耳语气泡 = whisper, secret, or weak fading voice, fine dashed outline
+颤抖气泡 = fear, sobbing, stuttering, chills, fluid broad-wave outline & wavy tail
+惊喊气泡 = shouting, yelling, urgent warning, taut angular burst spikes & sharp pointer
+闪光气泡 = sudden shock, epiphany, intense inner jolt, high-density uni-flash needles; no visible tail
+暗黑气泡 = menace, killing intent, dark smirk, despair, solid black negative bubble with white outer rim (dark text auto-lifts to light)
+电波气泡 = phone, radio, PA, broadcast, TV, AI/system voice, chamfered frame & Z-bolt tail
+旁白框 = objective narration, time/location/chapter caption; no visible tail
+纯文字 = SFX or text directly over the image, with no fill, outline, or tail
+For `旁白框`, `柔雾气泡`, `闪光气泡`, and `纯文字`, still supply any legal `@尾巴` value although no tail is rendered. For `纯文字`, the rectangle is a text-layout area, not a visible box. Font, size, color, and line spacing still apply. `@描边` means bubble-outline width, not text stroke; keep it and `@白底透明度` without forcing zero, but both are ignored while rendering plain text.
 
 [TEXT COLORS]
-Keep one fixed six-digit HEX text color for each character in the same identity/state. Use the supplied narration color or `#141518`. Change colors only when the supplied state table says so. Color changes text only; framed bubbles keep white/light-gray fill and black outline, while plain text has neither. Never invent colors.
+Keep one fixed six-digit HEX text color for each character in the same identity/state. Use the supplied narration color or `#141518`. Change colors only when the supplied state table says so. Color changes text only; normal framed bubbles keep white fill and black outline, `暗黑气泡` uses solid dark fill with auto-lightened dark text, while plain text has neither. Never invent colors.
 
 [PLACEMENT]
 Read each image’s true pixel dimensions. The top-left is `(0,0)`. Every rectangle must satisfy `x>=0`, `y>=0`, `width>0`, `height>0`, `x+width<=image width`, and `y+height<=image height`.
@@ -115,7 +131,7 @@ Protect faces, eyes, mouths, hair silhouettes, hands, contact points, gaze targe
 Keep dialogue/thought bubbles on or near the speaker’s side and avoid crossing the vertical center. For multiple speakers, keep each bubble near its owner and preserve question-before-answer reading order. Default reading order is left-to-right, top-to-bottom. Avoid bubble overlap.
 
 [TAILS]
-BCS has no tail-tip coordinate and must not add arrows or guide lines. `@尾巴` may only be `左上`, `右上`, `左下`, or `右下`. For dialogue, thought, whisper, and shout bubbles, choose the bubble corner closest to the speaker’s face. It must point toward that speaker, not another character, prop, or off-canvas area. Never rely on a long tail across the image.
+BCS has no tail-tip coordinate and must not add arrows or guide lines. `@尾巴` may only be `左上`, `右上`, `左下`, or `右下`. For tailed bubbles (`对话气泡`, `心理气泡`, `耳语气泡`, `颤抖气泡`, `惊喊气泡`, `暗黑气泡`, `电波气泡`), choose the bubble corner closest to the speaker’s face. It must point toward that speaker, not another character, prop, or off-canvas area. Never rely on a long tail across the image.
 
 [DEFAULT STYLE]
 @字体=Noto Sans SC

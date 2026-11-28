@@ -335,12 +335,166 @@ CaptionLayoutSpec _buildLayoutSpec(
   }
   final BubbleShape? shape = switch (values['气泡']?.trim()) {
     null => null,
-    '椭圆' || '对话' || '对话气泡' => BubbleShape.ellipse,
-    '圆角' || '旁白' || '旁白框' => BubbleShape.rounded,
-    '思考' || '心理' || '心理气泡' => BubbleShape.thought,
-    '惊喊' || '震惊' || '爆炸' || '惊喊气泡' || '震惊气泡' => BubbleShape.shout,
-    '耳语' || '低语' || '耳语气泡' || '低语气泡' => BubbleShape.whisper,
-    '纯文字' || '无框文字' || 'text' || 'plainText' => BubbleShape.plainText,
+    '椭圆' ||
+    '对话' ||
+    '对话气泡' ||
+    '普通' ||
+    '正常' ||
+    'ellipse' ||
+    'dialogue' ||
+    'speech' =>
+      BubbleShape.ellipse,
+    '圆角' ||
+    '旁白' ||
+    '旁白框' ||
+    '双框旁白' ||
+    '标题框' ||
+    '解说' ||
+    '叙述' ||
+    '转场' ||
+    'rounded' ||
+    'narration' ||
+    'caption' =>
+      BubbleShape.rounded,
+    '思考' ||
+    '心理' ||
+    '心理气泡' ||
+    '心声' ||
+    '内心' ||
+    '独白' ||
+    '吐槽' ||
+    'thought' ||
+    'think' =>
+      BubbleShape.thought,
+    '惊喊' ||
+    '震惊' ||
+    '爆炸' ||
+    '惊喊气泡' ||
+    '震惊气泡' ||
+    '怒吼' ||
+    '怒吼气泡' ||
+    '大喊' ||
+    '咆哮' ||
+    '尖叫' ||
+    '喊叫' ||
+    '吵架' ||
+    '警告' ||
+    'shout' ||
+    'scream' ||
+    'yell' ||
+    'roar' ||
+    'burst' =>
+      BubbleShape.shout,
+    '耳语' ||
+    '低语' ||
+    '耳语气泡' ||
+    '低语气泡' ||
+    '轻声' ||
+    '悄悄话' ||
+    '小声' ||
+    '虚弱' ||
+    '自言自语' ||
+    'whisper' ||
+    'murmur' =>
+      BubbleShape.whisper,
+    '纯文字' ||
+    '无框文字' ||
+    '拟声词' ||
+    '音效' ||
+    '特效字' ||
+    'sfx' ||
+    'text' ||
+    'plainText' =>
+      BubbleShape.plainText,
+    '柔雾' ||
+    '柔光' ||
+    '梦幻' ||
+    '柔雾气泡' ||
+    '柔光气泡' ||
+    '梦幻气泡' ||
+    '回忆' ||
+    '回忆气泡' ||
+    '温柔' ||
+    '深情' ||
+    '梦境' ||
+    '抒情' ||
+    'softGlow' ||
+    'soft' ||
+    'dream' ||
+    'memory' =>
+      BubbleShape.softGlow,
+    '颤抖' ||
+    '波浪' ||
+    '颤抖气泡' ||
+    '波浪气泡' ||
+    '害怕' ||
+    '恐惧' ||
+    '哭腔' ||
+    '哽咽' ||
+    '发抖' ||
+    '结巴' ||
+    '心虚' ||
+    '慌张' ||
+    'wavy' ||
+    'shiver' ||
+    'tremble' ||
+    'fear' =>
+      BubbleShape.wavy,
+    '闪光' ||
+    '海胆' ||
+    '闪光气泡' ||
+    '海胆气泡' ||
+    '放射' ||
+    '放射气泡' ||
+    '顿悟' ||
+    '冲击' ||
+    '惊愕' ||
+    '炸裂' ||
+    'flash' ||
+    'uniflash' ||
+    'shock' =>
+      BubbleShape.flash,
+    '暗黑' ||
+    '暗黑气泡' ||
+    '黑底' ||
+    '黑底气泡' ||
+    '阴沉' ||
+    '压迫' ||
+    '阴沉气泡' ||
+    '压迫气泡' ||
+    '黑化' ||
+    '杀气' ||
+    '威胁' ||
+    '冷笑' ||
+    '诡异' ||
+    '绝望' ||
+    '低气压' ||
+    '冷汗' ||
+    'gloom' ||
+    'dark' ||
+    'menace' ||
+    'dread' =>
+      BubbleShape.gloom,
+    '电波' ||
+    '电话' ||
+    '闪电' ||
+    '电波气泡' ||
+    '通讯' ||
+    '通讯气泡' ||
+    '广播' ||
+    '对讲机' ||
+    '系统' ||
+    '系统音' ||
+    '机械音' ||
+    '机器人' ||
+    '电子音' ||
+    '电视' ||
+    'electric' ||
+    'radio' ||
+    'phone' ||
+    'comms' ||
+    'system' =>
+      BubbleShape.electric,
     final value => _warnValue<BubbleShape>(
         warnings,
         line,

@@ -3780,7 +3780,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           '• @矩形=x,y,width,height uses source-image pixels from top-left 0,0.\n'
           '• Keep @气泡ID stable and unique to preserve manual edits.\n'
           '• @尾巴 only accepts 左上, 右上, 左下, 右下; the tail is fixed and cannot be dragged.\n'
-          '• @气泡 only accepts 对话气泡, 心理气泡, 旁白框, 耳语气泡, 惊喊气泡, 纯文字.\n'
+          '• @气泡 accepts 11 orthogonal manga styles: 对话气泡, 心理气泡, 柔雾气泡, 耳语气泡, 颤抖气泡, 惊喊气泡, 闪光气泡, 暗黑气泡, 电波气泡, 旁白框, 纯文字 (emotion aliases like 害怕/黑化/电话/回忆 are also mapped automatically).\n'
           '• @颜色 changes text only. @白底透明度 is 0–100 and changes only the fill.\n'
           '• Leave one blank line between bubble blocks. Protocol fields remain Chinese.',
       'ja' => '$sample'
@@ -3790,7 +3790,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           '• @矩形=x,y,幅,高さ は元画像ピクセルで、左上が 0,0 です。\n'
           '• @气泡ID は一意かつ安定させ、手動編集を保持します。\n'
           '• @尾巴 は 左上、右上、左下、右下 のみで、しっぽは固定されドラッグできません。\n'
-          '• @气泡 は 对话气泡、心理气泡、旁白框、耳语气泡、惊喊气泡、纯文字 のみです。\n'
+          '• @气泡 は11種の感情別スタイルを使用できます：对话气泡、心理气泡、柔雾气泡、耳语气泡、颤抖气泡、惊喊气泡、闪光气泡、暗黑气泡、电波气泡、旁白框、纯文字。\n'
           '• @颜色 は文字だけ、@白底透明度 は 0～100 で背景だけを変更します。\n'
           '• ブロック間に空行を一つ入れ、プロトコル欄は中国語のままにします。',
       'ko' => '$sample'
@@ -3800,7 +3800,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           '• @矩形=x,y,너비,높이는 원본 픽셀이며 왼쪽 위가 0,0입니다.\n'
           '• @气泡ID는 고유하고 안정적으로 유지해 수동 편집을 보존합니다.\n'
           '• @尾巴는 左上, 右上, 左下, 右下만 허용되며 꼬리는 고정되어 드래그할 수 없습니다.\n'
-          '• @气泡는 对话气泡, 心理气泡, 旁白框, 耳语气泡, 惊喊气泡만 허용됩니다.\n'
+          '• @气泡는 11가지 감정 채널을 지원합니다: 对话气泡, 心理气泡, 柔雾气泡, 耳语气泡, 颤抖气泡, 惊喊气泡, 闪光气泡, 暗黑气泡, 电波气泡, 旁白框, 纯文字.\n'
           '• @颜色은 글자만, @白底透明度는 0–100으로 배경만 변경합니다.\n'
           '• 말풍선 블록 사이에 빈 줄 하나를 두고 프로토콜 필드는 중국어로 유지합니다.',
       'zh_TW' => '$sample'
@@ -3810,7 +3810,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           '• @矩形=x,y,寬,高 使用原圖像素；左上角為 0,0。\n'
           '• @气泡ID 必須唯一且穩定，用於保留手動編輯。\n'
           '• @尾巴 只能使用 左上、右上、左下、右下；尾部固定且不可拖曳。\n'
-          '• @气泡 只能使用 对话气泡、心理气泡、旁白框、耳语气泡、惊喊气泡、纯文字。\n'
+          '• @气泡 可使用 11 種互斥漫畫情緒頻道：对话气泡、心理气泡、柔雾气泡、耳语气泡、颤抖气泡、惊喊气泡、闪光气泡、暗黑气泡、电波气泡、旁白框、纯文字（也自動相容情緒別名如 害怕/黑化/电话/回忆）。\n'
           '• @颜色 只改變文字；@白底透明度 為 0–100，只影響底色。\n'
           '• 氣泡區塊之間留一個空行；協定欄位保持簡體中文。',
       _ => '$sample'
@@ -3820,7 +3820,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           '• @矩形=x,y,宽,高 使用原图像素；左上角为 0,0。\n'
           '• @气泡ID 必须唯一且稳定，用于保留手工编辑。\n'
           '• @尾巴 只能使用左上、右上、左下、右下；尾部固定不可拖动。\n'
-          '• @气泡 只能使用对话气泡、心理气泡、旁白框、耳语气泡、惊喊气泡、纯文字。\n'
+          '• @气泡 可使用 11 种互斥漫画情绪频道：对话气泡、心理气泡、柔雾气泡、耳语气泡、颤抖气泡、惊喊气泡、闪光气泡、暗黑气泡、电波气泡、旁白框、纯文字（同时自动兼容 害怕/黑化/电话/回忆/顿悟 等情绪词别名）。\n'
           '• @颜色 只改变文字；@白底透明度 为 0–100，只影响底色。\n'
           '• 每个气泡块之间留一个空行。',
     };
@@ -6008,12 +6008,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             const SizedBox(height: 6),
             LText(
                 switch (bubble.shape) {
-                  BubbleShape.ellipse => '对话气泡 · 四向斜角指向尾巴',
-                  BubbleShape.rounded => '旁白框 · 纯黑直角框，无尾巴',
-                  BubbleShape.shout => '惊喊气泡 · 尖锐轮廓，适合强烈情绪',
-                  BubbleShape.thought => '心理气泡 · 云朵主体，圆点指向角色',
-                  BubbleShape.whisper => '耳语气泡 · 虚线轮廓，四向指向尾巴',
-                  BubbleShape.plainText => '纯文字 · 无底色、无边框、无尾巴',
+                  BubbleShape.ellipse => '对话气泡 · 经典椭圆与四向弯尾（日常对白）',
+                  BubbleShape.thought => '心理气泡 · 蓬松云团与弧线圆珠尾（脑内思考/吐槽）',
+                  BubbleShape.softGlow => '柔雾气泡 · 纯净无框羽化柔光（回忆/深情/梦境）',
+                  BubbleShape.whisper => '耳语气泡 · 清晰细虚线与柔和弯尾（悄悄话/虚弱）',
+                  BubbleShape.wavy => '颤抖气泡 · 舒展大波浪轮廓与颤尾（害怕/哭腔/结巴）',
+                  BubbleShape.shout => '惊喊气泡 · 紧绷爆发尖刺与利落尖尾（大喊/怒吼）',
+                  BubbleShape.flash => '闪光气泡 · 高密度日漫海胆放射针（瞬间震惊/顿悟）',
+                  BubbleShape.gloom => '暗黑气泡 · 纯黑反白压迫框与外白描边（杀气/黑化/绝望）',
+                  BubbleShape.electric => '电波气泡 · 切角通讯框与闪电折线尾（电话/广播/系统）',
+                  BubbleShape.rounded => '旁白框 · 纯黑直角框，无尾巴（解说/转场）',
+                  BubbleShape.plainText => '纯文字 · 无底色、无边框、无尾巴（拟声词/贴字）',
                 },
                 style: const TextStyle(color: AppColors.muted, fontSize: 11)),
             if (!compact) ...[
@@ -6038,31 +6043,84 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               onChanged: (value) => _editText(_bubble ?? bubble, value),
             ),
             const SizedBox(height: 14),
-            LText(
-              '气泡样式',
-              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 5,
-              runSpacing: 5,
+            Row(
               children: [
-                for (final shape in const [
-                  BubbleShape.ellipse,
-                  BubbleShape.rounded,
-                  BubbleShape.thought,
-                  BubbleShape.whisper,
-                  BubbleShape.shout,
-                  BubbleShape.plainText,
-                ])
-                  SizedBox(
-                    width: compact ? 48 : 58,
+                Expanded(
+                  child: LText(
+                    '气泡样式',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                if (bubble.shape != BubbleShape.plainText)
+                  InkWell(
+                    onTap: () => _applyMoodPreset(bubble),
+                    borderRadius: BorderRadius.circular(6),
                     child: Padding(
-                      padding: const EdgeInsets.only(right: 5),
-                      child: _shapeButton(shape, bubble),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.auto_awesome,
+                            size: 13,
+                            color: AppColors.pink,
+                          ),
+                          const SizedBox(width: 3),
+                          LText(
+                            '配推荐字体',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.pink,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
               ],
+            ),
+            const SizedBox(height: 8),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                const orderedShapes = [
+                  BubbleShape.ellipse,
+                  BubbleShape.thought,
+                  BubbleShape.softGlow,
+                  BubbleShape.whisper,
+                  BubbleShape.wavy,
+                  BubbleShape.shout,
+                  BubbleShape.flash,
+                  BubbleShape.gloom,
+                  BubbleShape.electric,
+                  BubbleShape.rounded,
+                  BubbleShape.plainText,
+                ];
+                final columns =
+                    compact || constraints.maxWidth < 252 ? 3 : 4;
+                const gap = 6.0;
+                final cellWidth = math.max(
+                  44.0,
+                  (constraints.maxWidth - gap * (columns - 1)) / columns,
+                );
+                return Wrap(
+                  spacing: gap,
+                  runSpacing: gap,
+                  children: [
+                    for (final shape in orderedShapes)
+                      SizedBox(
+                        width: cellWidth,
+                        child: _shapeButton(shape, bubble, compact: compact),
+                      ),
+                  ],
+                );
+              },
             ),
             const SizedBox(height: 15),
             Row(children: [
@@ -6571,50 +6629,99 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     );
   }
 
-  Widget _shapeButton(BubbleShape shape, BubblePlacement bubble) {
+  void _applyMoodPreset(BubblePlacement bubble) {
+    final preset = switch (bubble.shape) {
+      BubbleShape.ellipse => (font: 'Noto Sans SC', stroke: 2.5, opacity: 1.0),
+      BubbleShape.whisper => (font: 'LXGW WenKai', stroke: 2.2, opacity: 0.96),
+      BubbleShape.wavy => (font: 'ZCOOL XiaoWei', stroke: 2.5, opacity: 1.0),
+      BubbleShape.thought => (font: 'ZCOOL XiaoWei', stroke: 2.5, opacity: 1.0),
+      BubbleShape.softGlow => (font: 'LXGW WenKai', stroke: 0.0, opacity: 1.0),
+      BubbleShape.flash => (font: 'Ma Shan Zheng', stroke: 3.0, opacity: 1.0),
+      BubbleShape.gloom => (font: 'Noto Serif SC', stroke: 2.8, opacity: 1.0),
+      BubbleShape.shout => (
+          font: 'ZCOOL QingKe HuangYou',
+          stroke: 3.2,
+          opacity: 1.0,
+        ),
+      BubbleShape.electric => (font: 'Noto Sans SC', stroke: 2.5, opacity: 1.0),
+      BubbleShape.rounded => (font: 'Noto Serif SC', stroke: 2.5, opacity: 1.0),
+      BubbleShape.plainText => (
+          font: bubble.fontFamily,
+          stroke: bubble.strokeWidth,
+          opacity: bubble.fillOpacity,
+        ),
+    };
+    final record = FontLibrary.instance.recordFor(preset.font);
+    _replaceBubble(
+      bubble.copyWith(
+        fontFamily: record?.runtimeFamily ?? preset.font,
+        fontAssetId: record?.id,
+        fontDisplayName: record?.displayName ?? preset.font,
+        strokeWidth: preset.stroke,
+        fillOpacity: preset.opacity,
+      ),
+      remember: true,
+    );
+  }
+
+  Widget _shapeButton(
+    BubbleShape shape,
+    BubblePlacement bubble, {
+    bool compact = false,
+  }) {
     final selected = shape == bubble.shape;
-    final icon = switch (shape) {
-      BubbleShape.ellipse => Icons.chat_bubble_outline,
-      BubbleShape.rounded => Icons.crop_square,
-      BubbleShape.shout => Icons.brightness_7_outlined,
-      BubbleShape.thought => Icons.cloud_outlined,
-      BubbleShape.whisper => Icons.blur_on_outlined,
-      BubbleShape.plainText => Icons.text_fields,
-    };
-    final label = switch (shape) {
-      BubbleShape.ellipse => '对话气泡',
-      BubbleShape.rounded => '旁白框',
-      BubbleShape.shout => '惊喊气泡',
-      BubbleShape.thought => '心理气泡',
-      BubbleShape.whisper => '耳语气泡',
+    final fullLabel = bcsShapeName(shape);
+    final shortLabel = switch (shape) {
+      BubbleShape.ellipse => '对话',
+      BubbleShape.rounded => '旁白',
+      BubbleShape.shout => '惊喊',
+      BubbleShape.thought => '心理',
+      BubbleShape.whisper => '耳语',
       BubbleShape.plainText => '纯文字',
+      BubbleShape.softGlow => '柔雾',
+      BubbleShape.wavy => '颤抖',
+      BubbleShape.flash => '闪光',
+      BubbleShape.gloom => '暗黑',
+      BubbleShape.electric => '电波',
     };
+    final previewWidth = compact ? 34.0 : 44.0;
+    final previewHeight = compact ? 23.0 : 29.0;
     return Tooltip(
-      message: tr(label),
+      message: tr(fullLabel),
       child: Material(
         color: selected ? AppColors.blush : Colors.white,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(7),
-          side: BorderSide(color: selected ? AppColors.pink : AppColors.line),
+          borderRadius: BorderRadius.circular(8),
+          side: BorderSide(
+            color: selected ? AppColors.pink : AppColors.line,
+            width: selected ? 1.5 : 1,
+          ),
         ),
         child: InkWell(
           onTap: () =>
               _replaceBubble(bubble.copyWith(shape: shape), remember: true),
-          borderRadius: BorderRadius.circular(7),
+          borderRadius: BorderRadius.circular(8),
           child: SizedBox(
-            height: 52,
+            height: compact ? 50 : 56,
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(
-                  icon,
-                  size: 20,
-                  color: selected ? AppColors.pink : AppColors.ink,
+                SizedBox(
+                  width: previewWidth,
+                  height: previewHeight,
+                  child: CustomPaint(
+                    painter: BubbleShapePreviewPainter(
+                      shape: shape,
+                      strokeColor: selected ? AppColors.pink : AppColors.ink,
+                      fillColor: selected ? AppColors.blush : Colors.white,
+                    ),
+                  ),
                 ),
                 const SizedBox(height: 2),
                 LText(
-                  label.replaceAll('气泡', ''),
+                  shortLabel,
                   maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 10,
                     fontWeight: FontWeight.w700,

@@ -4,7 +4,19 @@ import 'dart:ui' as ui;
 import 'app_localization.dart';
 
 // Append new shapes so persisted or external references to old indices stay valid.
-enum BubbleShape { ellipse, rounded, shout, thought, whisper, plainText }
+enum BubbleShape {
+  ellipse,
+  rounded,
+  shout,
+  thought,
+  whisper,
+  plainText,
+  softGlow,
+  wavy,
+  flash,
+  gloom,
+  electric,
+}
 
 enum TailDirection { upLeft, upRight, downLeft, downRight }
 

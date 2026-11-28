@@ -136,4 +136,9 @@ String bcsShapeName(BubbleShape value) => switch (value) {
       BubbleShape.thought => '心理气泡',
       BubbleShape.whisper => '耳语气泡',
       BubbleShape.plainText => '纯文字',
+      BubbleShape.softGlow => '柔雾气泡',
+      BubbleShape.wavy => '颤抖气泡',
+      BubbleShape.flash => '闪光气泡',
+      BubbleShape.gloom => '暗黑气泡',
+      BubbleShape.electric => '电波气泡',
     };

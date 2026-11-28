@@ -21,6 +21,20 @@ class TextLayoutService {
         ? bubble.fontSize
         : TextStyleLimits.maxFontSize;
 
+    // Dark-fill gloom bubbles automatically lift very dark unstroked text to
+    // crisp light ink so default #141518 captions remain 100% legible without
+    // mutating the user's stored fontColorValue.
+    var effectiveTextColor = ui.Color(bubble.fontColorValue);
+    if (bubble.shape == BubbleShape.gloom &&
+        bubble.fillOpacity >= .45 &&
+        effectiveTextColor.computeLuminance() < .24) {
+      final hasLightStroke = bubble.textStrokeWidth >= 1.5 &&
+          ui.Color(bubble.textStrokeColorValue).computeLuminance() > .55;
+      if (!hasLightStroke) {
+        effectiveTextColor = const ui.Color(0xfff5f6fa);
+      }
+    }
+
     TextPainter create(double size, {bool stroke = false}) {
       final outline = ui.Paint()
         ..color = ui.Color(bubble.textStrokeColorValue)
@@ -31,7 +45,7 @@ class TextLayoutService {
         text: TextSpan(
           text: bubble.caption.text,
           style: TextStyle(
-            color: stroke ? null : ui.Color(bubble.fontColorValue),
+            color: stroke ? null : effectiveTextColor,
             foreground: stroke ? outline : null,
             fontFamily: bubble.fontFamily,
             fontSize: size,
@@ -102,23 +116,48 @@ class TextLayoutService {
     final width = math.max(.0001, bubble.width);
     final height = math.max(.0001, bubble.height);
     final shortest = math.min(width, height);
-    final thoughtInset = (shortest * .18).clamp(10.0, 34.0);
-    final thoughtWidthFactor =
-        ((width - thoughtInset * 2) / width).clamp(.42, .78);
-    final thoughtHeightFactor =
-        ((height - thoughtInset * 2) / height).clamp(.42, .68);
+
+    // Compute exact inscribed-oval text areas inside each decorative contour so
+    // automatic 8–200 font sizing never lets corner glyphs touch cloud puffs,
+    // burst valleys, melting waves, or uni-flash needles at any aspect ratio.
+    double ovalFactor(
+      double side,
+      double inset,
+      double ovalScale,
+      double minFactor,
+      double maxFactor,
+    ) {
+      final inner = math.max(.0001, side - inset * 2);
+      return ((inner * ovalScale) / side).clamp(minFactor, maxFactor);
+    }
+
+    final thoughtInset = math.min(shortest * .20, (shortest * .12).clamp(4.0, 24.0));
+    final burstInset = math.min(shortest * .21, (shortest * .172).clamp(6.0, 36.0));
+    final flashInset = math.min(shortest * .23, (shortest * .212).clamp(6.5, 46.0));
+    final wavyInset = math.min(shortest * .12, (shortest * .066).clamp(3.0, 14.0));
+
     final widthFactor = switch (bubble.shape) {
       BubbleShape.ellipse || BubbleShape.whisper => .78,
       BubbleShape.rounded => .84,
-      BubbleShape.shout => .74,
-      BubbleShape.thought => thoughtWidthFactor,
+      BubbleShape.shout => ovalFactor(width, burstInset, .76, .40, .68),
+      BubbleShape.thought => ovalFactor(width, thoughtInset, .78, .44, .74),
+      BubbleShape.flash => ovalFactor(width, flashInset, .76, .38, .66),
+      BubbleShape.wavy => ovalFactor(width, wavyInset, .76, .46, .72),
+      BubbleShape.gloom => .74,
+      BubbleShape.softGlow => .72,
+      BubbleShape.electric => .80,
       BubbleShape.plainText => 1.0,
     };
     final heightFactor = switch (bubble.shape) {
       BubbleShape.ellipse || BubbleShape.whisper => .68,
       BubbleShape.rounded => .72,
-      BubbleShape.shout => .62,
-      BubbleShape.thought => thoughtHeightFactor,
+      BubbleShape.shout => ovalFactor(height, burstInset, .68, .38, .58),
+      BubbleShape.thought => ovalFactor(height, thoughtInset, .70, .42, .64),
+      BubbleShape.flash => ovalFactor(height, flashInset, .72, .36, .52),
+      BubbleShape.wavy => ovalFactor(height, wavyInset, .68, .44, .62),
+      BubbleShape.gloom => .64,
+      BubbleShape.softGlow => .62,
+      BubbleShape.electric => .70,
       BubbleShape.plainText => 1.0,
     };
     final stroke = math.max(0.0, bubble.textStrokeWidth);
