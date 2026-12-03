@@ -1,4 +1,4 @@
-import 'dart:typed_data';
+import 'package:flutter/foundation.dart';
 
 import 'file_gateway_io.dart'
     if (dart.library.js_interop) 'file_gateway_web.dart' as implementation;
@@ -10,6 +10,10 @@ class OpenedBinaryFile {
   final Uint8List bytes;
   final String? path;
 }
+
+@visibleForTesting
+Future<List<OpenedBinaryFile>?> Function({bool allowMultiple})?
+    debugPickImageFilesOverride;
 
 Future<String?> saveBinaryFile({
   required String title,
@@ -26,8 +30,11 @@ Future<String?> saveBinaryFile({
 
 Future<OpenedBinaryFile?> openProjectFile() => implementation.openProjectFile();
 
-Future<List<OpenedBinaryFile>?> pickImageFiles() =>
-    implementation.pickImageFiles();
+Future<List<OpenedBinaryFile>?> pickImageFiles({bool allowMultiple = true}) {
+  final override = debugPickImageFilesOverride;
+  if (override != null) return override(allowMultiple: allowMultiple);
+  return implementation.pickImageFiles(allowMultiple: allowMultiple);
+}
 
 Future<String?> chooseImageExportDirectory({String? initialDirectory}) =>
     implementation.chooseImageExportDirectory(

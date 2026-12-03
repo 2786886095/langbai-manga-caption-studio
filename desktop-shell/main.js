@@ -313,11 +313,12 @@ ipcMain.handle('desktop:open-project', async () => {
   };
 });
 
-ipcMain.handle('desktop:pick-image-paths', async () => {
+ipcMain.handle('desktop:pick-image-paths', async (_event, request) => {
   const t = await desktopTranslator();
+  const allowMultiple = request?.allowMultiple !== false;
   const result = await dialog.showOpenDialog({
     title: t('selectImages'),
-    properties: ['openFile', 'multiSelections'],
+    properties: allowMultiple ? ['openFile', 'multiSelections'] : ['openFile'],
     filters: [{ name: t('images'), extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'] }],
   });
   if (result.canceled) return null;

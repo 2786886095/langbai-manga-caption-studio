@@ -151,6 +151,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   bool _autoSaveFailed = false;
   String? _saveError;
   bool _dirty = false;
+  bool _hadPersistedPages = false;
   bool _isDemoProject = false;
   bool _showRendered = true;
   bool _inspectorVisible = true;
@@ -425,8 +426,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _autoSaveTimer?.cancel();
-    if (_dirty && _pages.isNotEmpty) {
-      unawaited(_persistLocalProject(includeManifest: true));
+    if (_dirty && (_pages.isNotEmpty || _hadPersistedPages)) {
+      unawaited(
+        _persistLocalProject(
+          includeManifest: true,
+          allowEmpty: _hadPersistedPages,
+        ),
+      );
     }
     _clearActiveSourceImage();
     _disposePages(_pages);
@@ -577,7 +583,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   void _scheduleAutoSave([Duration delay = _autoSaveDelay]) {
     _autoSaveTimer?.cancel();
-    if (_pages.isEmpty || _processing || _isDemoProject) return;
+    if ((_pages.isEmpty && !_hadPersistedPages) ||
+        _processing ||
+        _isDemoProject) {
+      return;
+    }
     _autoSaveTimer = Timer(
       delay,
       () => unawaited(_runAutoSave()),
@@ -590,7 +600,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _runAutoSave() async {
-    if (!mounted || _pages.isEmpty || !_dirty || _saving || _autoSaving) {
+    if (!mounted ||
+        (_pages.isEmpty && !_hadPersistedPages) ||
+        !_dirty ||
+        _saving ||
+        _autoSaving) {
       if (_dirty && (_saving || _autoSaving)) _scheduleAutoSave();
       return;
     }
@@ -600,7 +614,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       // A compact manifest checkpoint writes captions and geometry without
       // copying source image bytes again. The edit layer remains a second,
       // independently recoverable copy.
-      await _persistLocalProject(includeManifest: true);
+      await _persistLocalProject(
+        includeManifest: true,
+        allowEmpty: _hadPersistedPages,
+      );
     } catch (error) {
       _saveError = error.toString();
       debugPrint('Local project save failed: $error');
@@ -727,6 +744,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         _selectionVisible = false;
         _processing = false;
         _dirty = needsMigration || recoveredLegacyPages > 0;
+        _hadPersistedPages = true;
         _editRevision = loadedRevision;
         _structureDirty = needsMigration;
       });
@@ -765,9 +783,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   final Map<String, String> _fontStorageReferences = {};
   final Map<String, String> _restoredFontRefs = {};
   final Set<String> _storedFontAssets = {};
-  Future<void> _persistLocalProject(
-      {bool forceFull = false, bool includeManifest = false}) async {
-    if (_pages.isEmpty) return;
+  Future<void> _persistLocalProject({
+    bool forceFull = false,
+    bool includeManifest = false,
+    bool allowEmpty = false,
+  }) async {
+    if (_pages.isEmpty && !allowEmpty && !_hadPersistedPages) return;
     final snapshot = _document ?? _captureDocument();
     final pages = snapshot.toPages();
     final revision = _editRevision;
@@ -853,8 +874,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     try {
       _finishEdit();
       _autoSaveTimer?.cancel();
-      if (_dirty && _pages.isNotEmpty) {
-        await _persistLocalProject(includeManifest: true);
+      if (_dirty && (_pages.isNotEmpty || _hadPersistedPages)) {
+        await _persistLocalProject(
+          includeManifest: true,
+          allowEmpty: _hadPersistedPages,
+        );
       }
       await _saveQueue.flush();
       if (mounted) widget.onExitToProjects();
@@ -898,6 +922,51 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
   }
 
+  Future<({List<ImagePage> pages, List<String> failed})> _decodePickedImages(
+    List<OpenedBinaryFile> pickedFiles, {
+    int? targetPageCount,
+  }) async {
+    final pages = <ImagePage>[];
+    final failed = <String>[];
+    final previewDimension = previewDimensionForPageCount(
+      targetPageCount ?? (_pages.length + pickedFiles.length),
+    );
+    for (final file in pickedFiles) {
+      final name = file.name;
+      final bytes = file.bytes;
+      try {
+        final preview = await decodeImagePreview(
+          bytes,
+          maxDimension: previewDimension,
+        );
+        pages.add(
+          ImagePage(
+            name: name,
+            bytes: bytes,
+            image: preview.image,
+            originalWidth: preview.originalWidth,
+            originalHeight: preview.originalHeight,
+          ),
+        );
+      } catch (_) {
+        failed.add(name);
+      }
+    }
+    return (pages: pages, failed: failed);
+  }
+
+  Future<void> _refreshProjectThumbnail() async {
+    if (_pages.isEmpty) {
+      _projectThumbnailBase64 = null;
+      return;
+    }
+    try {
+      _projectThumbnailBase64 = await encodeThumbnailBase64(_pages.first.image);
+    } catch (_) {
+      // Keep the previous thumbnail if re-encoding fails transiently.
+    }
+  }
+
   Future<void> _pickImages({bool replaceProject = false}) async {
     final replace = replaceProject || _isDemoProject || _pages.isEmpty;
     if (replaceProject && _dirty && _pages.isNotEmpty && !_isDemoProject) {
@@ -923,31 +992,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final pickedFiles = await pickImageFiles();
     if (pickedFiles == null) return;
     setState(() => _processing = true);
-    final pages = <ImagePage>[];
-    final failed = <String>[];
-    final previewDimension = previewDimensionForPageCount(pickedFiles.length);
-    for (final file in pickedFiles) {
-      final name = file.name;
-      final bytes = file.bytes;
-      try {
-        final sourceBytes = bytes;
-        final preview = await decodeImagePreview(
-          sourceBytes,
-          maxDimension: previewDimension,
-        );
-        pages.add(
-          ImagePage(
-            name: name,
-            bytes: sourceBytes,
-            image: preview.image,
-            originalWidth: preview.originalWidth,
-            originalHeight: preview.originalHeight,
-          ),
-        );
-      } catch (_) {
-        failed.add(name);
-      }
-    }
+    final decoded = await _decodePickedImages(
+      pickedFiles,
+      targetPageCount: replace
+          ? pickedFiles.length
+          : _pages.length + pickedFiles.length,
+    );
+    final pages = decoded.pages;
+    final failed = decoded.failed;
     if (pages.isEmpty) {
       if (!mounted) return;
       setState(() => _processing = false);
@@ -983,8 +1035,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         (page) => page.pageId == selectedPageId,
       );
       _selectedBubble = 0;
+      _selectedImage = 0;
+      _canvasSelection = _CanvasSelection.none;
       _selectionVisible = false;
       _processing = false;
+      _hadPersistedPages = true;
       _markDirty();
       _structureDirty = true;
       _isDemoProject = false;
@@ -992,7 +1047,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     unawaited(_loadSelectedPageSource());
     _disposePages(replacedPages);
     _script.text = buildBcsScript(_pages);
-    _projectThumbnailBase64 = await encodeThumbnailBase64(_pages.first.image);
+    await _refreshProjectThumbnail();
     await _persistLocalProject(forceFull: true);
     if (mounted) {
       final messages = <String>[
@@ -1006,14 +1061,394 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
   }
 
-  Future<List<ImagePage>?> _confirmImageOrder(List<ImagePage> source) async {
+  Future<void> _insertImagesAt(int insertIndex) async {
+    if (_processing || _exporting) return;
+    final targetIndex = insertIndex.clamp(0, _pages.length);
+    final pickedFiles = await pickImageFiles(allowMultiple: true);
+    if (pickedFiles == null || pickedFiles.isEmpty) return;
+    setState(() => _processing = true);
+    final decoded = await _decodePickedImages(pickedFiles);
+    final pages = decoded.pages;
+    final failed = decoded.failed;
+    if (pages.isEmpty) {
+      if (!mounted) return;
+      setState(() => _processing = false);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: LText('没有读取到有效图片，请检查文件格式或文件是否损坏。')));
+      return;
+    }
+    if (!mounted) {
+      _disposePages(pages);
+      return;
+    }
+    setState(() => _processing = false);
+    pages.sort((a, b) => compareNaturalNames(a.name, b.name));
+    final List<ImagePage>? orderedPages = pages.length == 1
+        ? pages
+        : await _confirmImageOrder(
+            pages,
+            title: '确认插入图片顺序',
+            confirmLabel: '确认插入',
+          );
+    if (orderedPages == null || !mounted) {
+      _disposePages(pages);
+      return;
+    }
+    final safeInsertAt = targetIndex.clamp(0, _pages.length);
+    final selectedPageId = orderedPages.first.pageId;
+    _clearActiveSourceImage();
+    _finishEdit();
+    _remember(label: '插入图片');
+    setState(() {
+      final merged = insertImagePages(
+        _pages,
+        orderedPages,
+        insertAt: safeInsertAt,
+      );
+      _pages
+        ..clear()
+        ..addAll(merged);
+      _selectedPage = _pages.indexWhere(
+        (page) => page.pageId == selectedPageId,
+      );
+      _selectedBubble = 0;
+      _selectedImage = 0;
+      _canvasSelection = _CanvasSelection.none;
+      _selectionVisible = false;
+      _hadPersistedPages = true;
+      _isDemoProject = false;
+      _structureDirty = true;
+      _markDirty();
+    });
+    unawaited(_loadSelectedPageSource());
+    _script.text = buildBcsScript(_pages);
+    if (safeInsertAt == 0 || _projectThumbnailBase64 == null) {
+      await _refreshProjectThumbnail();
+    }
+    await _persistLocalProject(forceFull: true);
+    if (mounted) {
+      final startPos = safeInsertAt + 1;
+      final endPos = safeInsertAt + orderedPages.length;
+      final posText = startPos == endPos ? '第 $startPos 位' : '第 $startPos–$endPos 位';
+      final messages = <String>[
+        '已在$posText插入 ${orderedPages.length} 张图片，项目共 ${_pages.length} 张；可撤销',
+        if (failed.isNotEmpty) '跳过 ${failed.length} 个无法读取的文件。',
+      ];
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: LText(messages.join(' ')),
+          action: SnackBarAction(
+            label: tr('撤销'),
+            onPressed: _undo,
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _replacePageImage(int index) async {
+    if (_processing || _exporting || index < 0 || index >= _pages.length) {
+      return;
+    }
+    final pickedFiles = await pickImageFiles(allowMultiple: false);
+    if (pickedFiles == null || pickedFiles.isEmpty) return;
+    setState(() => _processing = true);
+    final decoded = await _decodePickedImages(
+      [pickedFiles.first],
+      targetPageCount: _pages.length,
+    );
+    if (!mounted) {
+      _disposePages(decoded.pages);
+      return;
+    }
+    setState(() => _processing = false);
+    if (decoded.pages.isEmpty) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: LText('没有读取到有效图片，请检查文件格式或文件是否损坏。')));
+      return;
+    }
+    final replacement = decoded.pages.first;
+    if (index < 0 || index >= _pages.length) {
+      replacement.dispose();
+      return;
+    }
+    final target = _pages[index];
+    var keepAnnotations = true;
+    final hasAnnotations =
+        target.placements.isNotEmpty || target.placedImages.isNotEmpty;
+    if (hasAnnotations) {
+      final sameSize = target.originalWidth == replacement.originalWidth &&
+          target.originalHeight == replacement.originalHeight;
+      final choice = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: LText('替换第 ${index + 1} 张图片'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '${target.name} (${target.originalWidth}×${target.originalHeight}) → ${replacement.name} (${replacement.originalWidth}×${replacement.originalHeight})',
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 10),
+              LText(
+                sameSize
+                    ? '当前页已有 ${target.placements.length} 条字幕和 ${target.placedImages.length} 个图片元素，请选择替换方式：'
+                    : '新图与原图尺寸不同。选择保留现有字幕时，气泡与图片元素将按新图比例自动缩放对齐。',
+                style: const TextStyle(fontSize: 13, height: 1.45),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: LText('取消'),
+            ),
+            OutlinedButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: LText('替换并清空该页字幕'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: LText('替换并保留现有字幕'),
+            ),
+          ],
+        ),
+      );
+      if (choice == null || !mounted) {
+        replacement.dispose();
+        return;
+      }
+      keepAnnotations = choice;
+    }
+    if (index < 0 || index >= _pages.length) {
+      replacement.dispose();
+      return;
+    }
+    final oldPage = _pages[index];
+    final removedBubbleIds = keepAnnotations
+        ? const <String>{}
+        : oldPage.placements.map((b) => b.caption.bubbleId).toSet();
+    _clearActiveSourceImage();
+    _finishEdit();
+    _remember(label: '替换图片');
+    setState(() {
+      final updated = replaceImagePageAt(
+        _pages,
+        index,
+        replacement,
+        keepAnnotations: keepAnnotations,
+      );
+      _pages
+        ..clear()
+        ..addAll(updated);
+      if (removedBubbleIds.isNotEmpty) {
+        _multiSelected.removeAll(removedBubbleIds);
+      }
+      _selectedPage = index.clamp(0, _pages.length - 1);
+      _selectedBubble = 0;
+      _selectedImage = 0;
+      _canvasSelection = _CanvasSelection.none;
+      _selectionVisible = false;
+      _hadPersistedPages = true;
+      _isDemoProject = false;
+      _structureDirty = true;
+      _markDirty();
+    });
+    oldPage.dispose();
+    unawaited(_loadSelectedPageSource());
+    _script.text = buildBcsScript(_pages);
+    if (index == 0) {
+      await _refreshProjectThumbnail();
+    }
+    await _persistLocalProject(forceFull: true);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: LText('已替换第 ${index + 1} 张图片；可撤销'),
+          action: SnackBarAction(
+            label: tr('撤销'),
+            onPressed: _undo,
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _deletePageAt(int index) async {
+    if (_processing || _exporting || index < 0 || index >= _pages.length) {
+      return;
+    }
+    final target = _pages[index];
+    final hasAnnotations =
+        target.placements.isNotEmpty || target.placedImages.isNotEmpty;
+    if (hasAnnotations) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: LText('删除第 ${index + 1} 张图片？'),
+          content: LText(
+            '“${target.name}”包含 ${target.placements.length} 条字幕和 ${target.placedImages.length} 个图片元素。删除后可通过撤销恢复。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: LText('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: AppColors.warning),
+              onPressed: () => Navigator.pop(context, true),
+              child: LText('删除图片'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+    if (index < 0 || index >= _pages.length) return;
+    final removedPage = _pages[index];
+    final removedBubbleIds =
+        removedPage.placements.map((b) => b.caption.bubbleId).toSet();
+    final removal = removeImagePageAt(
+      _pages,
+      index,
+      selectedPage: _selectedPage,
+    );
+    _clearActiveSourceImage();
+    _finishEdit();
+    _remember(label: '删除图片');
+    setState(() {
+      _pages
+        ..clear()
+        ..addAll(removal.pages);
+      if (removedBubbleIds.isNotEmpty) {
+        _multiSelected.removeAll(removedBubbleIds);
+      }
+      _selectedPage = removal.nextSelectedPage;
+      _selectedBubble = 0;
+      _selectedImage = 0;
+      _canvasSelection = _CanvasSelection.none;
+      _selectionVisible = false;
+      _structureDirty = true;
+      _markDirty();
+    });
+    removedPage.dispose();
+    unawaited(_loadSelectedPageSource());
+    _script.text = buildBcsScript(_pages);
+    if (index == 0 || _pages.isEmpty) {
+      await _refreshProjectThumbnail();
+    }
+    await _persistLocalProject(forceFull: true, allowEmpty: _hadPersistedPages);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: LText(
+            '已删除第 ${index + 1} 张图片“${removedPage.name}”，剩余 ${_pages.length} 张；可撤销',
+          ),
+          action: SnackBarAction(
+            label: tr('撤销'),
+            onPressed: _undo,
+          ),
+        ),
+      );
+    }
+  }
+
+  List<PopupMenuEntry<String>> _pageActionMenuItems() => [
+        PopupMenuItem(
+          value: 'insert_before',
+          child: Row(
+            children: [
+              const Icon(Icons.vertical_align_top, size: 17),
+              const SizedBox(width: 8),
+              LText('在此前插入图片'),
+            ],
+          ),
+        ),
+        PopupMenuItem(
+          value: 'insert_after',
+          child: Row(
+            children: [
+              const Icon(Icons.vertical_align_bottom, size: 17),
+              const SizedBox(width: 8),
+              LText('在此后插入图片'),
+            ],
+          ),
+        ),
+        PopupMenuItem(
+          value: 'replace',
+          child: Row(
+            children: [
+              const Icon(Icons.swap_horiz, size: 17),
+              const SizedBox(width: 8),
+              LText('替换此图片'),
+            ],
+          ),
+        ),
+        const PopupMenuDivider(),
+        PopupMenuItem(
+          value: 'delete',
+          child: Row(
+            children: [
+              Icon(Icons.delete_outline, size: 17, color: AppColors.warning),
+              const SizedBox(width: 8),
+              LText(
+                '删除此图片',
+                style: const TextStyle(color: AppColors.warning),
+              ),
+            ],
+          ),
+        ),
+      ];
+
+  Future<void> _showPageContextMenu(Offset globalPosition, int index) async {
+    final overlay =
+        Overlay.of(context).context.findRenderObject() as RenderBox?;
+    if (overlay == null) return;
+    final action = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromRect(
+        globalPosition & const Size(1, 1),
+        Offset.zero & overlay.size,
+      ),
+      items: _pageActionMenuItems(),
+    );
+    if (action != null && mounted) {
+      await _handlePageAction(index, action);
+    }
+  }
+
+  Future<void> _handlePageAction(int index, String action) async {
+    switch (action) {
+      case 'insert_before':
+        await _insertImagesAt(index);
+      case 'insert_after':
+        await _insertImagesAt(index + 1);
+      case 'replace':
+        await _replacePageImage(index);
+      case 'delete':
+        await _deletePageAt(index);
+    }
+  }
+
+  Future<List<ImagePage>?> _confirmImageOrder(
+    List<ImagePage> source, {
+    String title = '确认图片顺序',
+    String confirmLabel = '确认此顺序',
+  }) async {
     final ordered = [...source];
     return showDialog<List<ImagePage>>(
       context: context,
       barrierDismissible: false,
       builder: (context) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
-          title: LText('确认图片顺序'),
+          title: LText(title),
           content: workspaceDialogContent(
             context,
             maxWidth: 620,
@@ -1061,7 +1496,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             ),
             FilledButton(
               onPressed: () => Navigator.pop(context, [...ordered]),
-              child: LText('确认此顺序'),
+              child: LText(confirmLabel),
             ),
           ],
         ),
@@ -1390,6 +1825,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       if (mounted) _commandFocus.requestFocus();
     });
     _disposePages(oldPages);
+    unawaited(_refreshProjectThumbnail());
     unawaited(_loadSelectedPageSource());
   }
 
@@ -3309,11 +3745,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _saveProject() async {
-    if (_pages.isEmpty) return;
+    if (_pages.isEmpty && !_hadPersistedPages) return;
     _finishEdit();
     _autoSaveTimer?.cancel();
     try {
-      await _persistLocalProject(includeManifest: true);
+      await _persistLocalProject(
+        includeManifest: true,
+        allowEmpty: _hadPersistedPages,
+      );
       await _saveQueue.flush();
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -3431,8 +3870,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     _autoSaveTimer?.cancel();
     ProjectData? decodedProject;
     try {
-      if (_dirty && _pages.isNotEmpty) {
-        await _persistLocalProject(includeManifest: true);
+      if (_dirty && (_pages.isNotEmpty || _hadPersistedPages)) {
+        await _persistLocalProject(
+          includeManifest: true,
+          allowEmpty: _hadPersistedPages,
+        );
       }
       await _saveQueue.flush();
       final file = await openProjectFile();
@@ -4588,7 +5030,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       vertical: 6,
                     ),
                     itemCount: _pages.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 4),
+                    separatorBuilder: (_, index) => _PageInsertDivider(
+                      key: ValueKey('compact-insert-between-$index-${index + 1}'),
+                      tooltip: tr(
+                        '在第 ${index + 1} 张与第 ${index + 2} 张之间插入图片',
+                      ),
+                      compact: true,
+                      onPressed: () => _insertImagesAt(index + 1),
+                    ),
                     itemBuilder: (context, index) {
                       final page = _pages[index];
                       final selected = index == _selectedPage;
@@ -4608,7 +5057,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                             onPageSelected?.call();
                           },
                           child: Padding(
-                            padding: const EdgeInsets.all(7),
+                            padding: const EdgeInsets.fromLTRB(7, 7, 2, 7),
                             child: Row(
                               children: [
                                 ClipRRect(
@@ -4650,12 +5099,32 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                     ],
                                   ),
                                 ),
-                                if (selected)
-                                  const Icon(
-                                    Icons.check_circle,
-                                    size: 18,
-                                    color: AppColors.pink,
+                                if (selected && !compact)
+                                  const Padding(
+                                    padding: EdgeInsets.only(right: 2),
+                                    child: Icon(
+                                      Icons.check_circle,
+                                      size: 16,
+                                      color: AppColors.pink,
+                                    ),
                                   ),
+                                SizedBox(
+                                  width: 26,
+                                  height: 28,
+                                  child: PopupMenuButton<String>(
+                                    key: ValueKey('compact-page-menu-$index'),
+                                    tooltip: tr('管理此图片'),
+                                    padding: EdgeInsets.zero,
+                                    iconSize: 17,
+                                    icon: const Icon(
+                                      Icons.more_vert,
+                                      color: AppColors.muted,
+                                    ),
+                                    onSelected: (value) =>
+                                        _handlePageAction(index, value),
+                                    itemBuilder: (_) => _pageActionMenuItems(),
+                                  ),
+                                ),
                               ],
                             ),
                           ),
@@ -4751,7 +5220,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             child: ListView.separated(
               padding: const EdgeInsets.symmetric(horizontal: 12),
               itemCount: visible.length,
-              separatorBuilder: (_, __) => const Divider(height: 1),
+              separatorBuilder: (_, row) {
+                final nextInsertIndex = visible[row].key + 1;
+                return _PageInsertDivider(
+                  key: ValueKey('insert-between-$row-${row + 1}'),
+                  tooltip: tr(
+                    '在第 ${row + 1} 张与第 ${row + 2} 张之间插入图片',
+                  ),
+                  onPressed: () => _insertImagesAt(nextInsertIndex),
+                );
+              },
               itemBuilder: (_, row) {
                 final index = visible[row].key;
                 final page = visible[row].value;
@@ -4763,108 +5241,140 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 final statusColor =
                     page.captions.isEmpty ? AppColors.muted : AppColors.success;
                 final statusText = page.captions.isEmpty ? '未匹配' : '已匹配';
-                return InkWell(
-                  onTap: () => _selectPage(index),
-                  borderRadius: BorderRadius.circular(9),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 9,
-                      vertical: 10,
-                    ),
-                    decoration: BoxDecoration(
-                      color: selected ? AppColors.blush : Colors.transparent,
-                      borderRadius: BorderRadius.circular(9),
-                      border: Border.all(
-                        color: selected ? AppColors.pink : Colors.transparent,
+                return GestureDetector(
+                  onSecondaryTapDown: (details) =>
+                      _showPageContextMenu(details.globalPosition, index),
+                  child: InkWell(
+                    onTap: () => _selectPage(index),
+                    borderRadius: BorderRadius.circular(9),
+                    child: Container(
+                      padding: const EdgeInsets.fromLTRB(9, 10, 4, 10),
+                      decoration: BoxDecoration(
+                        color: selected ? AppColors.blush : Colors.transparent,
+                        borderRadius: BorderRadius.circular(9),
+                        border: Border.all(
+                          color: selected ? AppColors.pink : Colors.transparent,
+                        ),
                       ),
-                    ),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        SizedBox(
-                          width: 30,
-                          child: LText(
-                            '${index + 1}'.padLeft(2, '0'),
-                            style: TextStyle(
-                              color: selected ? AppColors.pink : AppColors.ink,
-                              fontWeight: FontWeight.w800,
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          SizedBox(
+                            width: 26,
+                            child: LText(
+                              '${index + 1}'.padLeft(2, '0'),
+                              style: TextStyle(
+                                color: selected ? AppColors.pink : AppColors.ink,
+                                fontWeight: FontWeight.w800,
+                              ),
                             ),
                           ),
-                        ),
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(5),
-                          child: RawImage(
-                            image: page.image,
-                            width: 82,
-                            height: 68,
-                            fit: BoxFit.cover,
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(5),
+                            child: RawImage(
+                              image: page.image,
+                              width: 78,
+                              height: 66,
+                              fit: BoxFit.cover,
+                            ),
                           ),
-                        ),
-                        const SizedBox(width: 11),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                page.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 13,
-                                ),
-                              ),
-                              const SizedBox(height: 5),
-                              Text(
-                                preview.isEmpty ? tr('等待匹配字幕') : preview,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  height: 1.35,
-                                  color: selected
-                                      ? AppColors.pinkPressed
-                                      : AppColors.muted,
-                                ),
-                              ),
-                              const SizedBox(height: 6),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: LText(
-                                      page.captions.isEmpty
-                                          ? '等待字幕'
-                                          : '${page.captions.length} 条字幕',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 10,
-                                        color: AppColors.muted,
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.center,
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        page.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.w700,
+                                          fontSize: 13,
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                  Icon(
-                                    page.captions.isEmpty
-                                        ? Icons.remove_circle_outline
-                                        : Icons.check_circle,
-                                    size: 13,
-                                    color: statusColor,
-                                  ),
-                                  const SizedBox(width: 4),
-                                  LText(
-                                    statusText,
+                                    SizedBox(
+                                      width: 26,
+                                      height: 24,
+                                      child: PopupMenuButton<String>(
+                                        key: ValueKey('page-menu-$index'),
+                                        tooltip: tr('管理此图片'),
+                                        padding: EdgeInsets.zero,
+                                        iconSize: 16,
+                                        icon: const Icon(
+                                          Icons.more_vert,
+                                          color: AppColors.muted,
+                                        ),
+                                        onSelected: (value) =>
+                                            _handlePageAction(index, value),
+                                        itemBuilder: (_) =>
+                                            _pageActionMenuItems(),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 3),
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 5),
+                                  child: Text(
+                                    preview.isEmpty ? tr('等待匹配字幕') : preview,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                      fontSize: 10,
-                                      color: statusColor,
-                                      fontWeight: FontWeight.w700,
+                                      fontSize: 11,
+                                      height: 1.35,
+                                      color: selected
+                                          ? AppColors.pinkPressed
+                                          : AppColors.muted,
                                     ),
                                   ),
-                                ],
-                              ),
-                            ],
+                                ),
+                                const SizedBox(height: 6),
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 5),
+                                  child: Row(
+                                    children: [
+                                      Expanded(
+                                        child: LText(
+                                          page.captions.isEmpty
+                                              ? '等待字幕'
+                                              : '${page.captions.length} 条字幕',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 10,
+                                            color: AppColors.muted,
+                                          ),
+                                        ),
+                                      ),
+                                      Icon(
+                                        page.captions.isEmpty
+                                            ? Icons.remove_circle_outline
+                                            : Icons.check_circle,
+                                        size: 13,
+                                        color: statusColor,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      LText(
+                                        statusText,
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          color: statusColor,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 );
@@ -4888,12 +5398,41 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 PopupMenuButton<String>(
                   tooltip: tr('更多图片选项'),
                   onSelected: (value) {
-                    if (value == 'replace') {
+                    if (value == 'replace_all') {
                       _pickImages(replaceProject: true);
+                    } else if (_pages.isNotEmpty) {
+                      final currentIndex =
+                          _selectedPage.clamp(0, _pages.length - 1);
+                      _handlePageAction(currentIndex, value);
                     }
                   },
                   itemBuilder: (context) => [
-                    PopupMenuItem(value: 'replace', child: LText('清空图片并重新导入')),
+                    if (_pages.isNotEmpty) ...[
+                      PopupMenuItem(
+                        value: 'insert_before',
+                        child: LText('在当前图前插入图片'),
+                      ),
+                      PopupMenuItem(
+                        value: 'insert_after',
+                        child: LText('在当前图后插入图片'),
+                      ),
+                      PopupMenuItem(
+                        value: 'replace',
+                        child: LText('替换当前图片'),
+                      ),
+                      PopupMenuItem(
+                        value: 'delete',
+                        child: LText(
+                          '删除当前图片',
+                          style: const TextStyle(color: AppColors.warning),
+                        ),
+                      ),
+                      const PopupMenuDivider(),
+                    ],
+                    PopupMenuItem(
+                      value: 'replace_all',
+                      child: LText('清空图片并重新导入'),
+                    ),
                   ],
                 ),
                 Expanded(
@@ -6821,4 +7360,99 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ],
         ),
       );
+}
+
+class _PageInsertDivider extends StatefulWidget {
+  const _PageInsertDivider({
+    super.key,
+    required this.tooltip,
+    required this.onPressed,
+    this.compact = false,
+  });
+
+  final String tooltip;
+  final VoidCallback onPressed;
+  final bool compact;
+
+  @override
+  State<_PageInsertDivider> createState() => _PageInsertDividerState();
+}
+
+class _PageInsertDividerState extends State<_PageInsertDivider> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final active = _hovered;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Tooltip(
+        message: widget.tooltip,
+        waitDuration: const Duration(milliseconds: 250),
+        child: InkWell(
+          onTap: widget.onPressed,
+          borderRadius: BorderRadius.circular(10),
+          child: SizedBox(
+            height: widget.compact ? 22 : 20,
+            child: Row(
+              children: [
+                Expanded(
+                  child: Divider(
+                    height: 1,
+                    thickness: active ? 1.5 : 1,
+                    color: active ? AppColors.pink : AppColors.line,
+                  ),
+                ),
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 120),
+                  margin: const EdgeInsets.symmetric(horizontal: 6),
+                  padding: EdgeInsets.symmetric(
+                    horizontal: active ? 8 : 5,
+                    vertical: 1.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: active ? AppColors.blush : Colors.white,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: active ? AppColors.pink : AppColors.line,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.add,
+                        size: 12,
+                        color: active ? AppColors.pink : AppColors.muted,
+                      ),
+                      if (active || widget.compact) ...[
+                        const SizedBox(width: 2),
+                        LText(
+                          '插入图片',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: active ? AppColors.pink : AppColors.muted,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: Divider(
+                    height: 1,
+                    thickness: active ? 1.5 : 1,
+                    color: active ? AppColors.pink : AppColors.line,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

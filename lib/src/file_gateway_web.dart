@@ -115,12 +115,14 @@ Future<OpenedBinaryFile?> openProjectFile() async {
   );
 }
 
-Future<List<OpenedBinaryFile>?> pickImageFiles() async {
+Future<List<OpenedBinaryFile>?> pickImageFiles({
+  bool allowMultiple = true,
+}) async {
   final bridge = _desktopBridge;
   if (bridge == null) {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.image,
-      allowMultiple: true,
+      allowMultiple: allowMultiple,
       withData: true,
     );
     if (result == null) return null;
@@ -130,8 +132,11 @@ Future<List<OpenedBinaryFile>?> pickImageFiles() async {
           OpenedBinaryFile(name: file.name, bytes: file.bytes!),
     ];
   }
-  final pickPromise =
-      bridge.callMethod<JSPromise<JSAny?>>('pickImagePaths'.toJS);
+  final pickRequest = <String, Object>{'allowMultiple': allowMultiple}.jsify()!;
+  final pickPromise = bridge.callMethod<JSPromise<JSAny?>>(
+    'pickImagePaths'.toJS,
+    pickRequest,
+  );
   final picked = await pickPromise.toDart;
   if (picked == null) return null;
   final entries = jsonDecode((picked as JSString).toDart) as List<dynamic>;

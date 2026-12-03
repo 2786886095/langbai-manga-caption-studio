@@ -77,6 +77,7 @@ Uint8List _encodeProjectDocument(
   final json = <String, Object?>{
     'format': format,
     'schemaVersion': 3,
+    if (pages.isEmpty) 'allowEmptyPages': true,
     if (revision != null) 'revision': revision,
     'savedAt': DateTime.now().toUtc().toIso8601String(),
     'script': script,
@@ -448,7 +449,8 @@ Future<ProjectData> _decodeProjectRoot(
 }) async {
   final revision = _decodeRevision(root);
   final rawPages = root['pages'];
-  if (rawPages is! List || rawPages.isEmpty) {
+  if (rawPages is! List ||
+      (rawPages.isEmpty && root['allowEmptyPages'] != true)) {
     throw const FormatException('工程中没有图片页面');
   }
   final pages = <ImagePage>[];
@@ -598,7 +600,9 @@ Future<ProjectData> _decodeProjectRoot(
     }
     rethrow;
   }
-  if (pages.isEmpty) throw const FormatException('工程中没有可读取的页面');
+  if (pages.isEmpty && root['allowEmptyPages'] != true) {
+    throw const FormatException('工程中没有可读取的页面');
+  }
   pages.sort((a, b) => a.orderRank.compareTo(b.orderRank));
   for (var i = 0; i < pages.length; i++) {
     pages[i].orderRank = i;

@@ -29,10 +29,12 @@ Future<OpenedBinaryFile?> openProjectFile() async {
   return OpenedBinaryFile(name: file.name, bytes: file.bytes!, path: file.path);
 }
 
-Future<List<OpenedBinaryFile>?> pickImageFiles() async {
+Future<List<OpenedBinaryFile>?> pickImageFiles({
+  bool allowMultiple = true,
+}) async {
   final result = await FilePicker.platform.pickFiles(
     type: FileType.image,
-    allowMultiple: true,
+    allowMultiple: allowMultiple,
     withData: true,
   );
   if (result == null) return null;

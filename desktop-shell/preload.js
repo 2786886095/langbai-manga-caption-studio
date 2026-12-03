@@ -3,7 +3,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('desktopBridge', {
   saveFile: (request) => ipcRenderer.invoke('desktop:save-file', request),
   openProject: () => ipcRenderer.invoke('desktop:open-project'),
-  pickImagePaths: () => ipcRenderer.invoke('desktop:pick-image-paths'),
+  pickImagePaths: (request) => ipcRenderer.invoke('desktop:pick-image-paths', request),
   readImageFile: (request) => ipcRenderer.invoke('desktop:read-image-file', request),
   loadStickerLibrary: () => ipcRenderer.invoke('desktop:load-sticker-library'),
   saveStickerLibrary: (request) => ipcRenderer.invoke('desktop:save-sticker-library', request),
