@@ -51,7 +51,15 @@ class TextLayoutService {
             fontSize: size,
             height: bubble.lineHeight,
             letterSpacing: bubble.letterSpacing,
-            fontWeight: ui.FontWeight.w600,
+            // Drive semi-bold weight through the OpenType `wght` axis while
+            // keeping FontStyle weight at w400 so Skia/FreeType WebGL glyph
+            // atlases never synthesize fake-bold (`FT_Outline_EmboldenXY`)
+            // and clip tall CJK ascenders on variable (usWeightClass 100/200)
+            // or single-face Regular (usWeightClass 400) fonts.
+            fontWeight: ui.FontWeight.w400,
+            fontVariations: const <ui.FontVariation>[
+              ui.FontVariation('wght', 600),
+            ],
           ),
         ),
         textAlign: bubble.textAlign,

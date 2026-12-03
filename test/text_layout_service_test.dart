@@ -615,6 +615,34 @@ void recoveryTests() {
     expect(restored.pages.single.placements.single.fontAssetId,
         fontAssetIdForBytes(fontBytes));
   });
+
+  test(
+      'uses wght=600 variation with w400 style weight to avoid synthetic embolden top clipping',
+      () {
+    final bubble = _bubble().copyWith(
+      caption: const CaptionLine(
+        speaker: '',
+        text: '这家店的草莓巴菲超有名，快尝尝！',
+      ),
+      textStrokeWidth: 3,
+    );
+    final result = _service.layout(bubble);
+    addTearDown(result.dispose);
+
+    final fillStyle = (result.painter.text! as TextSpan).style!;
+    expect(fillStyle.fontWeight, ui.FontWeight.w400);
+    expect(
+      fillStyle.fontVariations,
+      const <ui.FontVariation>[ui.FontVariation('wght', 600)],
+    );
+
+    final strokeStyle = (result.strokePainter!.text! as TextSpan).style!;
+    expect(strokeStyle.fontWeight, ui.FontWeight.w400);
+    expect(
+      strokeStyle.fontVariations,
+      const <ui.FontVariation>[ui.FontVariation('wght', 600)],
+    );
+  });
 }
 
 BubblePlacement _bubble() => const BubblePlacement(

@@ -41,6 +41,127 @@
     For more details:
     * https://docs.flutter.dev/platform-integration/web/initialization
   -->
+  <script>
+    (function () {
+      function installCanvasKitGlyphClipFix(ck) {
+        if (!ck || ck.__bcsGlyphClipFixed) return;
+        ck.__bcsGlyphClipFixed = true;
+
+        function normalizeFontStyleWeight(ts) {
+          if (!ts || typeof ts !== 'object') return ts;
+          var fs = ts.fontStyle;
+          var wObj = fs && fs.weight;
+          var wVal = wObj && typeof wObj.value === 'number' ? wObj.value : 400;
+          if (wVal > 400 && ck.FontWeight && ck.FontWeight.Normal) {
+            var targetWght = Math.min(900, wVal);
+            var vars = Array.isArray(ts.fontVariations)
+              ? ts.fontVariations.slice()
+              : [];
+            var hasWght = false;
+            for (var i = 0; i < vars.length; i++) {
+              if (vars[i] && vars[i].axis === 'wght') {
+                hasWght = true;
+                break;
+              }
+            }
+            if (!hasWght) {
+              vars.push({ axis: 'wght', value: targetWght });
+            }
+            ts.fontVariations = vars;
+            ts.fontStyle = Object.assign({}, fs, {
+              weight: ck.FontWeight.Normal,
+            });
+          }
+          return ts;
+        }
+
+        function normalizeParagraphStyle(ps) {
+          if (!ps || typeof ps !== 'object') return ps;
+          ps.disableHinting = true;
+          if (ps.textStyle) normalizeFontStyleWeight(ps.textStyle);
+          if (
+            ps.strutStyle &&
+            ps.strutStyle.fontStyle &&
+            ck.FontWeight &&
+            ck.FontWeight.Normal
+          ) {
+            var sw = ps.strutStyle.fontStyle.weight;
+            if (sw && typeof sw.value === 'number' && sw.value > 400) {
+              ps.strutStyle.fontStyle = Object.assign(
+                {},
+                ps.strutStyle.fontStyle,
+                { weight: ck.FontWeight.Normal }
+              );
+            }
+          }
+          return ps;
+        }
+
+        if (typeof ck.TextStyle === 'function') {
+          var origTS = ck.TextStyle;
+          ck.TextStyle = function (ts) {
+            if (ts && typeof ts === 'object') normalizeFontStyleWeight(ts);
+            return origTS.call(this, ts);
+          };
+        }
+
+        if (typeof ck.ParagraphStyle === 'function') {
+          var origPS = ck.ParagraphStyle;
+          ck.ParagraphStyle = function (ps) {
+            if (ps && typeof ps === 'object') normalizeParagraphStyle(ps);
+            return origPS.call(this, ps);
+          };
+        }
+
+        if (ck.ParagraphBuilder) {
+          var builders = [
+            'Make',
+            'MakeFromFontProvider',
+            'MakeFromFontCollection',
+          ];
+          for (var b = 0; b < builders.length; b++) {
+            (function (fnName) {
+              var orig = ck.ParagraphBuilder[fnName];
+              if (typeof orig === 'function') {
+                ck.ParagraphBuilder[fnName] = function (ps) {
+                  normalizeParagraphStyle(ps);
+                  return orig.apply(this, arguments);
+                };
+              }
+            })(builders[b]);
+          }
+          if (ck.ParagraphBuilder.prototype) {
+            var pushers = ['pushStyle', 'pushPaintStyle'];
+            for (var p = 0; p < pushers.length; p++) {
+              (function (mName) {
+                var origM = ck.ParagraphBuilder.prototype[mName];
+                if (typeof origM === 'function') {
+                  ck.ParagraphBuilder.prototype[mName] = function (ts) {
+                    normalizeFontStyleWeight(ts);
+                    return origM.apply(this, arguments);
+                  };
+                }
+              })(pushers[p]);
+            }
+          }
+        }
+      }
+
+      var _ck = window.flutterCanvasKit;
+      if (_ck) installCanvasKitGlyphClipFix(_ck);
+      Object.defineProperty(window, 'flutterCanvasKit', {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          return _ck;
+        },
+        set: function (ck) {
+          _ck = ck;
+          installCanvasKitGlyphClipFix(ck);
+        },
+      });
+    })();
+  </script>
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>
