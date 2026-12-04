@@ -137,6 +137,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   List<DocumentCommand> get _undoStack => _history.undoEntries;
   List<DocumentCommand> get _redoStack => _history.redoEntries;
   final ValueNotifier<int> _canvasRevision = ValueNotifier(0);
+  final ValueNotifier<MouseCursor> _canvasCursor =
+      ValueNotifier<MouseCursor>(SystemMouseCursors.basic);
+  bool _dragMutated = false;
   Timer? _autoSaveTimer;
   ProjectDocument? _lastSavedCheckpoint;
   ProjectDocument? _previousSavedCheckpoint;
@@ -437,6 +440,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     _clearActiveSourceImage();
     _disposePages(_pages);
     _canvasRevision.dispose();
+    _canvasCursor.dispose();
     _exportProgress.dispose();
     _script.dispose();
     _commandFocus.dispose();
@@ -560,6 +564,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _finishEdit() {
+    if (_dragMutated) {
+      _dragMutated = false;
+      _markDirty();
+    }
     _history.finishGroup();
     _commandGroup = null;
     _commandLabel = '编辑对象';
@@ -1910,7 +1918,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       );
     }
     page.approved = false;
-    _markDirty();
+    _dragMutated = true;
+    _dirty = true;
+    _autoSaveFailed = false;
+    _saveError = null;
     _canvasRevision.value++;
   }
 
@@ -3170,7 +3181,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     if (page == null || page.placedImages.isEmpty) return;
     page.placedImages[_selectedImage] = image;
     page.approved = false;
-    _markDirty();
+    _dragMutated = true;
+    _dirty = true;
+    _autoSaveFailed = false;
+    _saveError = null;
     _canvasRevision.value++;
   }
 
@@ -6002,36 +6016,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   );
                 }
 
-                void applyPointerSelection(
-                  (_CanvasSelection, int, _DragMode)? interaction, {
-                  bool beginDrag = false,
-                }) {
-                  setState(() {
-                    if (interaction == null) {
-                      _selectionVisible = false;
-                      _canvasSelection = _CanvasSelection.none;
-                      _dragMode = null;
-                      _hoverMode = null;
-                      return;
-                    }
-                    _canvasSelection = interaction.$1;
-                    if (interaction.$1 == _CanvasSelection.bubble) {
-                      _selectedBubble = interaction.$2;
-                    } else {
-                      _selectedImage = interaction.$2;
-                    }
-                    _selectionVisible = true;
-                    _inspectorVisible = true;
-                    if (beginDrag) {
-                      _dragMode = interaction.$3;
-                      _hoverMode = interaction.$3;
-                    }
-                  });
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    if (mounted) _canvasRevision.value++;
-                  });
-                }
-
                 MouseCursor cursorFor(_DragMode? mode) => switch (mode) {
                       _DragMode.topLeft ||
                       _DragMode.bottomRight =>
@@ -6050,24 +6034,95 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       null => SystemMouseCursors.basic,
                     };
 
+                void updateCanvasCursor() {
+                  final next = cursorFor(_dragMode ?? _hoverMode);
+                  if (_canvasCursor.value != next) {
+                    _canvasCursor.value = next;
+                  }
+                }
+
+                void applyPointerSelection(
+                  (_CanvasSelection, int, _DragMode)? interaction, {
+                  bool beginDrag = false,
+                }) {
+                  if (interaction == null) {
+                    if (!_selectionVisible &&
+                        _canvasSelection == _CanvasSelection.none &&
+                        _dragMode == null) {
+                      _hoverMode = null;
+                      updateCanvasCursor();
+                      return;
+                    }
+                    setState(() {
+                      _selectionVisible = false;
+                      _canvasSelection = _CanvasSelection.none;
+                      _dragMode = null;
+                      _hoverMode = null;
+                    });
+                    updateCanvasCursor();
+                    return;
+                  }
+                  final alreadySelected = _selectionVisible &&
+                      _inspectorVisible &&
+                      _canvasSelection == interaction.$1 &&
+                      (interaction.$1 == _CanvasSelection.bubble
+                          ? _selectedBubble == interaction.$2
+                          : _selectedImage == interaction.$2);
+                  if (alreadySelected) {
+                    if (beginDrag) {
+                      _dragMode = interaction.$3;
+                      _hoverMode = interaction.$3;
+                      updateCanvasCursor();
+                    }
+                    return;
+                  }
+                  setState(() {
+                    _canvasSelection = interaction.$1;
+                    if (interaction.$1 == _CanvasSelection.bubble) {
+                      _selectedBubble = interaction.$2;
+                    } else {
+                      _selectedImage = interaction.$2;
+                    }
+                    _selectionVisible = true;
+                    _inspectorVisible = true;
+                    if (beginDrag) {
+                      _dragMode = interaction.$3;
+                      _hoverMode = interaction.$3;
+                    }
+                  });
+                  updateCanvasCursor();
+                }
+
+                final activeBackgroundRaster =
+                    _activeSourcePageId == page.pageId &&
+                            _activeSourceImage != null
+                        ? _activeSourceImage!
+                        : page.image;
+
                 return InteractiveViewer(
                   panEnabled: _canvasSelection == _CanvasSelection.none,
                   scaleEnabled: true,
                   child: Center(
-                    child: MouseRegion(
-                      cursor: cursorFor(_dragMode ?? _hoverMode),
-                      onHover: (event) {
-                        if (_dragMode != null) return;
-                        final mode = interactionAt(event.localPosition)?.$3;
-                        if (mode != _hoverMode) {
-                          setState(() => _hoverMode = mode);
-                        }
-                      },
-                      onExit: (_) {
-                        if (_dragMode == null && _hoverMode != null) {
-                          setState(() => _hoverMode = null);
-                        }
-                      },
+                    child: ValueListenableBuilder<MouseCursor>(
+                      valueListenable: _canvasCursor,
+                      builder: (context, cursor, child) => MouseRegion(
+                        cursor: cursor,
+                        onHover: (event) {
+                          if (_dragMode != null) return;
+                          final mode = interactionAt(event.localPosition)?.$3;
+                          if (mode != _hoverMode) {
+                            _hoverMode = mode;
+                            updateCanvasCursor();
+                          }
+                        },
+                        onExit: (_) {
+                          if (_dragMode == null && _hoverMode != null) {
+                            _hoverMode = null;
+                            updateCanvasCursor();
+                          }
+                        },
+                        child: child,
+                      ),
                       child: Listener(
                         behavior: HitTestBehavior.opaque,
                         onPointerDown: (event) {
@@ -6266,10 +6321,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           onPanEnd: (_) {
                             _finishEdit();
                             setState(() => _dragMode = null);
+                            updateCanvasCursor();
                           },
                           onPanCancel: () {
                             _finishEdit();
                             setState(() => _dragMode = null);
+                            updateCanvasCursor();
                           },
                           child: Container(
                             width: width,
@@ -6283,15 +6340,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                               fit: StackFit.expand,
                               children: [
                                 RepaintBoundary(
+                                  child: RawImage(
+                                    image: activeBackgroundRaster,
+                                    fit: BoxFit.fill,
+                                    filterQuality: FilterQuality.high,
+                                  ),
+                                ),
+                                RepaintBoundary(
                                   child: ManagedPagePaint(
-                                    key: ValueKey((
-                                      page.pageId,
-                                      _selectionVisible ? _selectedBubble : -1,
-                                      _canvasSelection,
-                                      _selectionVisible ? _selectedImage : -1,
-                                    )),
+                                    key: ValueKey(page.pageId),
                                     painter: PagePainter(
                                       page: page,
+                                      paintBackground: false,
                                       sourceImage:
                                           _activeSourcePageId == page.pageId
                                               ? _activeSourceImage
@@ -7245,14 +7305,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                SizedBox(
-                  width: previewWidth,
-                  height: previewHeight,
-                  child: CustomPaint(
-                    painter: BubbleShapePreviewPainter(
-                      shape: shape,
-                      strokeColor: selected ? AppColors.pink : AppColors.ink,
-                      fillColor: selected ? AppColors.blush : Colors.white,
+                RepaintBoundary(
+                  child: SizedBox(
+                    width: previewWidth,
+                    height: previewHeight,
+                    child: CustomPaint(
+                      painter: BubbleShapePreviewPainter(
+                        shape: shape,
+                        strokeColor: selected ? AppColors.pink : AppColors.ink,
+                        fillColor: selected ? AppColors.blush : Colors.white,
+                      ),
                     ),
                   ),
                 ),

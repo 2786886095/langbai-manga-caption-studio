@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -914,7 +915,143 @@ Path _safeUnion(Path body, Path tail) {
     ..addPath(tail, Offset.zero);
 }
 
-Path bubbleOutlinePath(Rect rect, BubblePlacement bubble) {
+// ---------------------------------------------------------------------------
+// Local-origin LRU geometry cache (eliminates per-frame Path.combine, trig,
+// dash metric probing, and needle generation during drag / hover / repaint)
+// ---------------------------------------------------------------------------
+
+typedef _BubbleGeometryKey = (
+  BubbleShape,
+  TailDirection,
+  double,
+  double,
+  double,
+  bool,
+);
+
+class _CachedBubbleGeometry {
+  const _CachedBubbleGeometry({
+    required this.outlinePath,
+    required this.hitBounds,
+    this.whisperDashPath,
+    this.flashNeedlesPath,
+    this.thoughtCircles = const [],
+  });
+
+  final Path outlinePath;
+  final Rect hitBounds;
+  final Path? whisperDashPath;
+  final Path? flashNeedlesPath;
+  final List<({Offset center, double radius})> thoughtCircles;
+}
+
+const int _maxGeometryCacheEntries = 256;
+final LinkedHashMap<_BubbleGeometryKey, _CachedBubbleGeometry>
+    _bubbleGeometryCache =
+    LinkedHashMap<_BubbleGeometryKey, _CachedBubbleGeometry>();
+
+@visibleForTesting
+int get debugBubbleGeometryCacheLength => _bubbleGeometryCache.length;
+
+@visibleForTesting
+void debugClearBubbleGeometryCache() => _bubbleGeometryCache.clear();
+
+_CachedBubbleGeometry _cachedBubbleGeometry({
+  required double width,
+  required double height,
+  required BubbleShape shape,
+  required TailDirection tailDirection,
+  required double strokeWidth,
+  required bool isThumbnail,
+}) {
+  final normalizedTail =
+      bubbleHasPointer(shape) ? tailDirection : TailDirection.downRight;
+  final strokeSensitive =
+      shape == BubbleShape.whisper || shape == BubbleShape.flash;
+  final normalizedStroke = strokeSensitive ? strokeWidth : 0.0;
+  final normalizedThumb = strokeSensitive ? isThumbnail : false;
+  final key = (
+    shape,
+    normalizedTail,
+    width,
+    height,
+    normalizedStroke,
+    normalizedThumb,
+  );
+  final existing = _bubbleGeometryCache.remove(key);
+  if (existing != null) {
+    _bubbleGeometryCache[key] = existing;
+    return existing;
+  }
+
+  final localRect = Rect.fromLTWH(0, 0, width, height);
+  final localBubble = BubblePlacement(
+    caption: const CaptionLine(speaker: '', text: ''),
+    x: 0,
+    y: 0,
+    width: width,
+    height: height,
+    shape: shape,
+    tailDirection: normalizedTail,
+    strokeWidth: strokeWidth,
+  );
+
+  final outlinePath = _buildBubbleOutlinePath(localRect, localBubble);
+  var hitBounds = outlinePath.getBounds();
+  List<({Offset center, double radius})> thoughtCircles = const [];
+  Path? whisperDashPath;
+  Path? flashNeedlesPath;
+
+  if (shape == BubbleShape.thought) {
+    final tail = bubbleTailGeometry(localRect, localBubble);
+    thoughtCircles = _thoughtTailCircles(
+      localRect,
+      tail,
+      cloudPath: outlinePath,
+    );
+    for (final c in thoughtCircles) {
+      hitBounds = hitBounds.expandToInclude(
+        Rect.fromCircle(center: c.center, radius: c.radius),
+      );
+    }
+  } else if (shape == BubbleShape.whisper && strokeWidth > 0) {
+    final shortest = math.max(1.0, localRect.shortestSide);
+    final fineWidth = math.max(
+      0.9,
+      strokeWidth * (isThumbnail ? .85 : .74),
+    );
+    final targetDash = (fineWidth * 2.8 + shortest * .025).clamp(5.0, 20.0);
+    final targetGap = (fineWidth * 2.4 + shortest * .022).clamp(4.5, 18.0);
+    final tail = bubbleTailGeometry(localRect, localBubble);
+    whisperDashPath = _buildAlignedDashedPath(
+      outlinePath,
+      targetDash: targetDash,
+      targetGap: targetGap,
+      anchorPoint: tail.tip,
+    );
+  } else if (shape == BubbleShape.flash && strokeWidth > 0) {
+    flashNeedlesPath = _flashNeedlesPath(
+      localRect,
+      strokeWidth,
+      isThumbnail: isThumbnail,
+    );
+  }
+
+  final entry = _CachedBubbleGeometry(
+    outlinePath: outlinePath,
+    hitBounds: hitBounds,
+    whisperDashPath: whisperDashPath,
+    flashNeedlesPath: flashNeedlesPath,
+    thoughtCircles: thoughtCircles,
+  );
+  _bubbleGeometryCache[key] = entry;
+  while (_bubbleGeometryCache.length > _maxGeometryCacheEntries) {
+    _bubbleGeometryCache.remove(_bubbleGeometryCache.keys.first);
+  }
+  return entry;
+}
+
+Path _buildBubbleOutlinePath(Rect rect, BubblePlacement bubble) {
   if (bubble.shape == BubbleShape.plainText) return Path();
   if (bubble.shape == BubbleShape.shout) {
     return _shoutBurstPath(rect, tailDirection: bubble.tailDirection);
@@ -934,6 +1071,22 @@ Path bubbleOutlinePath(Rect rect, BubblePlacement bubble) {
   return _safeUnion(body, tail);
 }
 
+Path bubbleOutlinePath(Rect rect, BubblePlacement bubble) {
+  if (bubble.shape == BubbleShape.plainText) return Path();
+  final geom = _cachedBubbleGeometry(
+    width: rect.width,
+    height: rect.height,
+    shape: bubble.shape,
+    tailDirection: bubble.tailDirection,
+    strokeWidth: 0,
+    isThumbnail: false,
+  );
+  if (rect.left == 0 && rect.top == 0) {
+    return geom.outlinePath;
+  }
+  return geom.outlinePath.shift(rect.topLeft);
+}
+
 bool bubbleContainsPoint(BubblePlacement bubble, Offset point) {
   final rect = Rect.fromLTWH(
     bubble.x,
@@ -942,14 +1095,28 @@ bool bubbleContainsPoint(BubblePlacement bubble, Offset point) {
     bubble.height,
   );
   if (bubble.shape == BubbleShape.plainText) return rect.contains(point);
-  final shapePath = bubbleOutlinePath(rect, bubble);
-  if (shapePath.contains(point)) return true;
-  if (!bubbleHasPointer(bubble.shape)) return false;
-
+  // Fast O(1) padded bounding-box reject before touching any path geometry.
+  final margin = math.max(56.0, rect.shortestSide * 0.55);
+  if (point.dx < rect.left - margin ||
+      point.dx > rect.right + margin ||
+      point.dy < rect.top - margin ||
+      point.dy > rect.bottom + margin) {
+    return false;
+  }
+  final localPoint = point - rect.topLeft;
+  final geom = _cachedBubbleGeometry(
+    width: rect.width,
+    height: rect.height,
+    shape: bubble.shape,
+    tailDirection: bubble.tailDirection,
+    strokeWidth: 0,
+    isThumbnail: false,
+  );
+  if (!geom.hitBounds.contains(localPoint)) return false;
+  if (geom.outlinePath.contains(localPoint)) return true;
   if (bubble.shape != BubbleShape.thought) return false;
-  final tail = bubbleTailGeometry(rect, bubble);
-  for (final circle in _thoughtTailCircles(rect, tail, cloudPath: shapePath)) {
-    if ((point - circle.center).distance <= circle.radius) return true;
+  for (final circle in geom.thoughtCircles) {
+    if ((localPoint - circle.center).distance <= circle.radius) return true;
   }
   return false;
 }
@@ -1037,230 +1204,229 @@ void _paintBubbleBody(
         ..strokeMiterLimit = miterLimit
         ..isAntiAlias = true;
 
-  switch (bubble.shape) {
-    case BubbleShape.plainText:
-      return;
+  final localRect = Rect.fromLTWH(0, 0, sourceRect.width, sourceRect.height);
+  final geom = _cachedBubbleGeometry(
+    width: sourceRect.width,
+    height: sourceRect.height,
+    shape: bubble.shape,
+    tailDirection: bubble.tailDirection,
+    strokeWidth: strokeWidth,
+    isThumbnail: isThumbnail,
+  );
 
-    case BubbleShape.ellipse:
-      // Pure, crisp classic manga dialogue oval with seamless curved tail.
-      final combined = bubbleOutlinePath(sourceRect, bubble);
-      if (opacity > 0) canvas.drawPath(combined, fill);
-      if (hasStroke) {
-        canvas.drawPath(combined, makeStroke(join: StrokeJoin.round));
-      }
-      return;
+  canvas.save();
+  canvas.translate(sourceRect.left, sourceRect.top);
+  try {
+    switch (bubble.shape) {
+      case BubbleShape.plainText:
+        return;
 
-    case BubbleShape.thought:
-      // Pure snow-white plush hand-drawn cloud + curved trail of 3 crisp beads.
-      final cloud = _thoughtCloudPath(sourceRect);
-      final tail = bubbleTailGeometry(sourceRect, bubble);
-      final stroke = makeStroke(join: StrokeJoin.round, cap: StrokeCap.round);
-      if (opacity > 0) canvas.drawPath(cloud, fill);
-      if (hasStroke) canvas.drawPath(cloud, stroke);
-      for (final circle in _thoughtTailCircles(
-        sourceRect,
-        tail,
-        cloudPath: cloud,
-      )) {
-        if (opacity > 0) canvas.drawCircle(circle.center, circle.radius, fill);
-        if (hasStroke) canvas.drawCircle(circle.center, circle.radius, stroke);
-      }
-      return;
+      case BubbleShape.ellipse:
+        // Pure, crisp classic manga dialogue oval with seamless curved tail.
+        final combined = geom.outlinePath;
+        if (opacity > 0) canvas.drawPath(combined, fill);
+        if (hasStroke) {
+          canvas.drawPath(combined, makeStroke(join: StrokeJoin.round));
+        }
+        return;
 
-    case BubbleShape.whisper:
-      // Clean, refined manga whisper: crisp white fill + evenly spaced fine
-      // round-capped dashes cleanly closing the tail tip (zero muddy blur).
-      final combined = bubbleOutlinePath(sourceRect, bubble);
-      final tail = bubbleTailGeometry(sourceRect, bubble);
-      if (opacity > 0) canvas.drawPath(combined, fill);
-      if (hasStroke) {
-        final fineWidth = math.max(
-          0.9,
-          strokeWidth * (isThumbnail ? .85 : .74),
-        );
-        final whisperStroke = makeStroke(
-          width: fineWidth,
-          color: strokeColorOverride ?? const Color(0xff23262e),
-          join: StrokeJoin.round,
-          cap: StrokeCap.round,
-        );
-        final targetDash = (fineWidth * 2.8 + shortest * .025).clamp(5.0, 20.0);
-        final targetGap = (fineWidth * 2.4 + shortest * .022).clamp(4.5, 18.0);
-        _drawAlignedDashedPath(
-          canvas,
-          combined,
-          whisperStroke,
-          targetDash: targetDash,
-          targetGap: targetGap,
-          anchorPoint: tail.tip,
-        );
-      }
-      return;
+      case BubbleShape.thought:
+        // Pure snow-white plush hand-drawn cloud + curved trail of 3 crisp beads.
+        final cloud = geom.outlinePath;
+        final stroke = makeStroke(join: StrokeJoin.round, cap: StrokeCap.round);
+        if (opacity > 0) canvas.drawPath(cloud, fill);
+        if (hasStroke) canvas.drawPath(cloud, stroke);
+        for (final circle in geom.thoughtCircles) {
+          if (opacity > 0) {
+            canvas.drawCircle(circle.center, circle.radius, fill);
+          }
+          if (hasStroke) {
+            canvas.drawCircle(circle.center, circle.radius, stroke);
+          }
+        }
+        return;
 
-    case BubbleShape.softGlow:
-      // Pure borderless feathered white glow (webtoon / shojo memory standard,
-      // with zero noisy dotted outlines or plastic star stickers).
-      final sigma = (shortest * .115).clamp(3.0, 24.0);
-      final fillAlpha = fillColor.opacity * opacity;
-      if (fillAlpha > 0) {
-        final outerRect =
-            sourceRect.deflate(math.min(shortest * .10, sigma * .32));
-        canvas.drawOval(
-          outerRect,
-          Paint()
-            ..color = fillColor.withOpacity(fillAlpha * .78)
-            ..maskFilter = MaskFilter.blur(BlurStyle.normal, sigma),
-        );
-        final innerRect =
-            sourceRect.deflate(math.min(shortest * .22, sigma * .78));
-        canvas.drawOval(
-          innerRect,
-          Paint()
-            ..color = fillColor.withOpacity(fillAlpha)
-            ..maskFilter = MaskFilter.blur(BlurStyle.normal, sigma * .42),
-        );
-      }
-      return;
+      case BubbleShape.whisper:
+        // Clean, refined manga whisper: crisp white fill + pre-baked aligned
+        // round-capped dashes cleanly closing the tail tip (zero per-frame
+        // metric probing).
+        final combined = geom.outlinePath;
+        if (opacity > 0) canvas.drawPath(combined, fill);
+        final dashPath = geom.whisperDashPath;
+        if (hasStroke && dashPath != null) {
+          final fineWidth = math.max(
+            0.9,
+            strokeWidth * (isThumbnail ? .85 : .74),
+          );
+          final whisperStroke = makeStroke(
+            width: fineWidth,
+            color: strokeColorOverride ?? const Color(0xff23262e),
+            join: StrokeJoin.round,
+            cap: StrokeCap.round,
+          );
+          canvas.drawPath(dashPath, whisperStroke);
+        }
+        return;
 
-    case BubbleShape.wavy:
-      // Clean broad melting-wave trembling balloon + swaying S-tail.
-      final combined = bubbleOutlinePath(sourceRect, bubble);
-      if (opacity > 0) canvas.drawPath(combined, fill);
-      if (hasStroke) {
-        canvas.drawPath(combined, makeStroke(join: StrokeJoin.round));
-      }
-      return;
-
-    case BubbleShape.shout:
-      // Pure, bold shonen starburst with seamless integrated sharp pointer tail.
-      final burst = _shoutBurstPath(
-        sourceRect,
-        tailDirection: bubble.tailDirection,
-      );
-      if (opacity > 0) canvas.drawPath(burst, fill);
-      if (hasStroke) {
-        canvas.drawPath(
-          burst,
-          makeStroke(
-            width: strokeWidth * 1.08,
-            join: StrokeJoin.miter,
-            cap: StrokeCap.butt,
-            miterLimit: 12,
-          ),
-        );
-      }
-      return;
-
-    case BubbleShape.flash:
-      // Authentic ultra-dense Japanese manga Uni-Flash (sea-urchin burst).
-      if (opacity > 0) {
-        final outerSigma = (shortest * .085).clamp(2.5, 16.0);
-        final innerSigma = (shortest * .04).clamp(1.5, 8.0);
-        canvas.drawOval(
-          sourceRect.deflate(shortest * .04),
-          Paint()
-            ..color = fillColor.withOpacity(opacity * .80)
-            ..maskFilter = MaskFilter.blur(BlurStyle.normal, outerSigma),
-        );
-        final coreInset = (shortest * .15).clamp(3.0, 32.0);
-        final innerCore = sourceRect.deflate(
-          math.min(shortest * .24, coreInset),
-        );
-        if (innerCore.width > 2 && innerCore.height > 2) {
+      case BubbleShape.softGlow:
+        // Pure borderless feathered white glow (webtoon / shojo memory standard,
+        // with zero noisy dotted outlines or plastic star stickers).
+        final sigma = (shortest * .115).clamp(3.0, 24.0);
+        final fillAlpha = fillColor.opacity * opacity;
+        if (fillAlpha > 0) {
+          final outerRect =
+              localRect.deflate(math.min(shortest * .10, sigma * .32));
           canvas.drawOval(
-            innerCore,
+            outerRect,
             Paint()
-              ..color = fillColor.withOpacity(opacity)
-              ..maskFilter = MaskFilter.blur(BlurStyle.normal, innerSigma),
+              ..color = fillColor.withOpacity(fillAlpha * .78)
+              ..maskFilter = MaskFilter.blur(BlurStyle.normal, sigma),
+          );
+          final innerRect =
+              localRect.deflate(math.min(shortest * .22, sigma * .78));
+          canvas.drawOval(
+            innerRect,
+            Paint()
+              ..color = fillColor.withOpacity(fillAlpha)
+              ..maskFilter = MaskFilter.blur(BlurStyle.normal, sigma * .42),
           );
         }
-      }
-      if (hasStroke) {
-        final needles = _flashNeedlesPath(
-          sourceRect,
-          strokeWidth,
-          isThumbnail: isThumbnail,
-        );
-        canvas.drawPath(
-          needles,
-          Paint()
-            ..color = baseStrokeColor
-            ..style = PaintingStyle.fill
-            ..isAntiAlias = true,
-        );
-      }
-      return;
+        return;
 
-    case BubbleShape.gloom:
-      // Classic manga / webtoon dark-fill ("negative") menace balloon:
-      // deep charcoal ink fill + crisp outer white rim (keeps silhouette bold
-      // over dark night panels) + hand-rough dark contour.
-      final combined = bubbleOutlinePath(sourceRect, bubble);
-      final darkFillColor = strokeColorOverride ?? const Color(0xff16171d);
-      if (hasStroke) {
-        // Outer white halo rim separates the dark balloon cleanly from any background.
-        canvas.drawPath(
-          combined,
-          makeStroke(
-            width: strokeWidth * (isThumbnail ? 2.1 : 1.9),
-            color: Colors.white.withOpacity(math.max(.85, opacity)),
-            join: StrokeJoin.round,
-          ),
-        );
-      }
-      if (opacity > 0) {
-        canvas.drawPath(
-          combined,
-          Paint()
-            ..color = darkFillColor.withOpacity(opacity)
-            ..isAntiAlias = true,
-        );
-      }
-      if (hasStroke) {
-        canvas.drawPath(
-          combined,
-          makeStroke(
-            width: math.max(1.0, strokeWidth * .85),
-            color: darkFillColor,
-            join: StrokeJoin.round,
-          ),
-        );
-      }
-      return;
+      case BubbleShape.wavy:
+        // Clean broad melting-wave trembling balloon + swaying S-tail.
+        final combined = geom.outlinePath;
+        if (opacity > 0) canvas.drawPath(combined, fill);
+        if (hasStroke) {
+          canvas.drawPath(combined, makeStroke(join: StrokeJoin.round));
+        }
+        return;
 
-    case BubbleShape.electric:
-      // Pure, classic chamfered comms frame + bold Z-bolt lightning tail.
-      final combined = bubbleOutlinePath(sourceRect, bubble);
-      if (opacity > 0) canvas.drawPath(combined, fill);
-      if (hasStroke) {
-        canvas.drawPath(
-          combined,
-          makeStroke(join: StrokeJoin.miter, cap: StrokeCap.butt, miterLimit: 7),
-        );
-      }
-      return;
+      case BubbleShape.shout:
+        // Pure, bold shonen starburst with seamless integrated sharp pointer tail.
+        final burst = geom.outlinePath;
+        if (opacity > 0) canvas.drawPath(burst, fill);
+        if (hasStroke) {
+          canvas.drawPath(
+            burst,
+            makeStroke(
+              width: strokeWidth * 1.08,
+              join: StrokeJoin.miter,
+              cap: StrokeCap.butt,
+              miterLimit: 12,
+            ),
+          );
+        }
+        return;
 
-    case BubbleShape.rounded:
-      final shapePath = _bubbleShapePath(sourceRect, bubble.shape);
-      if (opacity > 0) canvas.drawPath(shapePath, fill);
-      if (hasStroke) {
-        canvas.drawPath(
-          shapePath,
-          makeStroke(join: StrokeJoin.miter, cap: StrokeCap.square),
-        );
-      }
-      return;
+      case BubbleShape.flash:
+        // Authentic ultra-dense Japanese manga Uni-Flash (sea-urchin burst).
+        if (opacity > 0) {
+          final outerSigma = (shortest * .085).clamp(2.5, 16.0);
+          final innerSigma = (shortest * .04).clamp(1.5, 8.0);
+          canvas.drawOval(
+            localRect.deflate(shortest * .04),
+            Paint()
+              ..color = fillColor.withOpacity(opacity * .80)
+              ..maskFilter = MaskFilter.blur(BlurStyle.normal, outerSigma),
+          );
+          final coreInset = (shortest * .15).clamp(3.0, 32.0);
+          final innerCore = localRect.deflate(
+            math.min(shortest * .24, coreInset),
+          );
+          if (innerCore.width > 2 && innerCore.height > 2) {
+            canvas.drawOval(
+              innerCore,
+              Paint()
+                ..color = fillColor.withOpacity(opacity)
+                ..maskFilter = MaskFilter.blur(BlurStyle.normal, innerSigma),
+            );
+          }
+        }
+        final needles = geom.flashNeedlesPath;
+        if (hasStroke && needles != null) {
+          canvas.drawPath(
+            needles,
+            Paint()
+              ..color = baseStrokeColor
+              ..style = PaintingStyle.fill
+              ..isAntiAlias = true,
+          );
+        }
+        return;
+
+      case BubbleShape.gloom:
+        // Classic manga / webtoon dark-fill ("negative") menace balloon:
+        // deep charcoal ink fill + crisp outer white rim (keeps silhouette bold
+        // over dark night panels) + hand-rough dark contour.
+        final combined = geom.outlinePath;
+        final darkFillColor = strokeColorOverride ?? const Color(0xff16171d);
+        if (hasStroke) {
+          // Outer white halo rim separates the dark balloon cleanly from any background.
+          canvas.drawPath(
+            combined,
+            makeStroke(
+              width: strokeWidth * (isThumbnail ? 2.1 : 1.9),
+              color: Colors.white.withOpacity(math.max(.85, opacity)),
+              join: StrokeJoin.round,
+            ),
+          );
+        }
+        if (opacity > 0) {
+          canvas.drawPath(
+            combined,
+            Paint()
+              ..color = darkFillColor.withOpacity(opacity)
+              ..isAntiAlias = true,
+          );
+        }
+        if (hasStroke) {
+          canvas.drawPath(
+            combined,
+            makeStroke(
+              width: math.max(1.0, strokeWidth * .85),
+              color: darkFillColor,
+              join: StrokeJoin.round,
+            ),
+          );
+        }
+        return;
+
+      case BubbleShape.electric:
+        // Pure, classic chamfered comms frame + bold Z-bolt lightning tail.
+        final combined = geom.outlinePath;
+        if (opacity > 0) canvas.drawPath(combined, fill);
+        if (hasStroke) {
+          canvas.drawPath(
+            combined,
+            makeStroke(join: StrokeJoin.miter, cap: StrokeCap.butt, miterLimit: 7),
+          );
+        }
+        return;
+
+      case BubbleShape.rounded:
+        final shapePath = geom.outlinePath;
+        if (opacity > 0) canvas.drawPath(shapePath, fill);
+        if (hasStroke) {
+          canvas.drawPath(
+            shapePath,
+            makeStroke(join: StrokeJoin.miter, cap: StrokeCap.square),
+          );
+        }
+        return;
+    }
+  } finally {
+    canvas.restore();
   }
 }
 
-void _drawAlignedDashedPath(
-  Canvas canvas,
-  Path path,
-  Paint paint, {
+Path _buildAlignedDashedPath(
+  Path path, {
   required double targetDash,
   required double targetGap,
   Offset? anchorPoint,
 }) {
+  final result = Path();
   final rawCycle = math.max(1.0, targetDash + targetGap);
   final dashRatio = (targetDash / rawCycle).clamp(.08, .85);
   for (final metric in path.computeMetrics()) {
@@ -1272,9 +1438,10 @@ void _drawAlignedDashedPath(
     final phase = _phaseAlignedToAnchor(metric, total, step, dash, anchorPoint);
 
     for (var i = 0; i < cycles; i++) {
-      _extractWrappedSegment(canvas, metric, total, phase + i * step, dash, paint);
+      _appendWrappedSegment(result, metric, total, phase + i * step, dash);
     }
   }
+  return result;
 }
 
 double _phaseAlignedToAnchor(
@@ -1303,22 +1470,21 @@ double _phaseAlignedToAnchor(
   return phase;
 }
 
-void _extractWrappedSegment(
-  Canvas canvas,
+void _appendWrappedSegment(
+  Path target,
   ui.PathMetric metric,
   double total,
   double rawStart,
   double length,
-  Paint paint,
 ) {
   var start = rawStart % total;
   if (start < 0) start += total;
   final end = start + length;
   if (end <= total) {
-    canvas.drawPath(metric.extractPath(start, end), paint);
+    target.addPath(metric.extractPath(start, end), Offset.zero);
   } else {
-    canvas.drawPath(metric.extractPath(start, total), paint);
-    canvas.drawPath(metric.extractPath(0, end - total), paint);
+    target.addPath(metric.extractPath(start, total), Offset.zero);
+    target.addPath(metric.extractPath(0, end - total), Offset.zero);
   }
 }
 
@@ -1464,7 +1630,11 @@ class _ManagedPagePaintState extends State<ManagedPagePaint> {
   void didUpdateWidget(covariant ManagedPagePaint oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.painter, widget.painter)) {
-      oldWidget.painter.releaseLayouts();
+      if (oldWidget.painter.page.pageId == widget.painter.page.pageId) {
+        widget.painter._adoptTextCacheFrom(oldWidget.painter);
+      } else {
+        oldWidget.painter.releaseLayouts();
+      }
     }
   }
 
@@ -1491,9 +1661,11 @@ class PagePainter extends CustomPainter {
     this.selectedIndex,
     this.selectedImageIndex,
     this.showBubbles = true,
+    this.paintBackground = true,
     this.sourceImage,
     super.repaint,
   }) : _paintSignature = Object.hashAll([
+          paintBackground,
           page.image,
           sourceImage,
           selectedIndex,
@@ -1539,10 +1711,24 @@ class PagePainter extends CustomPainter {
   final int? selectedIndex;
   final int? selectedImageIndex;
   final bool showBubbles;
+  final bool paintBackground;
   final ui.Image? sourceImage;
   final int _paintSignature;
   final Map<int, ({int signature, TextLayoutResult layout})> _textCache = {};
   final ValueNotifier<int> _layoutInvalidation = ValueNotifier(0);
+
+  void _adoptTextCacheFrom(PagePainter previous) {
+    if (previous._textCache.isEmpty) return;
+    for (final entry in previous._textCache.entries) {
+      final existing = _textCache[entry.key];
+      if (existing != null) {
+        entry.value.layout.dispose();
+      } else {
+        _textCache[entry.key] = entry.value;
+      }
+    }
+    previous._textCache.clear();
+  }
 
   /// Reusable and idempotent: a subsequent paint reconstructs its paragraphs.
   /// Call in a finally block after offscreen painting, or use ManagedPagePaint.
@@ -1577,21 +1763,31 @@ class PagePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final raster = sourceImage ?? page.image;
-    final source = Rect.fromLTWH(
-      0,
-      0,
-      raster.width.toDouble(),
-      raster.height.toDouble(),
-    );
     final destination = Offset.zero & size;
-    canvas.drawImageRect(
-      raster,
-      source,
-      destination,
-      Paint()..filterQuality = FilterQuality.high,
-    );
+    if (paintBackground) {
+      final raster = sourceImage ?? page.image;
+      final source = Rect.fromLTWH(
+        0,
+        0,
+        raster.width.toDouble(),
+        raster.height.toDouble(),
+      );
+      canvas.drawImageRect(
+        raster,
+        source,
+        destination,
+        Paint()..filterQuality = FilterQuality.high,
+      );
+    }
     if (!showBubbles) return;
+    if (_textCache.length > page.placements.length) {
+      final staleKeys = _textCache.keys
+          .where((k) => k >= page.placements.length)
+          .toList(growable: false);
+      for (final key in staleKeys) {
+        _textCache.remove(key)?.layout.dispose();
+      }
+    }
     final sx = size.width / page.originalWidth;
     final sy = size.height / page.originalHeight;
     canvas.save();
@@ -1693,10 +1889,19 @@ class PagePainter extends CustomPainter {
     double sy,
     PlacedImageLayer layer,
   ) {
-    final clip = _bubbleShapePath(
+    if (page.placedImages.isEmpty) return;
+    final bubbleId = bubble.caption.bubbleId;
+    var hasBound = false;
+    for (final image in page.placedImages) {
+      if (image.bubbleId == bubbleId && image.layer == layer) {
+        hasBound = true;
+        break;
+      }
+    }
+    if (!hasBound) return;
+    final clip = bubbleOutlinePath(
       Rect.fromLTWH(bubble.x, bubble.y, bubble.width, bubble.height),
-      bubble.shape,
-      tailDirection: bubbleHasPointer(bubble.shape) ? bubble.tailDirection : null,
+      bubble,
     ).transform(Float64List.fromList([
       sx,
       0,
