@@ -1096,7 +1096,8 @@ bool bubbleContainsPoint(BubblePlacement bubble, Offset point) {
   );
   if (bubble.shape == BubbleShape.plainText) return rect.contains(point);
   // Fast O(1) padded bounding-box reject before touching any path geometry.
-  final margin = math.max(56.0, rect.shortestSide * 0.55);
+  // Thought tail dots can extend up to ~76px past the rect on tall bubbles.
+  final margin = math.max(96.0, rect.shortestSide * 0.70);
   if (point.dx < rect.left - margin ||
       point.dx > rect.right + margin ||
       point.dy < rect.top - margin ||
@@ -1664,13 +1665,17 @@ class PagePainter extends CustomPainter {
     this.paintBackground = true,
     this.sourceImage,
     super.repaint,
-  }) : _paintSignature = Object.hashAll([
+  })  : _placementCount = page.placements.length,
+        _placedImageCount = page.placedImages.length,
+        _paintSignature = Object.hashAll([
           paintBackground,
+          page.pageId,
           page.image,
           sourceImage,
-          selectedIndex,
-          selectedImageIndex,
+          selectedIndex == null ? 0 : selectedIndex + 1,
+          selectedImageIndex == null ? 0 : selectedImageIndex + 1,
           showBubbles,
+          page.placements.length,
           for (final bubble in page.placements) ...[
             bubble.caption.text,
             bubble.x,
@@ -1685,13 +1690,15 @@ class PagePainter extends CustomPainter {
             bubble.textStrokeColorValue,
             bubble.letterSpacing,
             bubble.textAlign,
-            bubble.fontAssetId,
+            bubble.fontAssetId != null,
+            bubble.fontAssetId ?? '',
             bubble.lineHeight,
             bubble.strokeWidth,
             bubble.fillOpacity,
             bubble.fontFamily,
             bubble.fontColorValue,
           ],
+          page.placedImages.length,
           for (final image in page.placedImages) ...[
             image.image,
             image.x,
@@ -1704,7 +1711,8 @@ class PagePainter extends CustomPainter {
             image.cropX,
             image.cropY,
             image.layer,
-            image.bubbleId,
+            image.bubbleId != null,
+            image.bubbleId ?? '',
           ],
         ]);
   final ImagePage page;
@@ -1713,6 +1721,8 @@ class PagePainter extends CustomPainter {
   final bool showBubbles;
   final bool paintBackground;
   final ui.Image? sourceImage;
+  final int _placementCount;
+  final int _placedImageCount;
   final int _paintSignature;
   final Map<int, ({int signature, TextLayoutResult layout})> _textCache = {};
   final ValueNotifier<int> _layoutInvalidation = ValueNotifier(0);
@@ -1748,6 +1758,9 @@ class PagePainter extends CustomPainter {
 
   @visibleForTesting
   int get debugCachedLayoutCount => _textCache.length;
+
+  @visibleForTesting
+  int get debugPaintSignature => _paintSignature;
 
   @override
   void addListener(VoidCallback listener) {
@@ -2010,7 +2023,8 @@ class PagePainter extends CustomPainter {
       bubble.textStrokeColorValue,
       bubble.letterSpacing,
       bubble.textAlign,
-      bubble.fontAssetId,
+      bubble.fontAssetId != null,
+      bubble.fontAssetId ?? '',
       bubble.fillOpacity,
     );
     final cached = _textCache[bubbleIndex];
@@ -2062,5 +2076,14 @@ class PagePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant PagePainter oldDelegate) =>
+      paintBackground != oldDelegate.paintBackground ||
+      page.pageId != oldDelegate.page.pageId ||
+      !identical(page.image, oldDelegate.page.image) ||
+      !identical(sourceImage, oldDelegate.sourceImage) ||
+      selectedIndex != oldDelegate.selectedIndex ||
+      selectedImageIndex != oldDelegate.selectedImageIndex ||
+      showBubbles != oldDelegate.showBubbles ||
+      _placementCount != oldDelegate._placementCount ||
+      _placedImageCount != oldDelegate._placedImageCount ||
       _paintSignature != oldDelegate._paintSignature;
 }

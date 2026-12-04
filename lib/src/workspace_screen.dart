@@ -140,6 +140,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   final ValueNotifier<MouseCursor> _canvasCursor =
       ValueNotifier<MouseCursor>(SystemMouseCursors.basic);
   bool _dragMutated = false;
+  final List<ui.Image> _deferredImageDisposals = <ui.Image>[];
+  final List<ImagePage> _deferredPageDisposals = <ImagePage>[];
   Timer? _autoSaveTimer;
   ProjectDocument? _lastSavedCheckpoint;
   ProjectDocument? _previousSavedCheckpoint;
@@ -437,7 +439,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         ),
       );
     }
-    _clearActiveSourceImage();
+    _clearActiveSourceImage(immediate: true);
+    _flushDeferredDisposals();
     _disposePages(_pages);
     _canvasRevision.dispose();
     _canvasCursor.dispose();
@@ -455,12 +458,77 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
   }
 
-  void _clearActiveSourceImage() {
+  void _flushDeferredDisposals() {
+    if (_deferredImageDisposals.isNotEmpty) {
+      final images = List<ui.Image>.of(_deferredImageDisposals);
+      _deferredImageDisposals.clear();
+      for (final image in images) {
+        image.dispose();
+      }
+    }
+    if (_deferredPageDisposals.isNotEmpty) {
+      final pages = List<ImagePage>.of(_deferredPageDisposals);
+      _deferredPageDisposals.clear();
+      for (final page in pages) {
+        page.dispose();
+      }
+    }
+  }
+
+  void _scheduleDeferredDisposalFlush() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _flushDeferredDisposals();
+    });
+  }
+
+  void _disposeImageSafely(ui.Image? image, {bool immediate = false}) {
+    if (image == null) return;
+    if (immediate || !mounted) {
+      image.dispose();
+      return;
+    }
+    final shouldSchedule =
+        _deferredImageDisposals.isEmpty && _deferredPageDisposals.isEmpty;
+    _deferredImageDisposals.add(image);
+    if (shouldSchedule) _scheduleDeferredDisposalFlush();
+  }
+
+  void _disposePagesSafely(
+    Iterable<ImagePage> pages, {
+    bool immediate = false,
+  }) {
+    final list = pages.toList(growable: false);
+    if (list.isEmpty) return;
+    if (immediate || !mounted) {
+      _disposePages(list);
+      return;
+    }
+    final shouldSchedule =
+        _deferredImageDisposals.isEmpty && _deferredPageDisposals.isEmpty;
+    _deferredPageDisposals.addAll(list);
+    if (shouldSchedule) _scheduleDeferredDisposalFlush();
+  }
+
+  void _clearActiveSourceImage({bool immediate = false}) {
     _sourceLoadGeneration++;
-    _activeSourceImage?.dispose();
+    final previous = _activeSourceImage;
     _activeSourceImage = null;
     _activeSourcePageId = null;
     _loadingSourcePageId = null;
+    _disposeImageSafely(previous, immediate: immediate);
+  }
+
+  bool _isTextInputFocused() {
+    final ctx = FocusManager.instance.primaryFocus?.context;
+    if (ctx == null) return false;
+    if (ctx.widget is EditableText) return true;
+    return ctx.findAncestorWidgetOfExactType<EditableText>() != null;
+  }
+
+  double _safeClamp(double value, double lower, double upper) {
+    final minVal = math.min(lower, upper);
+    final maxVal = math.max(lower, upper);
+    return value.clamp(minVal, maxVal).toDouble();
   }
 
   Future<void> _loadSelectedPageSource() async {
@@ -480,7 +548,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         _loadingSourcePageId = pageId;
       });
     }
-    previous?.dispose();
+    _disposeImageSafely(previous);
     ui.Image source;
     try {
       source = await decodeOriginalImage(page.bytes);
@@ -577,16 +645,21 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   void _editText(BubblePlacement bubble, String value) {
     if (bubble.caption.text == value) return;
     final now = DateTime.now();
-    if (_lastTextChange == null ||
-        now.difference(_lastTextChange!).inMilliseconds > 1000) {
+    final group = 'text:${bubble.caption.bubbleId}';
+    final newBurst = _lastTextChange == null ||
+        now.difference(_lastTextChange!).inMilliseconds > 1000 ||
+        _commandGroup != group;
+    if (newBurst) {
       _finishEdit();
+      _commandGroup = group;
+      _commandLabel = '修改文字';
+      _remember(currentPageOnly: true, label: '修改文字');
     }
     _lastTextChange = now;
-    _commandGroup = 'text:${bubble.caption.bubbleId}';
-    _commandLabel = '修改文字';
     _replaceBubble(
-        bubble.copyWith(caption: bubble.caption.copyWith(text: value)),
-        remember: true);
+      bubble.copyWith(caption: bubble.caption.copyWith(text: value)),
+      remember: false,
+    );
   }
 
   void _scheduleAutoSave([Duration delay = _autoSaveDelay]) {
@@ -1053,7 +1126,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _isDemoProject = false;
     });
     unawaited(_loadSelectedPageSource());
-    _disposePages(replacedPages);
+    _disposePagesSafely(replacedPages);
     _script.text = buildBcsScript(_pages);
     await _refreshProjectThumbnail();
     await _persistLocalProject(forceFull: true);
@@ -1269,7 +1342,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _structureDirty = true;
       _markDirty();
     });
-    oldPage.dispose();
+    _disposePagesSafely([oldPage]);
     unawaited(_loadSelectedPageSource());
     _script.text = buildBcsScript(_pages);
     if (index == 0) {
@@ -1346,7 +1419,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _structureDirty = true;
       _markDirty();
     });
-    removedPage.dispose();
+    _disposePagesSafely([removedPage]);
     unawaited(_loadSelectedPageSource());
     _script.text = buildBcsScript(_pages);
     if (index == 0 || _pages.isEmpty) {
@@ -1785,6 +1858,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _undo() {
+    _finishEdit();
     final label = _undoStack.isEmpty ? '' : _undoStack.last.label;
     final document = _history.undo();
     if (document == null) return;
@@ -1793,6 +1867,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _redo() {
+    _finishEdit();
     final label = _redoStack.isEmpty ? '' : _redoStack.last.label;
     final document = _history.redo();
     if (document == null) return;
@@ -1832,7 +1907,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _commandFocus.requestFocus();
     });
-    _disposePages(oldPages);
+    _disposePagesSafely(oldPages);
     unawaited(_refreshProjectThumbnail());
     unawaited(_loadSelectedPageSource());
   }
@@ -1857,7 +1932,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         .showSnackBar(_quickFeedback('已恢复保存版本，正在保存；可用撤销恢复操作前的修改'));
   }
 
-  void _replaceBubble(BubblePlacement bubble, {bool remember = false}) {
+  void _replaceBubble(
+    BubblePlacement bubble, {
+    bool remember = false,
+    bool deferCommit = false,
+  }) {
     final page = _page;
     if (page == null || page.placements.isEmpty) return;
     final previous = page.placements[_selectedBubble];
@@ -1894,7 +1973,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         }
       }
       page.approved = false;
-      _markDirty();
+      if (deferCommit) {
+        _dragMutated = true;
+        _dirty = true;
+        _autoSaveFailed = false;
+        _saveError = null;
+      } else {
+        _markDirty();
+      }
     });
     _canvasRevision.value++;
   }
@@ -2536,6 +2622,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _duplicateSelection() {
+    _finishEdit();
     if (_canvasSelection == _CanvasSelection.bubble) {
       _duplicateBubble();
       return;
@@ -3164,14 +3251,28 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
   }
 
-  void _replacePlacedImage(PlacedImage image, {bool remember = false}) {
+  void _replacePlacedImage(
+    PlacedImage image, {
+    bool remember = false,
+    bool deferCommit = false,
+  }) {
     final page = _page;
     if (page == null || page.placedImages.isEmpty) return;
-    if (remember) _remember(currentPageOnly: true);
+    if (remember) {
+      _finishEdit();
+      _remember(currentPageOnly: true);
+    }
     setState(() {
       page.placedImages[_selectedImage] = image;
       page.approved = false;
-      _markDirty();
+      if (deferCommit) {
+        _dragMutated = true;
+        _dirty = true;
+        _autoSaveFailed = false;
+        _saveError = null;
+      } else {
+        _markDirty();
+      }
     });
     _canvasRevision.value++;
   }
@@ -3189,12 +3290,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _deletePlacedImage() {
+    _finishEdit();
     final page = _page;
     final image = _placedImage;
     if (page == null || image == null) return;
     _remember(currentPageOnly: true);
+    late final PlacedImage removed;
     setState(() {
-      page.placedImages.removeAt(_selectedImage).image.dispose();
+      removed = page.placedImages.removeAt(_selectedImage);
       _selectedImage = page.placedImages.isEmpty
           ? 0
           : _selectedImage.clamp(0, page.placedImages.length - 1);
@@ -3203,6 +3306,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       page.approved = false;
       _markDirty();
     });
+    _disposeImageSafely(removed.image);
     _canvasRevision.value++;
   }
 
@@ -3263,6 +3367,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _deleteBubble() {
+    _finishEdit();
     final page = _page;
     if (page == null || page.placements.isEmpty) return;
     _remember(currentPageOnly: true);
@@ -3287,6 +3392,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _moveLayer(int delta) {
+    _finishEdit();
     final page = _page;
     if (page == null || page.placements.length < 2) return;
     final target = (_selectedBubble + delta).clamp(
@@ -3942,7 +4048,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         _history.clear();
       });
       unawaited(_loadSelectedPageSource());
-      _disposePages(replacedPages);
+      _disposePagesSafely(replacedPages);
       decodedProject = null;
       await _persistLocalProject(forceFull: true);
       if (!mounted) return;
@@ -4446,9 +4552,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             _openProject,
         const SingleActivator(LogicalKeyboardKey.keyZ, control: true): _undo,
         const SingleActivator(LogicalKeyboardKey.keyY, control: true): _redo,
-        const SingleActivator(LogicalKeyboardKey.keyD, control: true):
-            _duplicateSelection,
-        const SingleActivator(LogicalKeyboardKey.delete): _deleteSelection,
+        const SingleActivator(LogicalKeyboardKey.keyD, control: true): () {
+          if (!_isTextInputFocused()) _duplicateSelection();
+        },
+        const SingleActivator(LogicalKeyboardKey.delete): () {
+          if (!_isTextInputFocused()) _deleteSelection();
+        },
         const SingleActivator(LogicalKeyboardKey.keyZ, meta: true): _undo,
         const SingleActivator(LogicalKeyboardKey.keyZ,
             control: true, shift: true): _redo,
@@ -6045,6 +6154,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   (_CanvasSelection, int, _DragMode)? interaction, {
                   bool beginDrag = false,
                 }) {
+                  if (_isTextInputFocused()) {
+                    _commandFocus.requestFocus();
+                  }
                   if (interaction == null) {
                     if (!_selectionVisible &&
                         _canvasSelection == _CanvasSelection.none &&
@@ -6187,54 +6299,62 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                               var bottom = image.y + image.height;
                               switch (mode) {
                                 case _DragMode.move:
-                                  left = (left + dx).clamp(
+                                  left = _safeClamp(
+                                    left + dx,
                                     0,
-                                    page.originalWidth - image.width,
+                                    math.max(0.0, page.originalWidth - image.width),
                                   );
-                                  top = (top + dy).clamp(
+                                  top = _safeClamp(
+                                    top + dy,
                                     0,
-                                    page.originalHeight - image.height,
+                                    math.max(0.0, page.originalHeight - image.height),
                                   );
                                   right = left + image.width;
                                   bottom = top + image.height;
                                 case _DragMode.topLeft:
-                                  left = (left + dx).clamp(0, right - minimum);
-                                  top = (top + dy).clamp(0, bottom - minimum);
+                                  left = _safeClamp(left + dx, 0, right - minimum);
+                                  top = _safeClamp(top + dy, 0, bottom - minimum);
                                 case _DragMode.top:
-                                  top = (top + dy).clamp(0, bottom - minimum);
+                                  top = _safeClamp(top + dy, 0, bottom - minimum);
                                 case _DragMode.topRight:
-                                  right = (right + dx).clamp(
+                                  right = _safeClamp(
+                                    right + dx,
                                     left + minimum,
                                     page.originalWidth.toDouble(),
                                   );
-                                  top = (top + dy).clamp(0, bottom - minimum);
+                                  top = _safeClamp(top + dy, 0, bottom - minimum);
                                 case _DragMode.right:
-                                  right = (right + dx).clamp(
+                                  right = _safeClamp(
+                                    right + dx,
                                     left + minimum,
                                     page.originalWidth.toDouble(),
                                   );
                                 case _DragMode.bottomRight:
-                                  right = (right + dx).clamp(
+                                  right = _safeClamp(
+                                    right + dx,
                                     left + minimum,
                                     page.originalWidth.toDouble(),
                                   );
-                                  bottom = (bottom + dy).clamp(
+                                  bottom = _safeClamp(
+                                    bottom + dy,
                                     top + minimum,
                                     page.originalHeight.toDouble(),
                                   );
                                 case _DragMode.bottom:
-                                  bottom = (bottom + dy).clamp(
+                                  bottom = _safeClamp(
+                                    bottom + dy,
                                     top + minimum,
                                     page.originalHeight.toDouble(),
                                   );
                                 case _DragMode.bottomLeft:
-                                  left = (left + dx).clamp(0, right - minimum);
-                                  bottom = (bottom + dy).clamp(
+                                  left = _safeClamp(left + dx, 0, right - minimum);
+                                  bottom = _safeClamp(
+                                    bottom + dy,
                                     top + minimum,
                                     page.originalHeight.toDouble(),
                                   );
                                 case _DragMode.left:
-                                  left = (left + dx).clamp(0, right - minimum);
+                                  left = _safeClamp(left + dx, 0, right - minimum);
                                 case _DragMode.rotate:
                                   return;
                               }
@@ -6250,62 +6370,76 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                             }
                             final b = _bubble;
                             if (b == null) return;
-                            const minWidth = 80.0;
-                            const minHeight = 56.0;
+                            final minWidth = math.min(
+                              80.0,
+                              page.originalWidth.toDouble(),
+                            );
+                            final minHeight = math.min(
+                              56.0,
+                              page.originalHeight.toDouble(),
+                            );
                             var left = b.x;
                             var top = b.y;
                             var right = b.x + b.width;
                             var bottom = b.y + b.height;
                             switch (mode) {
                               case _DragMode.move:
-                                left = (left + dx).clamp(
+                                left = _safeClamp(
+                                  left + dx,
                                   0,
-                                  page.originalWidth - b.width,
+                                  math.max(0.0, page.originalWidth - b.width),
                                 );
-                                top = (top + dy).clamp(
+                                top = _safeClamp(
+                                  top + dy,
                                   0,
-                                  page.originalHeight - b.height,
+                                  math.max(0.0, page.originalHeight - b.height),
                                 );
                                 right = left + b.width;
                                 bottom = top + b.height;
                               case _DragMode.topLeft:
-                                left = (left + dx).clamp(0, right - minWidth);
-                                top = (top + dy).clamp(0, bottom - minHeight);
+                                left = _safeClamp(left + dx, 0, right - minWidth);
+                                top = _safeClamp(top + dy, 0, bottom - minHeight);
                               case _DragMode.top:
-                                top = (top + dy).clamp(0, bottom - minHeight);
+                                top = _safeClamp(top + dy, 0, bottom - minHeight);
                               case _DragMode.topRight:
-                                right = (right + dx).clamp(
+                                right = _safeClamp(
+                                  right + dx,
                                   left + minWidth,
                                   page.originalWidth.toDouble(),
                                 );
-                                top = (top + dy).clamp(0, bottom - minHeight);
+                                top = _safeClamp(top + dy, 0, bottom - minHeight);
                               case _DragMode.right:
-                                right = (right + dx).clamp(
+                                right = _safeClamp(
+                                  right + dx,
                                   left + minWidth,
                                   page.originalWidth.toDouble(),
                                 );
                               case _DragMode.bottomRight:
-                                right = (right + dx).clamp(
+                                right = _safeClamp(
+                                  right + dx,
                                   left + minWidth,
                                   page.originalWidth.toDouble(),
                                 );
-                                bottom = (bottom + dy).clamp(
+                                bottom = _safeClamp(
+                                  bottom + dy,
                                   top + minHeight,
                                   page.originalHeight.toDouble(),
                                 );
                               case _DragMode.bottom:
-                                bottom = (bottom + dy).clamp(
+                                bottom = _safeClamp(
+                                  bottom + dy,
                                   top + minHeight,
                                   page.originalHeight.toDouble(),
                                 );
                               case _DragMode.bottomLeft:
-                                left = (left + dx).clamp(0, right - minWidth);
-                                bottom = (bottom + dy).clamp(
+                                left = _safeClamp(left + dx, 0, right - minWidth);
+                                bottom = _safeClamp(
+                                  bottom + dy,
                                   top + minHeight,
                                   page.originalHeight.toDouble(),
                                 );
                               case _DragMode.left:
-                                left = (left + dx).clamp(0, right - minWidth);
+                                left = _safeClamp(left + dx, 0, right - minWidth);
                               case _DragMode.rotate:
                                 return;
                             }
@@ -6829,7 +6963,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 (value) {
                   final current = _bubble;
                   if (current == null || current.fontSize == value) return;
-                  _replaceBubble(current.copyWith(fontSize: value));
+                  _replaceBubble(
+                    current.copyWith(fontSize: value),
+                    deferCommit: true,
+                  );
                 },
               )
             else
@@ -6847,22 +6984,43 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               bubble.lineHeight,
               TextStyleLimits.minLineHeight,
               TextStyleLimits.maxLineHeight,
-              (value) => _replaceBubble(bubble.copyWith(lineHeight: value)),
+              (value) {
+                final current = _bubble;
+                if (current == null || current.lineHeight == value) return;
+                _replaceBubble(
+                  current.copyWith(lineHeight: value),
+                  deferCommit: true,
+                );
+              },
             ),
             _sliderRow(
-                '字距',
-                bubble.letterSpacing,
-                TextStyleLimits.minLetterSpacing,
-                TextStyleLimits.maxLetterSpacing,
-                (value) =>
-                    _replaceBubble(bubble.copyWith(letterSpacing: value))),
+              '字距',
+              bubble.letterSpacing,
+              TextStyleLimits.minLetterSpacing,
+              TextStyleLimits.maxLetterSpacing,
+              (value) {
+                final current = _bubble;
+                if (current == null || current.letterSpacing == value) return;
+                _replaceBubble(
+                  current.copyWith(letterSpacing: value),
+                  deferCommit: true,
+                );
+              },
+            ),
             _sliderRow(
-                '文字描边',
-                bubble.textStrokeWidth,
-                0,
-                20,
-                (value) =>
-                    _replaceBubble(bubble.copyWith(textStrokeWidth: value))),
+              '文字描边',
+              bubble.textStrokeWidth,
+              0,
+              20,
+              (value) {
+                final current = _bubble;
+                if (current == null || current.textStrokeWidth == value) return;
+                _replaceBubble(
+                  current.copyWith(textStrokeWidth: value),
+                  deferCommit: true,
+                );
+              },
+            ),
             TextButton.icon(
                 onPressed: () => _pickTextStrokeColor(bubble),
                 icon: Icon(Icons.color_lens,
@@ -6899,16 +7057,29 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 bubble.strokeWidth,
                 TextStyleLimits.minStrokeWidth,
                 TextStyleLimits.maxStrokeWidth,
-                (value) => _replaceBubble(bubble.copyWith(strokeWidth: value)),
+                (value) {
+                  final current = _bubble;
+                  if (current == null || current.strokeWidth == value) return;
+                  _replaceBubble(
+                    current.copyWith(strokeWidth: value),
+                    deferCommit: true,
+                  );
+                },
               ),
               _sliderRow(
                 '白底透明度',
                 bubble.fillOpacity * 100,
                 0,
                 100,
-                (value) => _replaceBubble(
-                  bubble.copyWith(fillOpacity: value / 100),
-                ),
+                (value) {
+                  final current = _bubble;
+                  final opacity = value / 100;
+                  if (current == null || current.fillOpacity == opacity) return;
+                  _replaceBubble(
+                    current.copyWith(fillOpacity: opacity),
+                    deferCommit: true,
+                  );
+                },
                 percent: true,
               ),
             ],
@@ -7031,7 +7202,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 max: max,
                 onChangeStart: (_) {
                   _finishEdit();
-                  _commandGroup = 'slider:$label:${_bubble?.caption.bubbleId}';
+                  _commandGroup = 'slider:$label:${image.id}';
                   _remember(currentPageOnly: true, label: '修改$label');
                 },
                 onChangeEnd: (_) => _finishEdit(),
@@ -7164,7 +7335,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               image.opacity,
               0,
               1,
-              (value) => _replacePlacedImage(image.copyWith(opacity: value)),
+              (value) {
+                final current = _placedImage;
+                if (current == null || current.opacity == value) return;
+                _replacePlacedImage(
+                  current.copyWith(opacity: value),
+                  deferCommit: true,
+                );
+              },
               formatter: (value) => '${(value * 100).round()}%',
             ),
             sliderRow(
@@ -7172,7 +7350,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               image.rotation,
               -math.pi,
               math.pi,
-              (value) => _replacePlacedImage(image.copyWith(rotation: value)),
+              (value) {
+                final current = _placedImage;
+                if (current == null || current.rotation == value) return;
+                _replacePlacedImage(
+                  current.copyWith(rotation: value),
+                  deferCommit: true,
+                );
+              },
               formatter: (value) => '${(value * 180 / math.pi).round()}°',
             ),
             if (image.fit == PlacedImageFit.cover) ...[
@@ -7181,7 +7366,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 image.cropX,
                 0,
                 1,
-                (value) => _replacePlacedImage(image.copyWith(cropX: value)),
+                (value) {
+                  final current = _placedImage;
+                  if (current == null || current.cropX == value) return;
+                  _replacePlacedImage(
+                    current.copyWith(cropX: value),
+                    deferCommit: true,
+                  );
+                },
                 formatter: (value) => '${(value * 100).round()}%',
               ),
               sliderRow(
@@ -7189,7 +7381,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 image.cropY,
                 0,
                 1,
-                (value) => _replacePlacedImage(image.copyWith(cropY: value)),
+                (value) {
+                  final current = _placedImage;
+                  if (current == null || current.cropY == value) return;
+                  _replacePlacedImage(
+                    current.copyWith(cropY: value),
+                    deferCommit: true,
+                  );
+                },
                 formatter: (value) => '${(value * 100).round()}%',
               ),
             ],
