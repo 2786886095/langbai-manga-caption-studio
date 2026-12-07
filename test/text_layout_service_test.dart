@@ -643,6 +643,70 @@ void recoveryTests() {
       const <ui.FontVariation>[ui.FontVariation('wght', 600)],
     );
   });
+
+  test(
+      'decorative stadium bubbles keep generous textArea without double-inset squashing',
+      () {
+    const caption = CaptionLine(
+      speaker: '',
+      text: '连旋转和眨眼的角度都丝滑无瑕……星野爱平时练得有多苦啊。',
+      bubbleId: 'thought-wide',
+    );
+    BubblePlacement makeWide(BubbleShape shape) => BubblePlacement(
+          caption: caption,
+          x: 0,
+          y: 0,
+          width: 480,
+          height: 158,
+          shape: shape,
+          textSizeMode: TextSizeMode.fit,
+          fontSize: 200,
+          lineHeight: 1.25,
+        );
+
+    final thoughtArea = _service.textArea(makeWide(BubbleShape.thought));
+    final shoutArea = _service.textArea(makeWide(BubbleShape.shout));
+    final flashArea = _service.textArea(makeWide(BubbleShape.flash));
+    final wavyArea = _service.textArea(makeWide(BubbleShape.wavy));
+    final ellipseLayout = _service.layout(makeWide(BubbleShape.ellipse));
+    final thoughtLayout = _service.layout(makeWide(BubbleShape.thought));
+    addTearDown(() {
+      ellipseLayout.dispose();
+      thoughtLayout.dispose();
+    });
+
+    // Previously wide thought was squashed to 53% height, shout to 45%, flash to 41%.
+    expect(thoughtArea.height / 158, greaterThanOrEqualTo(0.64));
+    expect(thoughtArea.width / 480, greaterThanOrEqualTo(0.76));
+    expect(shoutArea.height / 158, greaterThanOrEqualTo(0.52));
+    expect(flashArea.height / 158, greaterThanOrEqualTo(0.48));
+    expect(wavyArea.height / 158, greaterThanOrEqualTo(0.68));
+    expect(thoughtLayout.overflow, isFalse);
+    expect(
+      thoughtLayout.effectiveFontSize,
+      greaterThanOrEqualTo(ellipseLayout.effectiveFontSize * 0.92),
+    );
+
+    // Compact square-ish and tall vertical pills stay strictly inside bounds.
+    for (final shape in BubbleShape.values) {
+      for (final size in const [
+        ui.Size(480, 158),
+        ui.Size(170, 145),
+        ui.Size(145, 340),
+      ]) {
+        final bubble = makeWide(shape).copyWith(
+          width: size.width,
+          height: size.height,
+        );
+        final area = _service.textArea(bubble);
+        expect(area.width, inExclusiveRange(0, size.width + 0.01));
+        expect(area.height, inExclusiveRange(0, size.height + 0.01));
+        final layout = _service.layout(bubble);
+        expect(layout.overflow, isFalse);
+        layout.dispose();
+      }
+    }
+  });
 }
 
 BubblePlacement _bubble() => const BubblePlacement(

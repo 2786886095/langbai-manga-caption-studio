@@ -125,54 +125,124 @@ class TextLayoutService {
     final height = math.max(.0001, bubble.height);
     final shortest = math.min(width, height);
 
-    // Compute exact inscribed-oval text areas inside each decorative contour so
-    // automatic 8–200 font sizing never lets corner glyphs touch cloud puffs,
-    // burst valleys, melting waves, or uni-flash needles at any aspect ratio.
-    double ovalFactor(
-      double side,
-      double inset,
-      double ovalScale,
-      double minFactor,
-      double maxFactor,
-    ) {
-      final inner = math.max(.0001, side - inset * 2);
-      return ((inner * ovalScale) / side).clamp(minFactor, maxFactor);
+    // Compute safe interior text rectangles matching each shape's real contour
+    // in bubble_painter.dart. Decorative shapes use _ClosedOrbit (ellipse when
+    // square-ish, flat-sided stadium/pill when wide or tall), so we must not
+    // apply an extra circular shrink on top of the decorative rim inset—doing
+    // so squashed wide thought/shout/flash bubbles down to 41–53% height and
+    // trapped auto-fit at tiny 2-line sizes.
+    (double, double) orbitSafeBox({
+      required double inset,
+      required double pillThreshold,
+      required double ellipseW,
+      required double ellipseH,
+      required double pillShortFill,
+    }) {
+      final innerW = math.max(.0001, width - inset * 2);
+      final innerH = math.max(.0001, height - inset * 2);
+      final ellipseBoxW = innerW * ellipseW;
+      final ellipseBoxH = innerH * ellipseH;
+
+      final wideAspect = innerW / innerH;
+      final tallAspect = innerH / innerW;
+      final blendStart = math.max(1.15, pillThreshold - 0.45);
+      final capSpan = math.sqrt(math.max(0.0, 1.0 - pillShortFill * pillShortFill));
+
+      if (wideAspect > blendStart) {
+        final t = ((wideAspect - blendStart) / (pillThreshold - blendStart))
+            .clamp(0.0, 1.0);
+        final s = t * t * (3.0 - 2.0 * t);
+        final pillW = math.max(
+          ellipseBoxW,
+          (innerW - innerH) + innerH * capSpan,
+        );
+        final pillH = innerH * pillShortFill;
+        return (
+          ellipseBoxW + (pillW - ellipseBoxW) * s,
+          ellipseBoxH + (pillH - ellipseBoxH) * s,
+        );
+      }
+      if (tallAspect > blendStart) {
+        final t = ((tallAspect - blendStart) / (pillThreshold - blendStart))
+            .clamp(0.0, 1.0);
+        final s = t * t * (3.0 - 2.0 * t);
+        // Horizontal text glyphs sit flush to the left/right edges without
+        // vertical half-leading cushion, so keep narrow tall pills slightly
+        // tighter horizontally than wide pills are vertically.
+        final tallShortFill = (pillShortFill - 0.06).clamp(.62, .84);
+        final tallCapSpan =
+            math.sqrt(math.max(0.0, 1.0 - tallShortFill * tallShortFill));
+        final pillW = innerW * tallShortFill;
+        final pillH = math.max(
+          ellipseBoxH,
+          (innerH - innerW) + innerW * tallCapSpan,
+        );
+        return (
+          ellipseBoxW + (pillW - ellipseBoxW) * s,
+          ellipseBoxH + (pillH - ellipseBoxH) * s,
+        );
+      }
+      return (ellipseBoxW, ellipseBoxH);
     }
 
-    final thoughtInset = math.min(shortest * .20, (shortest * .12).clamp(4.0, 24.0));
-    final burstInset = math.min(shortest * .21, (shortest * .172).clamp(6.0, 36.0));
-    final flashInset = math.min(shortest * .23, (shortest * .212).clamp(6.5, 46.0));
-    final wavyInset = math.min(shortest * .12, (shortest * .066).clamp(3.0, 14.0));
+    final thoughtInset =
+        math.min(shortest * .20, (shortest * .115).clamp(3.0, 22.0));
+    final shoutDepth =
+        math.min(shortest * .19, (shortest * .168).clamp(6.0, 35.0));
+    final flashDepth =
+        math.min(shortest * .215, (shortest * .20).clamp(6.5, 44.0));
+    final wavyAmp =
+        math.min(shortest * .085, (shortest * .050).clamp(2.5, 11.0));
+    final gloomAmp =
+        math.min(shortest * .055, (shortest * .032).clamp(1.6, 7.0));
 
-    final widthFactor = switch (bubble.shape) {
-      BubbleShape.ellipse || BubbleShape.whisper => .78,
-      BubbleShape.rounded => .84,
-      BubbleShape.shout => ovalFactor(width, burstInset, .76, .40, .68),
-      BubbleShape.thought => ovalFactor(width, thoughtInset, .78, .44, .74),
-      BubbleShape.flash => ovalFactor(width, flashInset, .76, .38, .66),
-      BubbleShape.wavy => ovalFactor(width, wavyInset, .76, .46, .72),
-      BubbleShape.gloom => .74,
-      BubbleShape.softGlow => .72,
-      BubbleShape.electric => .80,
-      BubbleShape.plainText => 1.0,
-    };
-    final heightFactor = switch (bubble.shape) {
-      BubbleShape.ellipse || BubbleShape.whisper => .68,
-      BubbleShape.rounded => .72,
-      BubbleShape.shout => ovalFactor(height, burstInset, .68, .38, .58),
-      BubbleShape.thought => ovalFactor(height, thoughtInset, .70, .42, .64),
-      BubbleShape.flash => ovalFactor(height, flashInset, .72, .36, .52),
-      BubbleShape.wavy => ovalFactor(height, wavyInset, .68, .44, .62),
-      BubbleShape.gloom => .64,
-      BubbleShape.softGlow => .62,
-      BubbleShape.electric => .70,
-      BubbleShape.plainText => 1.0,
+    final (boxW, boxH) = switch (bubble.shape) {
+      BubbleShape.ellipse || BubbleShape.whisper => (width * .78, height * .68),
+      BubbleShape.rounded => (width * .86, height * .78),
+      BubbleShape.thought => orbitSafeBox(
+          inset: thoughtInset,
+          pillThreshold: 1.65,
+          ellipseW: .75,
+          ellipseH: .70,
+          pillShortFill: .88,
+        ),
+      BubbleShape.shout => orbitSafeBox(
+          inset: shoutDepth * .94,
+          pillThreshold: 1.85,
+          ellipseW: .74,
+          ellipseH: .66,
+          pillShortFill: .80,
+        ),
+      BubbleShape.flash => orbitSafeBox(
+          inset: flashDepth * .90,
+          pillThreshold: 1.85,
+          ellipseW: .74,
+          ellipseH: .66,
+          pillShortFill: .80,
+        ),
+      BubbleShape.wavy => orbitSafeBox(
+          inset: wavyAmp * 1.65,
+          pillThreshold: 1.85,
+          ellipseW: .75,
+          ellipseH: .70,
+          pillShortFill: .86,
+        ),
+      BubbleShape.gloom => orbitSafeBox(
+          inset: gloomAmp * 1.80,
+          pillThreshold: 1.85,
+          ellipseW: .75,
+          ellipseH: .70,
+          pillShortFill: .84,
+        ),
+      BubbleShape.softGlow => (width * .76, height * .66),
+      BubbleShape.electric => (width * .84, height * .76),
+      BubbleShape.plainText => (width, height),
     };
     final stroke = math.max(0.0, bubble.textStrokeWidth);
     return ui.Rect.fromCenter(
       center: ui.Offset(width / 2, height / 2),
-      width: math.max(.0001, width * widthFactor - stroke),
-      height: math.max(.0001, height * heightFactor - stroke),
+      width: math.max(.0001, boxW - stroke),
+      height: math.max(.0001, boxH - stroke),
     );
   }
 }
