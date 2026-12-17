@@ -13,18 +13,36 @@ Future<File> _settingsFile() async => File(
 
 Future<AppSettings> loadAppSettings() async {
   final file = await _settingsFile();
-  if (!await file.exists()) return const AppSettings();
-  try {
-    return AppSettings.fromJson(jsonDecode(await file.readAsString()));
-  } catch (_) {
-    return const AppSettings();
+  for (final candidate in [file, File('${file.path}.bak')]) {
+    try {
+      if (!await candidate.exists()) continue;
+      return AppSettings.fromJson(jsonDecode(await candidate.readAsString()));
+    } catch (_) {
+      // Try backup generation.
+    }
   }
+  return const AppSettings();
 }
 
 Future<void> saveAppSettings(AppSettings settings) async {
   final file = await _settingsFile();
   await file.parent.create(recursive: true);
-  await file.writeAsString(jsonEncode(settings.toJson()), flush: true);
+  final tmp = File('${file.path}.tmp-${DateTime.now().microsecondsSinceEpoch}');
+  await tmp.writeAsString(jsonEncode(settings.toJson()), flush: true);
+  try {
+    if (await file.exists()) {
+      await file.copy('${file.path}.bak');
+    }
+    try {
+      await tmp.rename(file.path);
+    } on FileSystemException {
+      if (await file.exists()) await file.delete();
+      await tmp.rename(file.path);
+    }
+  } catch (_) {
+    if (await tmp.exists()) await tmp.delete();
+    rethrow;
+  }
 }
 
 Future<String?> chooseExportDirectory() =>

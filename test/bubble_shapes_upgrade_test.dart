@@ -14,14 +14,16 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('orthogonal 11-shape BubbleShape preserves legacy enum indices 0..5', () {
+  test('orthogonal BubbleShape preserves legacy enum indices 0..10 and custom at 11', () {
     expect(BubbleShape.ellipse.index, 0);
     expect(BubbleShape.rounded.index, 1);
     expect(BubbleShape.shout.index, 2);
     expect(BubbleShape.thought.index, 3);
     expect(BubbleShape.whisper.index, 4);
     expect(BubbleShape.plainText.index, 5);
-    expect(BubbleShape.values, hasLength(11));
+    expect(BubbleShape.electric.index, 10);
+    expect(BubbleShape.custom.index, 11);
+    expect(BubbleShape.values, hasLength(12));
   });
 
   test('every BubbleShape round-trips through BCS v3 and project codec',

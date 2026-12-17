@@ -7,19 +7,29 @@ import 'app_settings.dart' show AppSettings;
 JSObject? get _bridge => globalContext.has('desktopBridge')
     ? globalContext['desktopBridge'] as JSObject?
     : null;
-JSObject get _storage => globalContext['localStorage'] as JSObject;
+JSObject? get _storage {
+  try {
+    return globalContext['localStorage'] as JSObject?;
+  } catch (_) {
+    return null;
+  }
+}
 
 Future<AppSettings> loadAppSettings() async {
   final bridge = _bridge;
   String? raw;
-  if (bridge != null) {
-    final value =
-        await bridge.callMethod<JSPromise<JSAny?>>('getSettings'.toJS).toDart;
-    raw = (value as JSString?)?.toDart;
-  } else {
-    raw = (_storage.callMethod<JSAny?>('getItem'.toJS, 'bcs-settings'.toJS)
-            as JSString?)
-        ?.toDart;
+  try {
+    if (bridge != null) {
+      final value =
+          await bridge.callMethod<JSPromise<JSAny?>>('getSettings'.toJS).toDart;
+      raw = (value as JSString?)?.toDart;
+    } else {
+      raw = (_storage?.callMethod<JSAny?>('getItem'.toJS, 'bcs-settings'.toJS)
+              as JSString?)
+          ?.toDart;
+    }
+  } catch (_) {
+    return const AppSettings();
   }
   if (raw == null) return const AppSettings();
   try {
@@ -40,7 +50,12 @@ Future<void> saveAppSettings(AppSettings settings) async {
         )
         .toDart;
   } else {
-    _storage.callMethod<JSAny?>('setItem'.toJS, 'bcs-settings'.toJS, raw.toJS);
+    try {
+      _storage?.callMethod<JSAny?>(
+          'setItem'.toJS, 'bcs-settings'.toJS, raw.toJS);
+    } catch (_) {
+      // Ignore private-browsing / quota storage errors.
+    }
   }
 }
 

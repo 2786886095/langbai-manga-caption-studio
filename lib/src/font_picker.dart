@@ -1,7 +1,11 @@
+import 'dart:async';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
+import 'app_theme.dart';
 import 'font_library.dart';
+import 'text_context_menu.dart';
 
 /// A local, searchable font library. The caller owns its surrounding dialog
 /// and whether choosing a font closes it.
@@ -25,17 +29,28 @@ class FontPicker extends StatefulWidget {
 class _FontPickerState extends State<FontPicker> {
   late final FontLibrary _library = widget.library ?? FontLibrary.instance;
   late Future<void> _load;
+  final TextEditingController _searchController = TextEditingController();
   String _query = '';
   String _filter = '全部';
   bool _busy = false;
   String? _error;
   final Map<String, Future<FontAsset?>> _previews = {};
+  final Map<String, List<int>> _missingCache = {};
+  Future<void> _previewQueue = Future<void>.value();
 
   @override
   void initState() {
     super.initState();
     _load = _library.load();
     _library.addListener(_refresh);
+  }
+
+  @override
+  void didUpdateWidget(covariant FontPicker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.sampleText != widget.sampleText) {
+      _missingCache.clear();
+    }
   }
 
   void _refresh() {
@@ -45,7 +60,31 @@ class _FontPickerState extends State<FontPicker> {
   @override
   void dispose() {
     _library.removeListener(_refresh);
+    _searchController.dispose();
     super.dispose();
+  }
+
+  Future<FontAsset?> _previewFutureFor(FontRecord record) {
+    final existing = _previews[record.id];
+    if (existing != null) return existing;
+    // Serialize heavy CJK font loads 1-by-1 so opening FontPicker never stalls
+    // the UI thread by hashing/loading 105 MB simultaneously.
+    final completer = Completer<FontAsset?>();
+    _previewQueue = _previewQueue.then((_) async {
+      if (!mounted) {
+        if (!completer.isCompleted) completer.complete(null);
+        return;
+      }
+      try {
+        final asset = await _library.getAsset(record.id);
+        if (!completer.isCompleted) completer.complete(asset);
+      } catch (error, stack) {
+        _previews.remove(record.id);
+        if (!completer.isCompleted) completer.completeError(error, stack);
+      }
+    });
+    _previews[record.id] = completer.future;
+    return completer.future;
   }
 
   Future<void> _select(FontRecord record) async {
@@ -113,6 +152,7 @@ class _FontPickerState extends State<FontPicker> {
       final report = await _library.importMany(inputs);
       errors.addAll(report.errors);
       if (mounted) {
+        _searchController.clear();
         setState(() {
           _filter = report.assets
                   .every((asset) => asset.record.source == FontSource.builtIn)
@@ -205,6 +245,8 @@ class _FontPickerState extends State<FontPicker> {
                     ]),
                     const SizedBox(height: 10),
                     TextField(
+                        controller: _searchController,
+                        contextMenuBuilder: buildAppTextContextMenu,
                         onChanged: (value) => setState(() => _query = value),
                         decoration: const InputDecoration(
                             prefixIcon: Icon(Icons.search),
@@ -269,13 +311,16 @@ class _FontPickerState extends State<FontPicker> {
     final selected = widget.selectedAssetId == record.id ||
         widget.selectedFamily == record.runtimeFamily;
     return FutureBuilder<FontAsset?>(
-        future: _previews.putIfAbsent(
-            record.id, () => _library.getAsset(record.id)),
+        future: _previewFutureFor(record),
         builder: (context, snapshot) {
           final asset = snapshot.data;
-          final missing =
-              asset?.metadata.missingCodePoints(widget.sampleText) ??
-                  const <int>[];
+          final missing = asset == null
+              ? const <int>[]
+              : _missingCache.putIfAbsent(record.id,
+                  () => asset.metadata.missingCodePoints(widget.sampleText));
+          final isVariableCjk = asset != null &&
+              (asset.runtimeFamily == 'Noto Sans SC' ||
+                  asset.runtimeFamily == 'Noto Serif SC');
           return Card(
               color: selected
                   ? Theme.of(context).colorScheme.primaryContainer
@@ -294,8 +339,9 @@ class _FontPickerState extends State<FontPicker> {
                                       '${record.displayName} · ${record.metadataFamily}',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                          fontWeight: FontWeight.w600))),
+                                      style: normalizeAppFontStyle(
+                                          const TextStyle(
+                                              fontWeight: FontWeight.w600)))),
                               if (selected)
                                 const Icon(Icons.check_circle_outline,
                                     size: 18),
@@ -325,7 +371,10 @@ class _FontPickerState extends State<FontPicker> {
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                       fontFamily: asset.runtimeFamily,
-                                      fontSize: 22)),
+                                      fontSize: 22,
+                                      fontVariations: isVariableCjk
+                                          ? const [FontVariation('wght', 480)]
+                                          : null)),
                             if (missing.isNotEmpty)
                               Text(
                                   '⚠ 缺字：${String.fromCharCodes(missing.take(12))}',

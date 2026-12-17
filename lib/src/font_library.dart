@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart' as crypto;
@@ -8,6 +9,7 @@ import 'font_library_io.dart'
     if (dart.library.js_interop) 'font_library_web.dart' as persistence;
 import 'font_metadata.dart';
 import 'font_engine_data.dart';
+import 'text_layout_service.dart';
 
 export 'font_metadata.dart' show SfntFontMetadata, inspectFont;
 
@@ -110,6 +112,7 @@ abstract class FontLibraryStorage {
   Future<Map<String, dynamic>?> read();
   Future<void> write(Map<String, dynamic> snapshot);
   Future<Uint8List?> readAsset(String id) async => null;
+  bool get storesSeparateAssets => false;
 }
 
 class _LocalFontStorage implements FontLibraryStorage {
@@ -120,6 +123,8 @@ class _LocalFontStorage implements FontLibraryStorage {
       persistence.writeFontLibrary(snapshot);
   @override
   Future<Uint8List?> readAsset(String id) => persistence.readFontAsset(id);
+  @override
+  bool get storesSeparateAssets => true;
 }
 
 /// Fonts stay local. Bundled font bytes are read/registered only on first use;
@@ -139,11 +144,12 @@ class FontLibrary extends ChangeNotifier {
   final Future<void> Function(String, Uint8List) _registrar;
   final Map<String, FontRecord> _records = {};
   final Map<String, FontAsset> _assets = {};
+  final Map<String, String> _encodedBytesCache = {};
+  final Map<String, Future<FontAsset?>> _pendingAssets = {};
   final Map<String, String> _aliases = {};
   final Set<String> _registered = {};
   final Map<String, Future<void>> _registrations = {};
   final Map<String, String> _runtimeContent = {};
-  final Map<String, String> _encodedAssets = {};
   final Map<String, Map<String, dynamic>> _preferences = {};
   bool _loaded = false;
   Future<void>? _loading;
@@ -193,14 +199,14 @@ class FontLibrary extends ChangeNotifier {
         // storage keeps immutable bytes separately and loads them on demand.
         final bytes = base64Decode(raw['bytes'] as String).asUnmodifiableView();
         final metadata = inspectFont(bytes);
-        if (fontAssetIdForBytes(bytes) != id) {
+        final hash = crypto.sha256.convert(bytes).toString();
+        if ('sha256:$hash:face0' != id) {
           throw const FormatException('字体库文件校验失败，未载入。');
         }
         final record = _recordForBytes(bytes, metadata, FontSource.imported,
-            fileName: raw['fileName'] as String?);
+            fileName: raw['fileName'] as String?, precomputedHash: hash);
         imported[id] = record;
         _assets[id] = FontAsset(record, bytes, metadata);
-        _encodedAssets[id] = raw['bytes'] as String;
       } else {
         imported[id] = FontRecord(
             id: id,
@@ -237,17 +243,42 @@ class FontLibrary extends ChangeNotifier {
                 DateTime.tryParse(prefs['lastUsedAt']?.toString() ?? ''));
       }
     }
+    _rebuildSecondaryIndex();
+    _resolutionCache.clear();
     _loaded = true;
     notifyListeners();
+  }
+
+  final Map<String, FontRecord> _secondaryIndex = <String, FontRecord>{};
+  final LinkedHashMap<(String, String), FontResolution> _resolutionCache =
+      LinkedHashMap<(String, String), FontResolution>();
+  static const int _maxResolutionCacheEntries = 192;
+
+  void _indexRecord(FontRecord record) {
+    _secondaryIndex[record.runtimeFamily] = record;
+    _secondaryIndex[record.displayName] = record;
+    _secondaryIndex[record.metadataFamily] = record;
+  }
+
+  void _rebuildSecondaryIndex() {
+    _secondaryIndex.clear();
+    for (final record in _records.values) {
+      _indexRecord(record);
+    }
   }
 
   FontRecord? recordFor(String value) {
     final direct = _records[value] ?? _records[_aliases[value]];
     if (direct != null) return direct;
+    final indexed = _secondaryIndex[value];
+    if (indexed != null && _records[indexed.id] == indexed) return indexed;
     for (final record in _records.values) {
       if (record.runtimeFamily == value ||
           record.displayName == value ||
-          record.metadataFamily == value) return record;
+          record.metadataFamily == value) {
+        _indexRecord(record);
+        return record;
+      }
     }
     return null;
   }
@@ -255,6 +286,29 @@ class FontLibrary extends ChangeNotifier {
   Future<FontAsset?> getAsset(String value) async {
     final record = recordFor(value);
     if (record == null) return null;
+    final cached = _assets[record.id];
+    if (cached != null && _registered.contains(record.runtimeFamily)) {
+      return FontAsset(record, cached.bytes, cached.metadata);
+    }
+    final inFlight = _pendingAssets[record.id];
+    if (inFlight != null) {
+      final resolved = await inFlight;
+      if (resolved == null) return null;
+      return FontAsset(
+          _records[record.id] ?? record, resolved.bytes, resolved.metadata);
+    }
+    final future = _loadAndRegisterAsset(record);
+    _pendingAssets[record.id] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_pendingAssets[record.id], future)) {
+        _pendingAssets.remove(record.id);
+      }
+    }
+  }
+
+  Future<FontAsset?> _loadAndRegisterAsset(FontRecord record) async {
     var asset = _assets[record.id];
     if (asset == null) {
       final path = record.assetPath;
@@ -274,7 +328,7 @@ class FontLibrary extends ChangeNotifier {
     }
     await _ensureRegistered(record.runtimeFamily, asset.bytes, record.id);
     _assets[asset.id] = asset;
-    return FontAsset(record, asset.bytes, asset.metadata);
+    return FontAsset(_records[record.id] ?? record, asset.bytes, asset.metadata);
   }
 
   Future<void> _ensureRegistered(
@@ -299,8 +353,11 @@ class FontLibrary extends ChangeNotifier {
 
   FontRecord _recordForBytes(
       Uint8List bytes, SfntFontMetadata metadata, FontSource source,
-      {String? fileName, String? displayName, String? runtimeFamily}) {
-    final hash = crypto.sha256.convert(bytes).toString();
+      {String? fileName,
+      String? displayName,
+      String? runtimeFamily,
+      String? precomputedHash}) {
+    final hash = precomputedHash ?? crypto.sha256.convert(bytes).toString();
     return FontRecord(
         id: 'sha256:$hash:face0',
         sha256: hash,
@@ -315,17 +372,23 @@ class FontLibrary extends ChangeNotifier {
       {String? expectedId, String? displayName, String? runtimeFamily}) async {
     final stableBytes = Uint8List.fromList(bytes).asUnmodifiableView();
     final metadata = inspectFont(stableBytes);
-    final id = fontAssetIdForBytes(stableBytes);
+    final hash = crypto.sha256.convert(stableBytes).toString();
+    final id = 'sha256:$hash:face0';
     if (expectedId != null && expectedId != id) {
       throw const FormatException('项目字体SHA256与素材ID不一致，未载入。');
     }
     final record = _recordForBytes(stableBytes, metadata, FontSource.project,
-        displayName: displayName, runtimeFamily: runtimeFamily);
+        displayName: displayName,
+        runtimeFamily: runtimeFamily,
+        precomputedHash: hash);
     await _ensureRegistered(record.runtimeFamily, stableBytes, record.id);
     final asset = FontAsset(record, stableBytes, metadata);
     _aliases[record.runtimeFamily] = id;
     _records.putIfAbsent(id, () => record);
     _assets.putIfAbsent(id, () => asset);
+    _indexRecord(record);
+    _resolutionCache.clear();
+    clearTextLayoutCache();
     return asset;
   }
 
@@ -345,25 +408,35 @@ class FontLibrary extends ChangeNotifier {
       }
       final stableBytes = Uint8List.fromList(bytes).asUnmodifiableView();
       final metadata = inspectFont(stableBytes);
-      final id = fontAssetIdForBytes(stableBytes);
+      final hash = crypto.sha256.convert(stableBytes).toString();
+      final id = 'sha256:$hash:face0';
       final existing = _records[id];
       if (existing != null && existing.source != FontSource.project) {
         return (await getAsset(id))!;
       }
       final record = _recordForBytes(stableBytes, metadata, FontSource.imported,
-          fileName: fileName);
+          fileName: fileName, precomputedHash: hash);
       final asset = FontAsset(record, stableBytes, metadata);
       await _ensureRegistered(record.runtimeFamily, asset.bytes, record.id);
       final records = Map<String, FontRecord>.of(_records)..[id] = record;
       final assets = Map<String, FontAsset>.of(_assets)..[id] = asset;
       try {
-        await _storage.write(_snapshot(records, assets, _preferences));
+        await _storage.write(_snapshot(
+          records,
+          assets,
+          _preferences,
+          includeAssetIds:
+              _storage.storesSeparateAssets ? {id} : null,
+        ));
       } catch (_) {
         _registered.remove(record.runtimeFamily);
         rethrow;
       }
       _records[id] = record;
       _assets[id] = asset;
+      _indexRecord(record);
+      _resolutionCache.clear();
+      clearTextLayoutCache();
       notifyListeners();
       return asset;
     });
@@ -386,7 +459,8 @@ class FontLibrary extends ChangeNotifier {
   Map<String, dynamic> _snapshot(
           Map<String, FontRecord> records,
           Map<String, FontAsset> assets,
-          Map<String, Map<String, dynamic>> prefs) =>
+          Map<String, Map<String, dynamic>> prefs,
+          {Set<String>? includeAssetIds}) =>
       {
         'format': 'langbai-font-library',
         'schemaVersion': 1,
@@ -395,9 +469,13 @@ class FontLibrary extends ChangeNotifier {
             if (record.source == FontSource.imported)
               {
                 ...record.toJson(),
-                if (assets[record.id] != null)
-                  'bytes': _encodedAssets.putIfAbsent(
-                      record.id, () => base64Encode(assets[record.id]!.bytes))
+                if ((includeAssetIds == null ||
+                        includeAssetIds.contains(record.id)) &&
+                    assets[record.id] != null)
+                  'bytes': _encodedBytesCache.putIfAbsent(
+                    record.id,
+                    () => base64Encode(assets[record.id]!.bytes),
+                  )
               }
         ],
         'preferences': prefs,
@@ -419,25 +497,78 @@ class FontLibrary extends ChangeNotifier {
         if (favorite != null) 'favorite': favorite,
         if (usedAt != null) 'lastUsedAt': usedAt.toIso8601String()
       };
-      await _storage.write(_snapshot(_records, _assets, prefs));
+      await _storage.write(_snapshot(
+        _records,
+        _assets,
+        prefs,
+        includeAssetIds: _storage.storesSeparateAssets ? const <String>{} : null,
+      ));
       _preferences[id] = prefs[id]!;
-      _records[id] = record.copyWith(favorite: favorite, lastUsedAt: usedAt);
+      final updatedRecord = record.copyWith(favorite: favorite, lastUsedAt: usedAt);
+      _records[id] = updatedRecord;
+      _indexRecord(updatedRecord);
       notifyListeners();
     });
   }
 
+  FontResolution? resolveCached(
+    String requestedFamily, {
+    String? assetId,
+    String text = '',
+  }) {
+    if (!_loaded) return null;
+    final lookup = assetId ?? requestedFamily;
+    final record = recordFor(lookup);
+    if (record == null) {
+      return FontResolution(
+        requestedFamily: requestedFamily,
+        resolvedFamily: 'Noto Sans SC',
+        missingFont: true,
+      );
+    }
+    final asset = _assets[record.id];
+    if (asset == null) return null;
+    final cacheKey = (record.id, text);
+    final cached = _resolutionCache.remove(cacheKey);
+    if (cached != null) {
+      _resolutionCache[cacheKey] = cached;
+      return cached;
+    }
+    final res = FontResolution(
+      requestedFamily: requestedFamily,
+      resolvedFamily: asset.runtimeFamily,
+      missingFont: false,
+      asset: asset,
+      missingGlyphs: asset.metadata.missingCodePoints(text),
+    );
+    _resolutionCache[cacheKey] = res;
+    while (_resolutionCache.length > _maxResolutionCacheEntries) {
+      _resolutionCache.remove(_resolutionCache.keys.first);
+    }
+    return res;
+  }
+
   Future<FontResolution> resolve(String requestedFamily,
       {String? assetId, String text = ''}) async {
+    final fast = resolveCached(requestedFamily, assetId: assetId, text: text);
+    if (fast != null) return fast;
     await load();
     try {
       final asset = await getAsset(assetId ?? requestedFamily);
       if (asset != null) {
-        return FontResolution(
+        final cacheKey = (asset.record.id, text);
+        final res = FontResolution(
             requestedFamily: requestedFamily,
             resolvedFamily: asset.runtimeFamily,
             missingFont: false,
             asset: asset,
             missingGlyphs: asset.metadata.missingCodePoints(text));
+        _resolutionCache.remove(cacheKey);
+        _resolutionCache[cacheKey] = res;
+        while (_resolutionCache.length > _maxResolutionCacheEntries) {
+          _resolutionCache.remove(_resolutionCache.keys.first);
+        }
+        return res;
       }
       return FontResolution(
           requestedFamily: requestedFamily,

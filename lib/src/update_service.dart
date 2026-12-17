@@ -49,26 +49,38 @@ class AppUpdateInfo {
 }
 
 Future<AppUpdateInfo> checkForAppUpdate() async {
-  final desktop = await invokeDesktopUpdate('checkForUpdates');
-  if (desktop != null) {
-    final info = AppUpdateInfo.fromJson(jsonDecode(desktop));
-    if (info.state != 'external') return info;
+  try {
+    final desktop = await invokeDesktopUpdate('checkForUpdates');
+    if (desktop != null) {
+      return AppUpdateInfo.fromJson(jsonDecode(desktop));
+    }
+  } catch (_) {
+    // Fall back to direct GitHub check if desktop bridge is unavailable.
   }
   return _checkGitHubRelease();
 }
 
 Future<AppUpdateInfo> getAppUpdateStatus() async {
-  final desktop = await invokeDesktopUpdate('getUpdateStatus');
-  if (desktop != null) {
-    return AppUpdateInfo.fromJson(jsonDecode(desktop));
+  try {
+    final desktop = await invokeDesktopUpdate('getUpdateStatus');
+    if (desktop != null) {
+      return AppUpdateInfo.fromJson(jsonDecode(desktop));
+    }
+  } catch (_) {
+    // Return idle state rather than hammering GitHub during polling.
   }
-  return _checkGitHubRelease();
+  final package = await PackageInfo.fromPlatform();
+  return AppUpdateInfo(state: 'idle', currentVersion: package.version);
 }
 
 Future<AppUpdateInfo> downloadAppUpdate() async {
-  final desktop = await invokeDesktopUpdate('downloadUpdate');
-  if (desktop != null) {
-    return AppUpdateInfo.fromJson(jsonDecode(desktop));
+  try {
+    final desktop = await invokeDesktopUpdate('downloadUpdate');
+    if (desktop != null) {
+      return AppUpdateInfo.fromJson(jsonDecode(desktop));
+    }
+  } catch (_) {
+    // Ignore bridge errors.
   }
   return getAppUpdateStatus();
 }
@@ -81,7 +93,7 @@ Future<AppUpdateInfo> _checkGitHubRelease() async {
         'https://api.github.com/repos/2786886095/langbai-manga-caption-studio/releases/latest',
       ),
       headers: const {'Accept': 'application/vnd.github+json'},
-    );
+    ).timeout(const Duration(seconds: 10));
     if (response.statusCode != 200) {
       return AppUpdateInfo(state: 'idle', currentVersion: package.version);
     }
@@ -105,10 +117,16 @@ Future<AppUpdateInfo> _checkGitHubRelease() async {
   }
 }
 
+List<int> _parseSemverParts(String version) {
+  final core = version.trim().replaceFirst(RegExp(r'^[vV]'), '').split(RegExp(r'[-+]')).first;
+  return core.split('.').map((part) => int.tryParse(part) ?? 0).toList();
+}
+
 int _compareVersions(String left, String right) {
-  final a = left.split('.').map((part) => int.tryParse(part) ?? 0).toList();
-  final b = right.split('.').map((part) => int.tryParse(part) ?? 0).toList();
-  for (var i = 0; i < 3; i++) {
+  final a = _parseSemverParts(left);
+  final b = _parseSemverParts(right);
+  final len = a.length > b.length ? a.length : b.length;
+  for (var i = 0; i < (len < 3 ? 3 : len); i++) {
     final difference = (i < a.length ? a[i] : 0) - (i < b.length ? b[i] : 0);
     if (difference != 0) return difference;
   }

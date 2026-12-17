@@ -1,3 +1,4 @@
+import 'ai_bubble_policy.dart';
 import 'models.dart' show TextSizeMode, TextStyleLimits;
 
 import 'app_settings_io.dart'
@@ -11,6 +12,7 @@ class AppSettings {
     this.languageCode = 'zh_CN',
     this.defaultTextSizeMode = TextSizeMode.fit,
     this.defaultManualFontSize = 34,
+    this.aiBubblePolicy = const AiBubblePolicy(),
   });
 
   final String exportDirectory;
@@ -21,6 +23,7 @@ class AppSettings {
   // Defaults apply only to new objects without an explicit script style.
   final TextSizeMode defaultTextSizeMode;
   final double defaultManualFontSize;
+  final AiBubblePolicy aiBubblePolicy;
 
   AppSettings copyWith({
     String? exportDirectory,
@@ -29,6 +32,7 @@ class AppSettings {
     String? languageCode,
     TextSizeMode? defaultTextSizeMode,
     double? defaultManualFontSize,
+    AiBubblePolicy? aiBubblePolicy,
   }) =>
       AppSettings(
         exportDirectory: exportDirectory ?? this.exportDirectory,
@@ -39,6 +43,7 @@ class AppSettings {
         defaultManualFontSize: defaultManualFontSize == null
             ? this.defaultManualFontSize
             : _readManualFontSize(defaultManualFontSize),
+        aiBubblePolicy: aiBubblePolicy ?? this.aiBubblePolicy,
       );
 
   factory AppSettings.fromJson(Map<String, dynamic> json) => AppSettings(
@@ -54,6 +59,15 @@ class AppSettings {
                 : TextSizeMode.fit,
         defaultManualFontSize:
             _readManualFontSize(json['defaultManualFontSize']),
+        aiBubblePolicy: json['aiBubblePolicy'] is Map<String, dynamic>
+            ? AiBubblePolicy.fromJson(
+                json['aiBubblePolicy'] as Map<String, dynamic>,
+              )
+            : json['aiBubblePolicy'] is Map
+                ? AiBubblePolicy.fromJson(
+                    Map<String, dynamic>.from(json['aiBubblePolicy'] as Map),
+                  )
+                : const AiBubblePolicy(),
       );
 
   Map<String, Object?> toJson() => {
@@ -63,6 +77,8 @@ class AppSettings {
         'languageCode': languageCode,
         'defaultTextSizeMode': defaultTextSizeMode.name,
         'defaultManualFontSize': defaultManualFontSize,
+        if (aiBubblePolicy.isCustomized)
+          'aiBubblePolicy': aiBubblePolicy.toJson(),
       };
 }
 

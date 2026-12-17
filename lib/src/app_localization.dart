@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'app_settings.dart';
+import 'app_theme.dart';
 
 class AppLanguageOption {
   const AppLanguageOption(this.code, this.nativeName, this.locale);
@@ -43,8 +44,12 @@ class AppLocaleController extends ChangeNotifier {
   Future<void> initialize() async {
     if (_initialized) return;
     _initialized = true;
-    final settings = await loadAppSettings();
-    setLanguage(settings.languageCode);
+    try {
+      final settings = await loadAppSettings();
+      setLanguage(settings.languageCode);
+    } catch (_) {
+      _initialized = false;
+    }
   }
 
   void setLanguage(String code) {
@@ -2392,7 +2397,7 @@ class LText extends Text {
   LText(
     String data, {
     super.key,
-    super.style,
+    TextStyle? style,
     super.strutStyle,
     super.textAlign,
     super.textDirection,
@@ -2406,5 +2411,5 @@ class LText extends Text {
     super.textWidthBasis,
     super.textHeightBehavior,
     super.selectionColor,
-  }) : super(tr(data));
+  }) : super(tr(data), style: normalizeAppFontStyle(style));
 }

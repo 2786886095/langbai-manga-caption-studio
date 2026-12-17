@@ -6,7 +6,11 @@ import 'package:path_provider/path_provider.dart';
 
 import 'sticker_library.dart' show StickerAsset;
 
-String encodeStickerBytes(Uint8List bytes) => base64Encode(bytes);
+final Expando<String> _cachedStickerBase64Io = Expando<String>();
+int _stickerWriteSeq = 0;
+
+String encodeStickerBytes(Uint8List bytes) =>
+    _cachedStickerBase64Io[bytes] ??= base64Encode(bytes);
 Uint8List decodeStickerBytes(String? value) =>
     value == null ? Uint8List(0) : base64Decode(value);
 
@@ -22,11 +26,16 @@ Future<List<StickerAsset>> loadStickerLibrary() async {
       final root = jsonDecode(await candidate.readAsString());
       if (root is! Map<String, dynamic> ||
           root['format'] != 'langbai-sticker-library') continue;
-      return [
-        for (final item in (root['assets'] as List? ?? const [])
-            .whereType<Map<String, dynamic>>())
-          StickerAsset.fromJson(item),
-      ];
+      final loaded = <StickerAsset>[];
+      for (final item in (root['assets'] as List? ?? const [])
+          .whereType<Map<String, dynamic>>()) {
+        try {
+          loaded.add(StickerAsset.fromJson(item));
+        } catch (_) {
+          // Skip corrupt individual sticker rather than discarding the library.
+        }
+      }
+      return loaded;
     } catch (_) {
       // Try the previous complete library generation.
     }
@@ -37,8 +46,9 @@ Future<List<StickerAsset>> loadStickerLibrary() async {
 Future<void> saveStickerLibrary(List<StickerAsset> assets) async {
   final file = await _libraryFile();
   await file.parent.create(recursive: true);
+  _stickerWriteSeq = (_stickerWriteSeq + 1) % 1000000;
   final temporary = File(
-    '${file.path}.tmp-${DateTime.now().microsecondsSinceEpoch}',
+    '${file.path}.tmp-${DateTime.now().microsecondsSinceEpoch}-$_stickerWriteSeq',
   );
   await temporary.writeAsString(
     jsonEncode({

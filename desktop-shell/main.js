@@ -1,11 +1,56 @@
 const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
 const fs = require('fs/promises');
 const path = require('path');
+const { createMcpBridge } = require('./mcp-bridge');
 
 const releasePageUrl = 'https://github.com/2786886095/langbai-manga-caption-studio/releases/latest';
 const installUpdateSupported = process.platform === 'win32' && !process.env.PORTABLE_EXECUTABLE_FILE;
 let autoUpdater = null;
+let mainWindow = null;
+let mcpBridge = null;
+let rendererMcpReady = false;
+let rendererReadyWaiters = [];
+let isQuitting = false;
 const approvedImagePaths = new Set();
+
+function markRendererMcpReady(ready) {
+  rendererMcpReady = Boolean(ready);
+  if (rendererMcpReady && rendererReadyWaiters.length > 0) {
+    const waiters = rendererReadyWaiters;
+    rendererReadyWaiters = [];
+    for (const resolve of waiters) resolve(true);
+  }
+}
+
+function waitForRendererMcpReady(timeoutMs = 15000) {
+  if (rendererMcpReady && mainWindow && !mainWindow.isDestroyed()) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rendererReadyWaiters = rendererReadyWaiters.filter((fn) => fn !== done);
+      resolve(val);
+    };
+    const timer = setTimeout(() => done(rendererMcpReady), timeoutMs);
+    rendererReadyWaiters.push(done);
+  });
+}
+
+function parseSemverParts(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/^v/i, '')
+    .split(/[-+]/)[0]
+    .split('.')
+    .map((part) => {
+      const n = Number.parseInt(part, 10);
+      return Number.isFinite(n) ? n : 0;
+    });
+}
 let updateState = {
   state: 'idle',
   currentVersion: app.getVersion(),
@@ -22,15 +67,25 @@ function setUpdateState(changes) {
 
 async function checkExternalRelease() {
   try {
-    const response = await fetch(
-      'https://api.github.com/repos/2786886095/langbai-manga-caption-studio/releases/latest',
-      { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'langbai-manga-caption-studio' } },
-    );
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    let response;
+    try {
+      response = await fetch(
+        'https://api.github.com/repos/2786886095/langbai-manga-caption-studio/releases/latest',
+        {
+          headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'langbai-manga-caption-studio' },
+          signal: controller.signal,
+        },
+      );
+    } finally {
+      clearTimeout(timer);
+    }
     if (!response.ok) return updateState;
     const release = await response.json();
-    const latestVersion = String(release.tag_name || '').replace(/^v/, '');
-    const current = app.getVersion().split('.').map(Number);
-    const latest = latestVersion.split('.').map(Number);
+    const latestVersion = String(release.tag_name || '').replace(/^v/i, '');
+    const current = parseSemverParts(app.getVersion());
+    const latest = parseSemverParts(latestVersion);
     let newer = false;
     for (let index = 0; index < Math.max(current.length, latest.length); index++) {
       const currentPart = current[index] || 0;
@@ -93,42 +148,181 @@ async function projectDirectory() {
   return directory;
 }
 
-async function readProjectCatalog() {
-  const directory = await projectDirectory();
-  const catalogPath = path.join(directory, 'catalog.json');
-  let failed = null;
-  for (const candidate of [catalogPath, `${catalogPath}.bak`]) {
-    try {
-      const parsed = JSON.parse(await fs.readFile(candidate, 'utf8'));
-      if (!Array.isArray(parsed)) throw new Error('项目目录不是有效列表');
-      return parsed;
-    } catch (error) {
-      if (error.code !== 'ENOENT') failed = error;
-      // A genuinely absent catalog is empty; damaged/unreadable generations are
-      // not. Try the complete backup before surfacing the original failure.
-    }
-  }
-  if (failed) {
-    throw new Error(`项目目录及备份均不可读取，原数据未覆盖：${failed.message}`);
-  }
-  return [];
+let projectCatalogCache = null;
+let catalogLoadPromise = null;
+let catalogMutationQueue = Promise.resolve();
+let lastCatalogWriteAt = 0;
+
+function queueCatalogOp(task) {
+  const run = catalogMutationQueue.then(task, task);
+  catalogMutationQueue = run.then(() => {}, () => {});
+  return run;
 }
 
-async function writeProjectCatalog(projects) {
-  const directory = await projectDirectory();
-  await atomicWriteWithBackup(
-    path.join(directory, 'catalog.json'),
-    Buffer.from(JSON.stringify(projects, null, 2), 'utf8'),
-  );
+function projectThumbnailPath(directory, projectId) {
+  return safeChildPath(directory, storageName(projectId), 'thumbnail.bin');
+}
+
+async function writeProjectThumbnailFile(directory, projectId, thumbnailBase64) {
+  if (typeof thumbnailBase64 !== 'string' || thumbnailBase64.length === 0) return false;
+  const target = projectThumbnailPath(directory, projectId);
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await atomicWriteWithBackup(target, Buffer.from(thumbnailBase64, 'base64'));
+  return true;
+}
+
+async function migrateInlineThumbnailsIfNeeded(directory, entries) {
+  let migrated = false;
+  const cleaned = [];
+  for (const item of entries) {
+    if (!item || typeof item !== 'object') continue;
+    const next = {
+      id: String(item.id || ''),
+      name: String(item.name || ''),
+      updatedAt: String(item.updatedAt || new Date().toISOString()),
+      hasData: Boolean(item.hasData),
+      hasThumbnail: Boolean(item.hasThumbnail || item.thumbnailBase64),
+      ...(item.thumbnailVersion ? { thumbnailVersion: item.thumbnailVersion } : {}),
+    };
+    if (typeof item.thumbnailBase64 === 'string' && item.thumbnailBase64.length > 0 && next.id) {
+      migrated = true;
+      try {
+        await writeProjectThumbnailFile(directory, next.id, item.thumbnailBase64);
+        next.hasThumbnail = true;
+        next.thumbnailVersion = next.thumbnailVersion || String(Date.now());
+      } catch {
+        // Keep entry readable even if thumbnail migration fails for one project.
+      }
+    }
+    cleaned.push(next);
+  }
+  if (migrated) {
+    const catalogPath = path.join(directory, 'catalog.json');
+    await atomicWriteWithBackup(catalogPath, Buffer.from(JSON.stringify(cleaned), 'utf8'));
+    lastCatalogWriteAt = Date.now();
+  }
+  return cleaned;
+}
+
+async function readProjectCatalogUnlocked() {
+  if (Array.isArray(projectCatalogCache)) {
+    return projectCatalogCache.slice();
+  }
+  if (catalogLoadPromise) {
+    return (await catalogLoadPromise).slice();
+  }
+  catalogLoadPromise = (async () => {
+    const directory = await projectDirectory();
+    const catalogPath = path.join(directory, 'catalog.json');
+    let failed = null;
+    for (const candidate of [catalogPath, `${catalogPath}.bak`]) {
+      try {
+        const parsed = JSON.parse(await fs.readFile(candidate, 'utf8'));
+        if (!Array.isArray(parsed)) throw new Error('项目目录不是有效列表');
+        const cleaned = await migrateInlineThumbnailsIfNeeded(directory, parsed);
+        projectCatalogCache = cleaned;
+        return cleaned;
+      } catch (error) {
+        if (error.code !== 'ENOENT') failed = error;
+      }
+    }
+    if (failed) {
+      throw new Error(`项目目录及备份均不可读取，原数据未覆盖：${failed.message}`);
+    }
+    projectCatalogCache = [];
+    return [];
+  })().finally(() => {
+    catalogLoadPromise = null;
+  });
+  return (await catalogLoadPromise).slice();
+}
+
+async function readProjectCatalog() {
+  return queueCatalogOp(() => readProjectCatalogUnlocked());
+}
+
+async function mutateProjectCatalog(updater) {
+  return queueCatalogOp(async () => {
+    const current = await readProjectCatalogUnlocked();
+    const next = await updater(current);
+    if (next === null || next === undefined) return current;
+    const snapshot = Array.isArray(next) ? next.slice() : [];
+    const directory = await projectDirectory();
+    await atomicWriteWithBackup(
+      path.join(directory, 'catalog.json'),
+      Buffer.from(JSON.stringify(snapshot), 'utf8'),
+    );
+    projectCatalogCache = snapshot;
+    lastCatalogWriteAt = Date.now();
+    return snapshot;
+  });
 }
 
 async function readSettings() {
+  const filePath = path.join(app.getPath('userData'), 'settings.json');
+  for (const candidate of [filePath, `${filePath}.bak`]) {
+    try {
+      const parsed = JSON.parse(await fs.readFile(candidate, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+      // Try backup generation.
+    }
+  }
+  return {};
+}
+
+async function runStartupStorageHousekeeping() {
   try {
-    return JSON.parse(
-      await fs.readFile(path.join(app.getPath('userData'), 'settings.json'), 'utf8'),
-    );
+    const directory = await projectDirectory();
+    const now = Date.now();
+    const rootEntries = await fs.readdir(directory, { withFileTypes: true });
+    for (const entry of rootEntries) {
+      if (entry.isFile() && /\.tmp-\d+-\d+-\d+$/.test(entry.name)) {
+        const full = path.join(directory, entry.name);
+        try {
+          const st = await fs.stat(full);
+          if (now - st.mtimeMs > 60_000) await fs.rm(full, { force: true });
+        } catch {
+          // Ignore transient race.
+        }
+      } else if (entry.isDirectory()) {
+        const assetsDir = path.join(directory, entry.name, 'assets');
+        try {
+          const assetEntries = await fs.readdir(assetsDir, { withFileTypes: true });
+          const historyFiles = assetEntries
+            .filter((e) => e.isFile() && /^history-version-.+\.bin$/.test(e.name))
+            .map((e) => e.name);
+          if (historyFiles.length <= 20) continue;
+          const keep = new Set();
+          for (const catName of ['history-catalog.bin', 'history-catalog-backup.bin']) {
+            try {
+              const raw = JSON.parse(await fs.readFile(path.join(assetsDir, catName), 'utf8'));
+              if (raw && Array.isArray(raw.versions)) {
+                for (const v of raw.versions) {
+                  if (v && typeof v.id === 'string' && v.id) {
+                    keep.add(`history-version-${storageName(v.id)}.bin`);
+                  }
+                }
+              }
+            } catch {
+              // Missing or unreadable catalog; skip deleting unless at least one catalog parsed.
+            }
+          }
+          if (keep.size === 0) continue;
+          for (const fileName of historyFiles) {
+            if (!keep.has(fileName)) {
+              await fs.rm(path.join(assetsDir, fileName), { force: true }).catch(() => {});
+            }
+          }
+        } catch {
+          // No assets folder for this project.
+        }
+      }
+    }
   } catch {
-    return {};
+    // Housekeeping is best-effort and must never fail startup.
   }
 }
 
@@ -136,10 +330,12 @@ const desktopTranslations = {
   en: {
     appTitle: 'Langbai Manga Caption Studio · Local workspace',
     projectFiles: 'Caption projects',
+    bubblePacks: 'Custom bubble packs',
     captionScripts: 'Caption scripts',
     archives: 'ZIP archives',
     saveFile: 'Save file',
     openProject: 'Open caption project',
+    openBubblePack: 'Import custom bubble pack',
     selectImages: 'Select manga images',
     images: 'Images',
     chooseDefaultFolder: 'Choose default save folder',
@@ -186,10 +382,12 @@ const desktopTranslations = {
 const desktopChinese = {
   appTitle: '浪白漫画字幕工坊 · 本地漫画工作台',
   projectFiles: '气泡字幕工程',
+  bubblePacks: '自定义气泡分享包',
   captionScripts: '字幕脚本',
   archives: 'ZIP 压缩包',
   saveFile: '保存文件',
   openProject: '打开气泡字幕工程',
+  openBubblePack: '导入自定义气泡分享包',
   selectImages: '选择漫画图片',
   images: '图片',
   chooseDefaultFolder: '选择默认保存目录',
@@ -204,25 +402,65 @@ async function desktopTranslator(settings = null) {
 
 app.commandLine.appendSwitch('disable-features', 'OutOfBlinkCors');
 
+let atomicWriteSeq = 0;
+const pathWriteQueues = new Map();
+
+function queuePathWrite(filePath, task) {
+  const key = path.resolve(filePath).toLowerCase();
+  const prev = pathWriteQueues.get(key) || Promise.resolve();
+  const run = prev.then(task, task);
+  const cleanup = run.then(() => {}, () => {}).finally(() => {
+    if (pathWriteQueues.get(key) === cleanup) {
+      pathWriteQueues.delete(key);
+    }
+  });
+  pathWriteQueues.set(key, cleanup);
+  return run;
+}
+
+async function retryWindowsFs(fn, attempts = 5) {
+  let delayMs = 20;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn();
+    } catch (error) {
+      const retryable = error && (error.code === 'EPERM' || error.code === 'EBUSY' || error.code === 'EACCES');
+      if (!retryable || i === attempts - 1) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      delayMs = Math.min(200, delayMs * 2);
+    }
+  }
+}
+
 function requestBuffer(request) {
-  if (request && request.bytes) return Buffer.from(request.bytes);
+  if (request && request.bytes) {
+    const b = request.bytes;
+    if (Buffer.isBuffer(b)) return b;
+    if (ArrayBuffer.isView(b)) {
+      return Buffer.from(b.buffer, b.byteOffset, b.byteLength);
+    }
+    return Buffer.from(b);
+  }
   return Buffer.from(request.base64 || '', 'base64');
 }
 
 async function atomicWriteWithBackup(filePath, bytes) {
-  const temporaryPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  await fs.writeFile(temporaryPath, bytes);
-  try {
+  return queuePathWrite(filePath, async () => {
+    atomicWriteSeq = (atomicWriteSeq + 1) % 1000000;
+    const temporaryPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${atomicWriteSeq}`;
     try {
-      await fs.copyFile(filePath, `${filePath}.bak`);
+      await fs.writeFile(temporaryPath, bytes);
+      try {
+        await retryWindowsFs(() => fs.copyFile(filePath, `${filePath}.bak`));
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+      await retryWindowsFs(() => fs.rename(temporaryPath, filePath));
     } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
+      await fs.rm(temporaryPath, { force: true }).catch(() => {});
+      throw error;
     }
-    await fs.rename(temporaryPath, filePath);
-  } catch (error) {
-    await fs.rm(temporaryPath, { force: true });
-    throw error;
-  }
+  });
 }
 
 async function readJsonArtifact(filePath, expectedFormat) {
@@ -245,7 +483,29 @@ async function readJsonArtifact(filePath, expectedFormat) {
 }
 
 function storageName(value) {
-  return String(value || '').replace(/[^A-Za-z0-9_.-]/g, '_');
+  const cleaned = String(value || '')
+    .replace(/[^A-Za-z0-9_.-]/g, '_')
+    .replace(/[. ]+$/g, '');
+  if (
+    !cleaned
+    || cleaned === '.'
+    || cleaned === '..'
+    || cleaned.includes('..')
+    || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(cleaned)
+  ) {
+    throw new Error(`无效的资源标识：${value}`);
+  }
+  return cleaned;
+}
+
+function safeChildPath(baseDir, ...segments) {
+  const root = path.resolve(baseDir);
+  const target = path.resolve(root, ...segments);
+  const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+  if (!target.startsWith(rootPrefix)) {
+    throw new Error(`非法路径访问：${segments.join('/')}`);
+  }
+  return target;
 }
 
 async function createWindow() {
@@ -255,6 +515,7 @@ async function createWindow() {
     height: 1024,
     minWidth: 960,
     minHeight: 640,
+    show: false,
     backgroundColor: '#111216',
     title: t('appTitle'),
     icon: path.join(__dirname, 'assets', 'app-icon.png'),
@@ -262,11 +523,69 @@ async function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
-      sandbox: false,
+      sandbox: true,
       nodeIntegration: false,
+      backgroundThrottling: false,
     },
   });
+  window.once('ready-to-show', () => {
+    if (!window.isDestroyed()) window.show();
+  });
+  mainWindow = window;
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', (event, url) => {
+    const allowedIndex = path.resolve(__dirname, 'web', 'index.html').toLowerCase();
+    let targetPath = '';
+    try {
+      if (url.startsWith('file://')) {
+        targetPath = path.resolve(new URL(url).pathname.replace(/^\/([A-Za-z]:)/, '$1')).toLowerCase();
+      }
+    } catch {
+      targetPath = '';
+    }
+    if (targetPath !== allowedIndex) {
+      event.preventDefault();
+    }
+  });
+  window.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) {
+      markRendererMcpReady(false);
+      if (mcpBridge && typeof mcpBridge.rejectAllPending === 'function') {
+        mcpBridge.rejectAllPending('桌面端页面正在重载，MCP 指令已取消');
+      }
+    }
+  });
+  window.webContents.on('render-process-gone', () => {
+    markRendererMcpReady(false);
+    if (mcpBridge && typeof mcpBridge.rejectAllPending === 'function') {
+      mcpBridge.rejectAllPending('桌面端渲染进程异常重启，MCP 指令已取消');
+    }
+  });
+  window.on('closed', () => {
+    if (mainWindow === window) {
+      mainWindow = null;
+      markRendererMcpReady(false);
+    }
+    if (mcpBridge && typeof mcpBridge.rejectAllPending === 'function') {
+      mcpBridge.rejectAllPending('桌面端窗口已关闭，MCP 指令已取消');
+    }
+  });
   void window.loadFile(path.join(__dirname, 'web', 'index.html'));
+}
+
+function sanitizeFileName(rawName, fallback = 'export') {
+  const cleaned = path.basename(String(rawName || ''))
+    .replace(/[\x00-\x1f<>:"/\\|?*]/g, '_')
+    .replace(/[. ]+$/g, '');
+  if (
+    !cleaned
+    || cleaned === '.'
+    || cleaned === '..'
+    || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(cleaned)
+  ) {
+    return fallback;
+  }
+  return cleaned;
 }
 
 ipcMain.handle('desktop:save-file', async (_event, request) => {
@@ -274,21 +593,26 @@ ipcMain.handle('desktop:save-file', async (_event, request) => {
   const t = await desktopTranslator(settings);
   const filters = request.kind === 'project'
     ? [{ name: t('projectFiles'), extensions: ['bcs.json'] }]
-    : request.kind === 'text'
-      ? [{ name: t('captionScripts'), extensions: ['txt'] }]
-      : [{ name: t('archives'), extensions: ['zip'] }];
+    : request.kind === 'bubble-pack'
+      ? [{ name: t('bubblePacks'), extensions: ['bcs-bubble.json', 'bcs-bubbles.json', 'json'] }]
+      : request.kind === 'text'
+        ? [{ name: t('captionScripts'), extensions: ['txt', 'json'] }]
+        : request.kind === 'image'
+          ? [{ name: t('images'), extensions: ['png', 'jpg', 'jpeg', 'webp'] }]
+          : [{ name: t('archives'), extensions: ['zip'] }];
+  const safeName = sanitizeFileName(request.fileName, 'export.dat');
   const directory = settings.exportDirectory && path.isAbsolute(settings.exportDirectory)
     ? settings.exportDirectory
     : null;
   if (directory && settings.askExportLocation === false) {
     await fs.mkdir(directory, { recursive: true });
-    const filePath = path.join(directory, path.basename(request.fileName));
+    const filePath = safeChildPath(directory, safeName);
     await fs.writeFile(filePath, requestBuffer(request));
     return filePath;
   }
   const result = await dialog.showSaveDialog({
     title: request.title || t('saveFile'),
-    defaultPath: directory ? path.join(directory, request.fileName) : request.fileName,
+    defaultPath: directory ? path.join(directory, safeName) : safeName,
     filters,
   });
   if (result.canceled || !result.filePath) return null;
@@ -302,6 +626,23 @@ ipcMain.handle('desktop:open-project', async () => {
     title: t('openProject'),
     properties: ['openFile'],
     filters: [{ name: t('projectFiles'), extensions: ['bcs.json', 'json'] }],
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  const filePath = result.filePaths[0];
+  const bytes = await fs.readFile(filePath);
+  return {
+    name: path.basename(filePath),
+    path: filePath,
+    bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+  };
+});
+
+ipcMain.handle('desktop:open-custom-bubble-pack', async () => {
+  const t = await desktopTranslator();
+  const result = await dialog.showOpenDialog({
+    title: t('openBubblePack'),
+    properties: ['openFile'],
+    filters: [{ name: t('bubblePacks'), extensions: ['json'] }],
   });
   if (result.canceled || result.filePaths.length === 0) return null;
   const filePath = result.filePaths[0];
@@ -332,9 +673,12 @@ ipcMain.handle('desktop:pick-image-paths', async (_event, request) => {
 ipcMain.handle('desktop:read-image-file', async (_event, request) => {
   const filePath = path.resolve(String(request.path || ''));
   if (!approvedImagePaths.has(filePath)) throw new Error('图片路径未经用户选择');
-  const bytes = await fs.readFile(filePath);
-  approvedImagePaths.delete(filePath);
-  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  try {
+    const bytes = await fs.readFile(filePath);
+    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  } finally {
+    approvedImagePaths.delete(filePath);
+  }
 });
 
 ipcMain.handle('desktop:load-sticker-library', async () => {
@@ -351,10 +695,24 @@ ipcMain.handle('desktop:load-sticker-library', async () => {
   return null;
 });
 
+function hasExpectedJsonFormat(raw, expectedFormat) {
+  const head = raw.slice(0, 512);
+  if (head.includes(`"format":"${expectedFormat}"`) || head.includes(`"format": "${expectedFormat}"`)) {
+    const trimmedEnd = raw.trimEnd();
+    return trimmedEnd.endsWith('}');
+  }
+  const parsed = JSON.parse(raw);
+  return Boolean(parsed && parsed.format === expectedFormat);
+}
+
+function hasValidParsedJsonFormat(raw, expectedFormat) {
+  const parsed = JSON.parse(raw);
+  return Boolean(parsed && parsed.format === expectedFormat);
+}
+
 ipcMain.handle('desktop:save-sticker-library', async (_event, request) => {
   const raw = String(request.json || '');
-  const parsed = JSON.parse(raw);
-  if (!parsed || parsed.format !== 'langbai-sticker-library') {
+  if (!hasExpectedJsonFormat(raw, 'langbai-sticker-library')) {
     throw new Error('表情包库格式无效');
   }
   await atomicWriteWithBackup(
@@ -362,6 +720,99 @@ ipcMain.handle('desktop:save-sticker-library', async (_event, request) => {
     Buffer.from(raw, 'utf8'),
   );
   return 'ok';
+});
+
+ipcMain.handle('desktop:load-custom-bubble-library', async () => {
+  const filePath = path.join(app.getPath('userData'), 'custom-bubble-library.json');
+  for (const candidate of [filePath, `${filePath}.bak`]) {
+    try {
+      const raw = await fs.readFile(candidate, 'utf8');
+      if (hasValidParsedJsonFormat(raw, 'langbai-custom-bubble-library')) return raw;
+    } catch {
+      // Try previous generation backup.
+    }
+  }
+  return null;
+});
+
+ipcMain.handle('desktop:save-custom-bubble-library', async (_event, request) => {
+  const raw = String(request.json || '');
+  if (!hasExpectedJsonFormat(raw, 'langbai-custom-bubble-library')) {
+    throw new Error('自定义气泡库格式无效');
+  }
+  await atomicWriteWithBackup(
+    path.join(app.getPath('userData'), 'custom-bubble-library.json'),
+    Buffer.from(raw, 'utf8'),
+  );
+  return 'ok';
+});
+
+ipcMain.handle('desktop:load-custom-tail-library', async () => {
+  const filePath = path.join(app.getPath('userData'), 'custom-tail-library.json');
+  for (const candidate of [filePath, `${filePath}.bak`]) {
+    try {
+      const raw = await fs.readFile(candidate, 'utf8');
+      if (hasValidParsedJsonFormat(raw, 'langbai-custom-tail-library')) return raw;
+    } catch {
+      // Try backup generation.
+    }
+  }
+  return null;
+});
+
+ipcMain.handle('desktop:save-custom-tail-library', async (_event, request) => {
+  const raw = String(request.json || '');
+  if (!hasExpectedJsonFormat(raw, 'langbai-custom-tail-library')) {
+    throw new Error('自定义尾巴库格式无效');
+  }
+  await atomicWriteWithBackup(
+    path.join(app.getPath('userData'), 'custom-tail-library.json'),
+    Buffer.from(raw, 'utf8'),
+  );
+  return 'ok';
+});
+
+ipcMain.handle('desktop:get-mcp-status', async () => {
+  if (!mcpBridge) return JSON.stringify({ enabled: false, running: false });
+  return JSON.stringify(mcpBridge.getStatus());
+});
+
+ipcMain.handle('desktop:set-mcp-config', async (_event, request = {}) => {
+  if (!mcpBridge) return JSON.stringify({ enabled: false, running: false });
+  const status = await mcpBridge.setConfig({
+    enabled: request.enabled,
+    port: request.port,
+  });
+  return JSON.stringify(status);
+});
+
+ipcMain.handle('desktop:get-agent-activity', async (_event, request = {}) => {
+  if (!mcpBridge) return JSON.stringify([]);
+  const entries = await mcpBridge.getActivities({ limit: request.limit || 200 });
+  return JSON.stringify(entries);
+});
+
+ipcMain.handle('desktop:clear-agent-activity', async () => {
+  if (!mcpBridge) return 'ok';
+  await mcpBridge.clearActivities();
+  return 'ok';
+});
+
+ipcMain.on('desktop:mcp-ready', () => {
+  markRendererMcpReady(true);
+});
+
+ipcMain.on('desktop:mcp-command-result', (_event, message) => {
+  if (!mcpBridge || !message || !message.id) return;
+  let parsed = { ok: false, error: '无效的响应载荷' };
+  try {
+    parsed = typeof message.payloadJson === 'string'
+      ? JSON.parse(message.payloadJson)
+      : message.payloadJson;
+  } catch (error) {
+    parsed = { ok: false, error: String(error.message || error) };
+  }
+  mcpBridge.resolveRendererCommand(message.id, parsed);
 });
 
 ipcMain.handle('desktop:list-projects', async () => {
@@ -377,15 +828,28 @@ ipcMain.handle('desktop:create-project', async (_event, request) => {
     name: String(request.name),
     updatedAt: now.toISOString(),
     hasData: false,
+    hasThumbnail: false,
   };
-  await writeProjectCatalog([project, ...(await readProjectCatalog())]);
+  await mutateProjectCatalog((catalog) => [project, ...catalog]);
   return JSON.stringify(project);
+});
+
+ipcMain.handle('desktop:load-project-thumbnail', async (_event, request) => {
+  const directory = await projectDirectory();
+  try {
+    const bytes = await fs.readFile(projectThumbnailPath(directory, request.id));
+    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null;
+    throw error;
+  }
 });
 
 ipcMain.handle('desktop:load-project-data', async (_event, request) => {
   const directory = await projectDirectory();
+  const safeId = storageName(request.id);
   const bytes = await readJsonArtifact(
-    path.join(directory, `${request.id}.bcs.json`),
+    safeChildPath(directory, `${safeId}.bcs.json`),
     'bubble-caption-studio',
   );
   return bytes == null
@@ -395,8 +859,9 @@ ipcMain.handle('desktop:load-project-data', async (_event, request) => {
 
 ipcMain.handle('desktop:load-project-manifest', async (_event, request) => {
   const directory = await projectDirectory();
+  const safeId = storageName(request.id);
   const bytes = await readJsonArtifact(
-    path.join(directory, storageName(request.id), 'manifest.json'),
+    safeChildPath(directory, safeId, 'manifest.json'),
     'bubble-caption-studio-manifest',
   );
   return bytes == null
@@ -406,36 +871,59 @@ ipcMain.handle('desktop:load-project-manifest', async (_event, request) => {
 
 ipcMain.handle('desktop:load-project-image', async (_event, request) => {
   const directory = await projectDirectory();
-  const bytes = await fs.readFile(
-    path.join(
-      directory,
-      storageName(request.id),
-      'images',
-      `${storageName(request.pageId)}.bin`,
-    ),
-  );
-  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  try {
+    const bytes = await fs.readFile(
+      safeChildPath(
+        directory,
+        storageName(request.id),
+        'images',
+        `${storageName(request.pageId)}.bin`,
+      ),
+    );
+    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null;
+    throw error;
+  }
 });
 
 ipcMain.handle('desktop:load-project-asset', async (_event, request) => {
   const directory = await projectDirectory();
-  const bytes = await fs.readFile(
-    path.join(
-      directory,
-      storageName(request.id),
-      'assets',
-      `${storageName(request.assetId)}.bin`,
-    ),
+  try {
+    const bytes = await fs.readFile(
+      safeChildPath(
+        directory,
+        storageName(request.id),
+        'assets',
+        `${storageName(request.assetId)}.bin`,
+      ),
+    );
+    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null;
+    throw error;
+  }
+});
+
+ipcMain.handle('desktop:delete-project-asset', async (_event, request) => {
+  const directory = await projectDirectory();
+  const target = safeChildPath(
+    directory,
+    storageName(request.id),
+    'assets',
+    `${storageName(request.assetId)}.bin`,
   );
-  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  await fs.rm(target, { force: true });
+  await fs.rm(`${target}.bak`, { force: true });
+  return 'ok';
 });
 
 ipcMain.handle('desktop:save-project-image', async (_event, request) => {
   const directory = await projectDirectory();
-  const imageDirectory = path.join(directory, storageName(request.id), 'images');
+  const imageDirectory = safeChildPath(directory, storageName(request.id), 'images');
   await fs.mkdir(imageDirectory, { recursive: true });
   await fs.writeFile(
-    path.join(imageDirectory, `${storageName(request.pageId)}.bin`),
+    safeChildPath(imageDirectory, `${storageName(request.pageId)}.bin`),
     requestBuffer(request),
   );
   return 'ok';
@@ -443,67 +931,74 @@ ipcMain.handle('desktop:save-project-image', async (_event, request) => {
 
 ipcMain.handle('desktop:save-project-asset', async (_event, request) => {
   const directory = await projectDirectory();
-  const assetDirectory = path.join(directory, storageName(request.id), 'assets');
+  const assetDirectory = safeChildPath(directory, storageName(request.id), 'assets');
   await fs.mkdir(assetDirectory, { recursive: true });
   await fs.writeFile(
-    path.join(assetDirectory, `${storageName(request.assetId)}.bin`),
+    safeChildPath(assetDirectory, `${storageName(request.assetId)}.bin`),
     requestBuffer(request),
   );
   return 'ok';
 });
 
+async function updateProjectCatalogAfterSave(directory, request, { coalesceRecentEdits = false } = {}) {
+  const hasNewThumb = typeof request.thumbnailBase64 === 'string' && request.thumbnailBase64.length > 0;
+  if (hasNewThumb) {
+    await writeProjectThumbnailFile(directory, request.id, request.thumbnailBase64);
+  }
+  await mutateProjectCatalog((catalog) => {
+    const previous = catalog.find((project) => project.id === request.id);
+    if (
+      coalesceRecentEdits
+      && !hasNewThumb
+      && previous
+      && catalog[0]?.id === request.id
+      && previous.name === String(request.name)
+      && previous.hasData === true
+      && Date.now() - lastCatalogWriteAt < 5000
+    ) {
+      return null;
+    }
+    const updated = {
+      id: String(request.id),
+      name: String(request.name),
+      updatedAt: new Date().toISOString(),
+      hasData: true,
+      hasThumbnail: hasNewThumb || Boolean(previous?.hasThumbnail),
+      thumbnailVersion: hasNewThumb ? String(Date.now()) : (previous?.thumbnailVersion || undefined),
+    };
+    return [updated, ...catalog.filter((project) => project.id !== request.id)];
+  });
+}
+
 ipcMain.handle('desktop:save-project-manifest', async (_event, request) => {
   const directory = await projectDirectory();
-  const projectPath = path.join(directory, storageName(request.id));
+  const safeId = storageName(request.id);
+  const projectPath = safeChildPath(directory, safeId);
   await fs.mkdir(projectPath, { recursive: true });
   await atomicWriteWithBackup(
-    path.join(projectPath, 'manifest.json'),
+    safeChildPath(projectPath, 'manifest.json'),
     requestBuffer(request),
   );
-  // Preserve legacy packed bytes as a recovery source. Rolling manifest backups
-  // and the independent migration history must never erase this original.
-  const catalog = await readProjectCatalog();
-  const previous = catalog.find((project) => project.id === request.id);
-  const updated = {
-    id: String(request.id),
-    name: String(request.name),
-    updatedAt: new Date().toISOString(),
-    hasData: true,
-    thumbnailBase64: request.thumbnailBase64 || previous?.thumbnailBase64 || null,
-  };
-  await writeProjectCatalog([
-    updated,
-    ...catalog.filter((project) => project.id !== request.id),
-  ]);
+  await updateProjectCatalogAfterSave(directory, request);
   return 'ok';
 });
 
 ipcMain.handle('desktop:save-project-data', async (_event, request) => {
   const directory = await projectDirectory();
+  const safeId = storageName(request.id);
   await atomicWriteWithBackup(
-    path.join(directory, `${request.id}.bcs.json`),
+    safeChildPath(directory, `${safeId}.bcs.json`),
     requestBuffer(request),
   );
-  const catalog = await readProjectCatalog();
-  const previous = catalog.find((project) => project.id === request.id);
-  const updated = {
-    id: String(request.id),
-    name: String(request.name),
-    updatedAt: new Date().toISOString(),
-    hasData: true,
-    thumbnailBase64: request.thumbnailBase64 || previous?.thumbnailBase64 || null,
-  };
-  await writeProjectCatalog([
-    updated,
-    ...catalog.filter((project) => project.id !== request.id),
-  ]);
+  await updateProjectCatalogAfterSave(directory, request);
   return 'ok';
 });
 
 ipcMain.handle('desktop:load-project-edits', async (_event, request) => {
   const directory = await projectDirectory();
+  const safeId = storageName(request.id);
   const bytes = await readJsonArtifact(
-    path.join(directory, `${request.id}.edits.json`),
+    safeChildPath(directory, `${safeId}.edits.json`),
     'bubble-caption-studio-edits',
   );
   return bytes == null
@@ -513,46 +1008,52 @@ ipcMain.handle('desktop:load-project-edits', async (_event, request) => {
 
 ipcMain.handle('desktop:save-project-edits', async (_event, request) => {
   const directory = await projectDirectory();
+  const safeId = storageName(request.id);
   await atomicWriteWithBackup(
-    path.join(directory, `${request.id}.edits.json`),
+    safeChildPath(directory, `${safeId}.edits.json`),
     requestBuffer(request),
   );
-  const catalog = await readProjectCatalog();
-  const previous = catalog.find((project) => project.id === request.id);
-  const updated = {
-    id: String(request.id),
-    name: String(request.name),
-    updatedAt: new Date().toISOString(),
-    hasData: true,
-    thumbnailBase64: request.thumbnailBase64 || previous?.thumbnailBase64 || null,
-  };
-  await writeProjectCatalog([
-    updated,
-    ...catalog.filter((project) => project.id !== request.id),
-  ]);
+  await updateProjectCatalogAfterSave(directory, request, { coalesceRecentEdits: true });
   return 'ok';
 });
 
 ipcMain.handle('desktop:delete-project', async (_event, request) => {
   const directory = await projectDirectory();
-  await fs.rm(path.join(directory, `${request.id}.bcs.json`), { force: true });
-  await fs.rm(path.join(directory, `${request.id}.bcs.json.bak`), { force: true });
-  await fs.rm(path.join(directory, `${request.id}.edits.json`), { force: true });
-  await fs.rm(path.join(directory, `${request.id}.edits.json.bak`), { force: true });
-  await fs.rm(path.join(directory, storageName(request.id)), { recursive: true, force: true });
-  await writeProjectCatalog(
-    (await readProjectCatalog()).filter((project) => project.id !== request.id),
-  );
+  const safeId = storageName(request.id);
+  await mutateProjectCatalog((catalog) => catalog.filter((project) => project.id !== request.id));
+  await fs.rm(safeChildPath(directory, `${safeId}.bcs.json`), { force: true });
+  await fs.rm(safeChildPath(directory, `${safeId}.bcs.json.bak`), { force: true });
+  await fs.rm(safeChildPath(directory, `${safeId}.edits.json`), { force: true });
+  await fs.rm(safeChildPath(directory, `${safeId}.edits.json.bak`), { force: true });
+  await fs.rm(safeChildPath(directory, safeId), { recursive: true, force: true });
   return 'ok';
 });
 
 ipcMain.handle('desktop:get-settings', async () => JSON.stringify(await readSettings()));
 
 ipcMain.handle('desktop:save-settings', async (_event, request) => {
-  await fs.writeFile(
+  const existing = await readSettings();
+  let incoming = {};
+  try {
+    const parsed = JSON.parse(String(request.json || '{}'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      incoming = parsed;
+    }
+  } catch {
+    throw new Error('无效的设置 JSON');
+  }
+  const merged = {
+    ...incoming,
+    ...(existing.mcpEnabled !== undefined && incoming.mcpEnabled === undefined
+      ? { mcpEnabled: existing.mcpEnabled }
+      : {}),
+    ...(existing.mcpPort !== undefined && incoming.mcpPort === undefined
+      ? { mcpPort: existing.mcpPort }
+      : {}),
+  };
+  await atomicWriteWithBackup(
     path.join(app.getPath('userData'), 'settings.json'),
-    request.json,
-    'utf8',
+    Buffer.from(JSON.stringify(merged, null, 2), 'utf8'),
   );
   return 'ok';
 });
@@ -568,8 +1069,9 @@ ipcMain.handle('desktop:choose-export-directory', async () => {
 
 function safeExportTarget(directory, fileName) {
   if (!directory || !path.isAbsolute(directory)) throw new Error('导出目录无效');
-  const safeName = path.basename(String(fileName)).replace(/[<>:"/\\|?*]/g, '_');
-  return path.join(directory, safeName);
+  const safeName = sanitizeFileName(fileName, '');
+  if (!safeName) throw new Error(`无效的导出文件名：${fileName}`);
+  return safeChildPath(directory, safeName);
 }
 
 ipcMain.handle('desktop:choose-image-export-directory', async (_event, request = {}) => {
@@ -639,7 +1141,9 @@ ipcMain.handle('desktop:download-update', () => {
     return JSON.stringify(updateState);
   }
   setUpdateState({ state: 'downloading', message: '', progress: 0 });
-  void autoUpdater.downloadUpdate();
+  void autoUpdater.downloadUpdate().catch((error) => {
+    setUpdateState({ state: 'error', message: String(error?.message || error) });
+  });
   return JSON.stringify(updateState);
 });
 
@@ -657,14 +1161,72 @@ ipcMain.handle('desktop:open-update-page', () => {
   return 'ok';
 });
 
-app.whenReady().then(() => {
-  configureAutoUpdater();
-  void createWindow();
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) void createWindow();
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
   });
-});
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
-});
+  app.whenReady().then(() => {
+    configureAutoUpdater();
+    mcpBridge = createMcpBridge({
+      userDataDir: app.getPath('userData'),
+      appVersion: app.getVersion(),
+      sourceDir: __dirname,
+      waitForRendererReady: waitForRendererMcpReady,
+      dispatchToRenderer: (payload) => {
+        const target = mainWindow && !mainWindow.isDestroyed()
+          ? mainWindow
+          : BrowserWindow.getAllWindows().find((w) => !w.isDestroyed());
+        if (!target || target.webContents.isDestroyed()) return false;
+        target.webContents.send('desktop:mcp-command', payload);
+        return true;
+      },
+      onActivityUpdate: (entry) => {
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+            win.webContents.send('desktop:mcp-activity', entry);
+          }
+        }
+      },
+      onStatusUpdate: (status) => {
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+            win.webContents.send('desktop:mcp-status', status);
+          }
+        }
+      },
+      readSettings,
+      saveSettings: async (nextSettings) => {
+        await atomicWriteWithBackup(
+          path.join(app.getPath('userData'), 'settings.json'),
+          Buffer.from(JSON.stringify(nextSettings, null, 2), 'utf8'),
+        );
+      },
+    });
+    void mcpBridge.start();
+    void createWindow();
+    setTimeout(() => { void runStartupStorageHousekeeping(); }, 4000);
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) void createWindow();
+    });
+  });
+
+  app.on('before-quit', (event) => {
+    if (isQuitting || !mcpBridge) return;
+    isQuitting = true;
+    event.preventDefault();
+    mcpBridge.stop().catch(() => {}).finally(() => {
+      app.exit(0);
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit();
+  });
+}

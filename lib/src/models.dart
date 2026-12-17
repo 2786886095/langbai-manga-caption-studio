@@ -16,9 +16,23 @@ enum BubbleShape {
   flash,
   gloom,
   electric,
+  custom,
 }
 
 enum TailDirection { upLeft, upRight, downLeft, downRight }
+
+/// Tail style override for speech bubbles.
+/// `auto` preserves the built-in default tail of each [BubbleShape].
+enum TailStyle {
+  auto,
+  none,
+  curved,
+  sharp,
+  wavy,
+  electric,
+  thought,
+  custom,
+}
 
 enum TextSizeMode { fixed, fit }
 
@@ -32,6 +46,16 @@ abstract final class TextStyleLimits {
   static const maxStrokeWidth = 20.0;
   static const minLetterSpacing = -10.0;
   static const maxLetterSpacing = 50.0;
+  static const minTailLength = 0.35;
+  static const maxTailLength = 2.8;
+  static const defaultTailLength = 1.0;
+  static const minTailWidth = 0.45;
+  static const maxTailWidth = 2.4;
+  static const defaultTailWidth = 1.0;
+  static const minTailBend = -1.2;
+  static const maxTailBend = 1.2;
+  static const defaultTailBend = 0.0;
+  static const maxTailTipOffset = 4.5;
 }
 
 enum PlacedImageFit { contain, cover }
@@ -146,7 +170,16 @@ class CaptionLayoutSpec {
     this.heightPercent,
     this.positionPreset,
     this.shape,
+    this.customBubbleStyleId,
     this.tailDirection,
+    this.tailStyle,
+    this.customTailStyleId,
+    this.tailLength,
+    this.tailTipOffsetX,
+    this.tailTipOffsetY,
+    this.tailBaseAngle,
+    this.tailBend,
+    this.tailWidth,
     this.tailPosition,
     this.fontFamily,
     this.fontColorValue,
@@ -174,7 +207,16 @@ class CaptionLayoutSpec {
   final double? heightPercent;
   final String? positionPreset;
   final BubbleShape? shape;
+  final String? customBubbleStyleId;
   final TailDirection? tailDirection;
+  final TailStyle? tailStyle;
+  final String? customTailStyleId;
+  final double? tailLength;
+  final double? tailTipOffsetX;
+  final double? tailTipOffsetY;
+  final double? tailBaseAngle;
+  final double? tailBend;
+  final double? tailWidth;
   final double? tailPosition;
   final String? fontFamily;
   final int? fontColorValue;
@@ -250,6 +292,15 @@ class BubblePlacement {
     this.fontFamily = defaultBubbleFontFamily,
     this.fontColorValue = 0xff141518,
     this.tailDirection = TailDirection.downRight,
+    this.tailStyle = TailStyle.auto,
+    this.customTailStyleId,
+    this.tailLength = TextStyleLimits.defaultTailLength,
+    this.tailTipOffsetX,
+    this.tailTipOffsetY,
+    this.tailBaseAngle,
+    this.tailBend = TextStyleLimits.defaultTailBend,
+    this.tailWidth = TextStyleLimits.defaultTailWidth,
+    this.customBubbleStyleId,
   });
   final CaptionLine caption;
   final double x;
@@ -274,6 +325,27 @@ class BubblePlacement {
   final String fontFamily;
   final int fontColorValue;
   final TailDirection tailDirection;
+  final TailStyle tailStyle;
+  final String? customTailStyleId;
+  final double tailLength;
+  final double? tailTipOffsetX;
+  final double? tailTipOffsetY;
+  final double? tailBaseAngle;
+  final double tailBend;
+  final double tailWidth;
+  final String? customBubbleStyleId;
+
+  bool get hasCustomTailTip =>
+      tailTipOffsetX != null &&
+      tailTipOffsetY != null &&
+      tailTipOffsetX!.isFinite &&
+      tailTipOffsetY!.isFinite;
+
+  bool get hasCustomTailGeometry =>
+      hasCustomTailTip ||
+      tailBaseAngle != null ||
+      tailBend.abs() > 0.001 ||
+      (tailWidth - TextStyleLimits.defaultTailWidth).abs() > 0.001;
 
   BubblePlacement copyWith({
     CaptionLine? caption,
@@ -299,6 +371,15 @@ class BubblePlacement {
     String? fontFamily,
     int? fontColorValue,
     TailDirection? tailDirection,
+    TailStyle? tailStyle,
+    Object? customTailStyleId = _keepBubbleBinding,
+    double? tailLength,
+    Object? tailTipOffsetX = _keepBubbleBinding,
+    Object? tailTipOffsetY = _keepBubbleBinding,
+    Object? tailBaseAngle = _keepBubbleBinding,
+    double? tailBend,
+    double? tailWidth,
+    Object? customBubbleStyleId = _keepBubbleBinding,
   }) =>
       BubblePlacement(
         caption: caption ?? this.caption,
@@ -330,6 +411,26 @@ class BubblePlacement {
         fontFamily: fontFamily ?? this.fontFamily,
         fontColorValue: fontColorValue ?? this.fontColorValue,
         tailDirection: tailDirection ?? this.tailDirection,
+        tailStyle: tailStyle ?? this.tailStyle,
+        customTailStyleId: identical(customTailStyleId, _keepBubbleBinding)
+            ? this.customTailStyleId
+            : customTailStyleId as String?,
+        tailLength: tailLength ?? this.tailLength,
+        tailTipOffsetX: identical(tailTipOffsetX, _keepBubbleBinding)
+            ? this.tailTipOffsetX
+            : tailTipOffsetX as double?,
+        tailTipOffsetY: identical(tailTipOffsetY, _keepBubbleBinding)
+            ? this.tailTipOffsetY
+            : tailTipOffsetY as double?,
+        tailBaseAngle: identical(tailBaseAngle, _keepBubbleBinding)
+            ? this.tailBaseAngle
+            : tailBaseAngle as double?,
+        tailBend: tailBend ?? this.tailBend,
+        tailWidth: tailWidth ?? this.tailWidth,
+        customBubbleStyleId:
+            identical(customBubbleStyleId, _keepBubbleBinding)
+                ? this.customBubbleStyleId
+                : customBubbleStyleId as String?,
       );
 }
 

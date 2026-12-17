@@ -8,6 +8,7 @@ import 'package:bubble_caption_studio/src/bubble_painter.dart';
 import 'package:bubble_caption_studio/src/models.dart';
 import 'package:bubble_caption_studio/src/project_codec.dart';
 import 'package:bubble_caption_studio/src/project_store.dart';
+import 'package:bubble_caption_studio/src/text_layout_service.dart';
 import 'package:bubble_caption_studio/src/workspace_screen.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -629,8 +630,10 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(currentPainter().selectedIndex, 0);
 
-    // 2. Slider deferred commit: multiple ticks commit cleanly on release and
-    //    undo in a single step.
+    // 2. Slider deferred commit: switch to typography tab, multiple ticks
+    //    commit cleanly on release and undo in a single step.
+    await tester.tap(find.text('文字排版'));
+    await tester.pump();
     final initialLineHeight = currentPainter().page.placements.single.lineHeight;
     final sliderFinder = find.byType(Slider);
     expect(sliderFinder, findsWidgets);
@@ -673,5 +676,229 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.delete);
     await tester.pump();
     expect(currentPainter().page.placements, isEmpty);
+  });
+
+  test(
+      'Performance regressions: TextLayoutService metrics LRU cache, tail control cache & BubbleShapePreviewPainter shouldRepaint',
+      () {
+    clearTextLayoutCache();
+    debugClearBubbleGeometryCache();
+    const service = TextLayoutService();
+    const bubble = BubblePlacement(
+      caption: CaptionLine(
+        speaker: '',
+        text: '这是一段用来验证自动字号排版缓存命中率与颜色透明度解耦的长台词测试文本！',
+        bubbleId: 'perf-cache-1',
+      ),
+      x: 50,
+      y: 60,
+      width: 240,
+      height: 120,
+      shape: BubbleShape.thought,
+      textSizeMode: TextSizeMode.fit,
+    );
+
+    final first = service.measureMetrics(bubble);
+    expect(debugTextLayoutMetricsCacheLength, 1);
+
+    // Changing text color or non-gloom fillOpacity must hit the SAME metrics cache entry (0 binary searches!)
+    final watch = Stopwatch()..start();
+    for (var i = 0; i < 400; i++) {
+      final m = service.measureMetrics(
+        bubble.copyWith(
+          fontColorValue: 0xff111111 + i,
+          fillOpacity: 0.2 + (i % 80) * 0.01,
+        ),
+      );
+      expect(m.effectiveFontSize, first.effectiveFontSize);
+    }
+    watch.stop();
+    expect(debugTextLayoutMetricsCacheLength, 1);
+    debugPrint(
+      '400 cached TextLayoutService.measureMetrics hits took ${watch.elapsedMilliseconds}ms',
+    );
+
+    // Tail control geometry cache for complex thought/shout shapes stays fast across 250 hover probes
+    final tailWatch = Stopwatch()..start();
+    const shoutBubble = BubblePlacement(
+      caption: CaptionLine(speaker: '', text: '怒吼', bubbleId: 'perf-shout-1'),
+      x: 120,
+      y: 140,
+      width: 260,
+      height: 150,
+      shape: BubbleShape.shout,
+    );
+    final firstCtrl = bubbleTailControlGeometry(
+      const Rect.fromLTWH(120, 140, 260, 150),
+      shoutBubble,
+    );
+    for (var i = 0; i < 250; i++) {
+      final dx = (i % 20).toDouble();
+      final ctrl = bubbleTailControlGeometry(
+        Rect.fromLTWH(120 + dx, 140, 260, 150),
+        shoutBubble.copyWith(x: 120 + dx),
+      );
+      expect(ctrl.tip.dx, closeTo(firstCtrl.tip.dx + dx, 0.001));
+    }
+    tailWatch.stop();
+    debugPrint(
+      '250 cached bubbleTailControlGeometry hover queries took ${tailWatch.elapsedMilliseconds}ms',
+    );
+
+    // BubbleShapePreviewPainter for custom bubbles must NOT unconditionally repaint when revisions are unchanged
+    final p1 = BubbleShapePreviewPainter(
+      shape: BubbleShape.custom,
+      customBubbleStyleId: 'cb-any',
+      strokeColor: Colors.black,
+      fillColor: Colors.white,
+    );
+    final p2 = BubbleShapePreviewPainter(
+      shape: BubbleShape.custom,
+      customBubbleStyleId: 'cb-any',
+      strokeColor: Colors.black,
+      fillColor: Colors.white,
+    );
+    expect(p2.shouldRepaint(p1), isFalse);
+  });
+
+  testWidgets(
+      'AnimatedAccordionCard with childBuilder skips building collapsed bodies until expanded',
+      (tester) async {
+    var bodyBuilds = 0;
+    var expanded = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: StatefulBuilder(
+          builder: (context, setState) => Scaffold(
+            body: AnimatedAccordionCard(
+              icon: Icons.text_fields,
+              title: const Text('文字排版'),
+              expanded: expanded,
+              onToggle: () => setState(() => expanded = !expanded),
+              childBuilder: (_) {
+                bodyBuilds++;
+                return const Text('LAZY_ACCORDION_CONTENT');
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(bodyBuilds, 0);
+    expect(find.text('LAZY_ACCORDION_CONTENT'), findsNothing);
+
+    await tester.tap(find.text('文字排版'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 280));
+    expect(bodyBuilds, greaterThan(0));
+    expect(find.text('LAZY_ACCORDION_CONTENT'), findsOneWidget);
+  });
+
+  test(
+      'Performance regressions: warm-start auto-fit resize & multi-bubble static Picture layer caching',
+      () async {
+    clearTextLayoutCache();
+    debugClearBubbleGeometryCache();
+    const service = TextLayoutService();
+    const base = BubblePlacement(
+      caption: CaptionLine(
+        speaker: '',
+        text: '热启动二分搜索在连续拉框缩放气泡时依然保持超高精度与极速响应！',
+        bubbleId: 'perf-resize-1',
+      ),
+      x: 40,
+      y: 40,
+      width: 220,
+      height: 110,
+      shape: BubbleShape.thought,
+      textSizeMode: TextSizeMode.fit,
+    );
+
+    final resizeWatch = Stopwatch()..start();
+    double lastSize = 0;
+    for (var step = 0; step < 30; step++) {
+      final resized = base.copyWith(
+        width: 220.0 + step * 4.0,
+        height: 110.0 + step * 2.0,
+      );
+      final res = service.layout(resized);
+      expect(res.overflow, isFalse);
+      lastSize = res.effectiveFontSize;
+      res.dispose();
+    }
+    resizeWatch.stop();
+    // Final frame accuracy still stays strictly within 0.1px of maximum fitting size
+    final finalBubble = base.copyWith(width: 220.0 + 29 * 4.0, height: 110.0 + 29 * 2.0);
+    final checkOverflow = service.layout(
+      finalBubble.copyWith(textSizeMode: TextSizeMode.fixed, fontSize: lastSize + 0.1),
+    );
+    expect(checkOverflow.overflow, isTrue);
+    checkOverflow.dispose();
+    debugPrint(
+      '30-frame continuous auto-fit resize took ${resizeWatch.elapsedMilliseconds}ms '
+      '(${(resizeWatch.elapsedMicroseconds / 30000).toStringAsFixed(2)}ms/frame)',
+    );
+
+    // Static behind/front ui.Picture caching when dragging 1 bubble among 8 heavy shapes
+    final bg = await _makeCanvasImage(1200, 900);
+    final page = ImagePage(
+      name: 'layered.png',
+      bytes: bg.bytes,
+      image: bg.image,
+      originalWidth: 1200,
+      originalHeight: 900,
+    );
+    addTearDown(page.dispose);
+    const heavyShapes = [
+      BubbleShape.softGlow,
+      BubbleShape.flash,
+      BubbleShape.thought,
+      BubbleShape.shout,
+      BubbleShape.wavy,
+      BubbleShape.gloom,
+      BubbleShape.electric,
+      BubbleShape.whisper,
+    ];
+    page.placements = [
+      for (var i = 0; i < heavyShapes.length; i++)
+        BubblePlacement(
+          caption: CaptionLine(speaker: '', text: '重特效气泡$i', bubbleId: 'heavy-$i'),
+          x: 40.0 + (i % 4) * 270.0,
+          y: 40.0 + (i ~/ 4) * 280.0,
+          width: 230,
+          height: 140,
+          shape: heavyShapes[i],
+        ),
+    ];
+    page.captions = [for (final b in page.placements) b.caption];
+
+    final painter = PagePainter(
+      page: page,
+      paintBackground: false,
+      selectedIndex: 3,
+    );
+    addTearDown(painter.releaseLayouts);
+
+    void paintFrame() {
+      final rec = ui.PictureRecorder();
+      painter.paint(Canvas(rec), const Size(1200, 900));
+      rec.endRecording().dispose();
+    }
+
+    paintFrame(); // warm static behind/front ui.Pictures
+    final layerWatch = Stopwatch()..start();
+    for (var f = 1; f <= 60; f++) {
+      page.placements[3] = page.placements[3].copyWith(
+        x: 40.0 + 3 * 270.0 + f * 1.2,
+        y: 40.0 + f * 0.8,
+      );
+      paintFrame();
+    }
+    layerWatch.stop();
+    debugPrint(
+      '60-frame layered drag among 8 heavy shapes took ${layerWatch.elapsedMilliseconds}ms '
+      '(${(layerWatch.elapsedMicroseconds / 60000).toStringAsFixed(2)}ms/frame)',
+    );
   });
 }

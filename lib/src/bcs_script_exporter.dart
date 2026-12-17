@@ -1,6 +1,17 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'models.dart';
+
+String _bcsSingleLine(String raw) =>
+    raw.replaceAll(RegExp(r'[\r\n]+'), ' ').trim();
+
+double _wrapAngleDegrees(double degrees) {
+  var wrapped = degrees % 360.0;
+  if (wrapped > 180.0) wrapped -= 360.0;
+  if (wrapped < -180.0) wrapped += 360.0;
+  return wrapped;
+}
 
 String buildBcsScript(List<ImagePage> pages, {int version = 3}) {
   if (version != 2 && version != 3) {
@@ -17,7 +28,7 @@ String buildBcsScript(List<ImagePage> pages, {int version = 3}) {
     final page = pages[pageIndex];
     output
       ..writeln('[图片 ${pageIndex + 1}]')
-      ..writeln('@原文件名=${page.name}')
+      ..writeln('@原文件名=${_bcsSingleLine(page.name)}')
       ..writeln('@原图尺寸=${page.originalWidth}x${page.originalHeight}')
       ..writeln();
 
@@ -26,17 +37,23 @@ String buildBcsScript(List<ImagePage> pages, {int version = 3}) {
         bubbleIndex++) {
       final bubble = page.placements[bubbleIndex];
       final caption = bubble.caption;
-      final bubbleId = caption.bubbleId.trim().isEmpty
+      final cleanId = _bcsSingleLine(caption.bubbleId);
+      final bubbleId = cleanId.isEmpty
           ? 'p${pageIndex + 1}-b${bubbleIndex + 1}'
-          : caption.bubbleId.trim();
+          : cleanId;
+      final cleanSpeaker = _bcsSingleLine(caption.speaker);
       output
-        ..writeln('@气泡ID=$bubbleId')
+        ..writeln('@气泡ID=$bubbleId');
+      if (cleanSpeaker.isNotEmpty) {
+        output.writeln('@角色=$cleanSpeaker');
+      }
+      output
         ..writeln(
           '@矩形=${bcsNumber(bubble.x)},${bcsNumber(bubble.y)},${bcsNumber(bubble.width)},${bcsNumber(bubble.height)}',
         )
         ..writeln('@尾巴=${bcsTailName(bubble.tailDirection)}')
         ..writeln('@气泡=${bcsShapeName(bubble.shape)}')
-        ..writeln('@字体=${bcsFontName(bubble)}')
+        ..writeln('@字体=${_bcsSingleLine(bcsFontName(bubble))}')
         ..writeln(
             '@字号=${bcsNumber(bubble.textSizeMode == TextSizeMode.fit ? TextStyleLimits.maxFontSize : bubble.fontSize)}')
         ..writeln(
@@ -54,11 +71,41 @@ String buildBcsScript(List<ImagePage> pages, {int version = 3}) {
               '@文字描边颜色=#${bubble.textStrokeColorValue.toRadixString(16).padLeft(8, '0').substring(2).toUpperCase()}')
           ..writeln('@字距=${bcsNumber(bubble.letterSpacing)}')
           ..writeln('@对齐=${bcsTextAlignName(bubble.textAlign)}');
+        if (bubble.tailStyle != TailStyle.auto) {
+          output.writeln('@尾巴样式=${bcsTailStyleName(bubble.tailStyle)}');
+        }
+        if (bubble.customTailStyleId?.isNotEmpty == true) {
+          output.writeln('@自定义尾巴ID=${_bcsSingleLine(bubble.customTailStyleId!)}');
+        }
+        if ((bubble.tailLength - TextStyleLimits.defaultTailLength).abs() >
+            0.001) {
+          output.writeln('@尾巴长度=${bcsNumber(bubble.tailLength)}');
+        }
+        if (bubble.hasCustomTailTip) {
+          output.writeln(
+            '@尾尖偏移=${bcsNumber(bubble.tailTipOffsetX!)},${bcsNumber(bubble.tailTipOffsetY!)}',
+          );
+        }
+        if (bubble.tailBaseAngle != null) {
+          output.writeln(
+            '@尾根角度=${bcsNumber(_wrapAngleDegrees(bubble.tailBaseAngle! * 180.0 / math.pi))}',
+          );
+        }
+        if (bubble.tailBend.abs() > 0.001) {
+          output.writeln('@尾巴弯度=${bcsNumber(bubble.tailBend)}');
+        }
+        if ((bubble.tailWidth - TextStyleLimits.defaultTailWidth).abs() >
+            0.001) {
+          output.writeln('@尾巴宽度=${bcsNumber(bubble.tailWidth)}');
+        }
+        if (bubble.customBubbleStyleId?.isNotEmpty == true) {
+          output.writeln('@自定义气泡ID=${_bcsSingleLine(bubble.customBubbleStyleId!)}');
+        }
         if (bubble.fontAssetId?.isNotEmpty == true) {
-          output.writeln('@字体素材ID=${bubble.fontAssetId}');
+          output.writeln('@字体素材ID=${_bcsSingleLine(bubble.fontAssetId!)}');
         }
         if (bubble.styleId?.isNotEmpty == true) {
-          output.writeln('@样式ID=${bubble.styleId}');
+          output.writeln('@样式ID=${_bcsSingleLine(bubble.styleId!)}');
         }
         output.writeln(
             '@正文行数=${caption.text.isEmpty ? 0 : caption.text.split('\n').length}');
@@ -68,7 +115,11 @@ String buildBcsScript(List<ImagePage> pages, {int version = 3}) {
     }
   }
 
-  return '${output.toString().trimRight()}\n';
+  var text = output.toString();
+  if (text.endsWith('\n\n')) {
+    text = text.substring(0, text.length - 1);
+  }
+  return text.endsWith('\n') ? text : '$text\n';
 }
 
 String bcsFontName(BubblePlacement bubble) {
@@ -80,8 +131,10 @@ String bcsFontName(BubblePlacement bubble) {
   return bubble.fontFamily;
 }
 
+final RegExp _bcsTrailingZeroPattern = RegExp(r'\.?0+$');
+
 String bcsNumber(double value) =>
-    value.toStringAsFixed(4).replaceFirst(RegExp(r'\.?0+$'), '');
+    value.toStringAsFixed(4).replaceFirst(_bcsTrailingZeroPattern, '');
 
 String bcsTextAlignName(ui.TextAlign value) => switch (value) {
       ui.TextAlign.left || ui.TextAlign.start => '左对齐',
@@ -99,6 +152,16 @@ List<String> bcsV2CompatibilityWarnings(List<ImagePage> pages) {
     if (bubbles.any((bubble) =>
         bubble.letterSpacing != 0 || bubble.textAlign != ui.TextAlign.center))
       'BCS v2 不记录字距与文字对齐。',
+    if (bubbles.any((bubble) =>
+        bubble.tailStyle != TailStyle.auto ||
+        bubble.customTailStyleId != null ||
+        (bubble.tailLength - TextStyleLimits.defaultTailLength).abs() > 0.001 ||
+        bubble.hasCustomTailGeometry))
+      'BCS v2 不记录尾巴样式、自定义尾巴、长度及自由拖拽形态；请使用 v3。',
+    if (bubbles.any((bubble) =>
+        bubble.shape == BubbleShape.custom ||
+        bubble.customBubbleStyleId != null))
+      'BCS v2 不记录自定义气泡样式 ID；请使用 v3。',
     if (bubbles.any((bubble) => bubble.fontAssetId != null))
       'BCS v2 不记录字体素材 ID；需在目标设备手动导入同一字体。',
     if (bubbles.any((bubble) => bubble.styleId != null))
@@ -129,6 +192,17 @@ String bcsTailName(TailDirection value) => switch (value) {
       TailDirection.downRight => '右下',
     };
 
+String bcsTailStyleName(TailStyle value) => switch (value) {
+      TailStyle.auto => '默认',
+      TailStyle.none => '无',
+      TailStyle.curved => '弯尾',
+      TailStyle.sharp => '尖尾',
+      TailStyle.wavy => '波浪尾',
+      TailStyle.electric => '闪电尾',
+      TailStyle.thought => '圆珠尾',
+      TailStyle.custom => '自定义尾巴',
+    };
+
 String bcsShapeName(BubbleShape value) => switch (value) {
       BubbleShape.ellipse => '对话气泡',
       BubbleShape.rounded => '旁白框',
@@ -141,4 +215,5 @@ String bcsShapeName(BubbleShape value) => switch (value) {
       BubbleShape.flash => '闪光气泡',
       BubbleShape.gloom => '暗黑气泡',
       BubbleShape.electric => '电波气泡',
+      BubbleShape.custom => '自定义气泡',
     };

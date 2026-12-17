@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
+import 'agent_activity_dialog.dart';
 import 'app_settings.dart';
 import 'app_localization.dart';
 import 'models.dart';
@@ -260,6 +261,12 @@ Future<AppSettingsDialogResult?> showAppSettingsDialog(
                               }),
                     ),
                     const Divider(height: 28),
+                    McpSettingsSection(
+                      onAiBubblePolicyChanged: (policy) => setDialogState(() {
+                        settings = settings.copyWith(aiBubblePolicy: policy);
+                      }),
+                    ),
+                    const Divider(height: 28),
                     const _UpdateSettingsSection(),
                   ],
                 ),
@@ -337,6 +344,7 @@ class _UpdateSettingsSectionState extends State<_UpdateSettingsSection> {
   AppUpdateInfo? _info;
   String _currentVersion = '读取中';
   bool _checking = false;
+  bool _polling = false;
 
   @override
   void initState() {
@@ -351,26 +359,39 @@ class _UpdateSettingsSectionState extends State<_UpdateSettingsSection> {
   }
 
   Future<void> _loadStatus() async {
-    final package = await PackageInfo.fromPlatform();
-    if (!mounted) return;
-    setState(() => _currentVersion = package.version);
-    final info = await getAppUpdateStatus();
-    if (!mounted) return;
-    _updateInfo(info);
+    try {
+      final package = await PackageInfo.fromPlatform();
+      if (!mounted) return;
+      setState(() => _currentVersion = package.version);
+      final info = await getAppUpdateStatus();
+      if (!mounted) return;
+      _updateInfo(info);
+    } catch (_) {
+      // Ignore update status errors.
+    }
   }
 
   Future<void> _checkForUpdates() async {
     setState(() => _checking = true);
-    final info = await checkForAppUpdate();
-    if (!mounted) return;
-    setState(() => _checking = false);
-    _updateInfo(info);
+    try {
+      final info = await checkForAppUpdate();
+      if (!mounted) return;
+      _updateInfo(info);
+    } catch (_) {
+      // Fall through to reset _checking.
+    } finally {
+      if (mounted) setState(() => _checking = false);
+    }
   }
 
   Future<void> _downloadUpdate() async {
-    final info = await downloadAppUpdate();
-    if (!mounted) return;
-    _updateInfo(info);
+    try {
+      final info = await downloadAppUpdate();
+      if (!mounted) return;
+      _updateInfo(info);
+    } catch (_) {
+      // Ignore download start errors.
+    }
   }
 
   void _updateInfo(AppUpdateInfo info) {
@@ -381,11 +402,19 @@ class _UpdateSettingsSectionState extends State<_UpdateSettingsSection> {
     }
     _pollTimer?.cancel();
     _pollTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
-      final next = await getAppUpdateStatus();
-      if (!mounted) return;
-      setState(() => _info = next);
-      if (!const {'checking', 'downloading'}.contains(next.state)) {
+      if (_polling) return;
+      _polling = true;
+      try {
+        final next = await getAppUpdateStatus();
+        if (!mounted) return;
+        setState(() => _info = next);
+        if (!const {'checking', 'downloading'}.contains(next.state)) {
+          _pollTimer?.cancel();
+        }
+      } catch (_) {
         _pollTimer?.cancel();
+      } finally {
+        _polling = false;
       }
     });
   }

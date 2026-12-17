@@ -35,6 +35,9 @@ async function verify() {
   const index = extract('web/index.html').toString('utf8');
   const bootstrap = extract('web/flutter_bootstrap.js').toString('utf8');
   const main = extract('main.js').toString('utf8');
+  const preload = extract('preload.js').toString('utf8');
+  const mcpBridge = extract('mcp-bridge.js').toString('utf8');
+  const mcpServer = extract('mcp-server.js').toString('utf8');
   const result = {
     version,
     relativeBase: index.includes('<base href="./">'),
@@ -42,9 +45,10 @@ async function verify() {
     relativeCanvasKit: bootstrap.includes("canvasKitBaseUrl: 'canvaskit/'"),
     atomicBackup: main.includes('atomicWriteWithBackup'),
     backupFallback: main.includes('readJsonArtifact'),
+    mcpPackaged: preload.includes('onMcpCommand') && mcpBridge.includes('createMcpBridge') && mcpServer.includes('offlineFallback'),
   };
   assert(result.relativeBase && !result.absoluteBase && result.relativeCanvasKit &&
-    result.atomicBackup && result.backupFallback, 'Packaged offline/storage checks failed');
+    result.atomicBackup && result.backupFallback && result.mcpPackaged, 'Packaged offline/storage/MCP checks failed');
 
   const fontManifest = JSON.parse(extract('web/assets/assets/fonts/fonts_manifest.json').toString('utf8'));
   assert(Array.isArray(fontManifest.fonts) && fontManifest.fonts.length === 10 &&

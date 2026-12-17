@@ -14,6 +14,22 @@ class DocumentAssetPool {
       _images.putIfAbsent('page:${page.pageId}', () => page.image.clone());
   ui.Image retainPlacedImage(PlacedImage image) =>
       _images.putIfAbsent('asset:${image.id}', () => image.image.clone());
+  void pruneUnreferenced(
+      Set<String> retainedPageIds, Set<String> retainedAssetIds) {
+    final staleKeys = <String>[];
+    for (final key in _images.keys) {
+      if (key.startsWith('page:')) {
+        if (!retainedPageIds.contains(key.substring(5))) staleKeys.add(key);
+      } else if (key.startsWith('asset:')) {
+        if (!retainedAssetIds.contains(key.substring(6))) staleKeys.add(key);
+      }
+    }
+    for (final key in staleKeys) {
+      _images.remove(key)?.dispose();
+      _bytes.remove(key);
+    }
+  }
+
   void dispose() {
     for (final image in _images.values) {
       image.dispose();
@@ -79,44 +95,164 @@ class ProjectDocument {
       required this.script,
       required this.selectedPage,
       required this.selectedBubble,
-      Map<String, Uint8List> fonts = const {}})
-      : pages =
-            List.unmodifiable(source.map((p) => DocumentPage.capture(p, pool))),
+      Map<String, Uint8List> fonts = const {},
+      ProjectDocument? previous,
+      int? dirtyPageIndex})
+      : pages = List.unmodifiable([
+          for (var i = 0; i < source.length; i++)
+            if (previous != null &&
+                dirtyPageIndex != null &&
+                i != dirtyPageIndex &&
+                i < previous.pages.length &&
+                _canReuseCapturedPage(previous.pages[i], source[i]))
+              previous.pages[i]
+            else
+              DocumentPage.capture(source[i], pool),
+        ]),
         fonts = Map.unmodifiable(fonts);
+  const ProjectDocument._({
+    required this.pages,
+    required this.revision,
+    required this.script,
+    required this.selectedPage,
+    required this.selectedBubble,
+    required this.fonts,
+  });
+
+  ProjectDocument withSelection({
+    required int selectedPage,
+    required int selectedBubble,
+  }) =>
+      (this.selectedPage == selectedPage &&
+              this.selectedBubble == selectedBubble)
+          ? this
+          : ProjectDocument._(
+              pages: pages,
+              revision: revision,
+              script: script,
+              selectedPage: selectedPage,
+              selectedBubble: selectedBubble,
+              fonts: fonts,
+            );
+
   final int revision, selectedPage, selectedBubble;
   final String script;
   final List<DocumentPage> pages;
   final Map<String, Uint8List> fonts;
   List<ImagePage> toPages() => pages.map((p) => p.toPage()).toList();
+
+  static bool _canReuseCapturedPage(DocumentPage prev, ImagePage curr) {
+    if (prev.id != curr.pageId ||
+        prev.name != curr.name ||
+        prev.width != curr.originalWidth ||
+        prev.height != curr.originalHeight ||
+        prev.orderRank != curr.orderRank ||
+        prev.approved != curr.approved ||
+        prev.elements.length != curr.placements.length ||
+        prev.images.length != curr.placedImages.length) {
+      return false;
+    }
+    for (var j = 0; j < prev.elements.length; j++) {
+      if (!identical(prev.elements[j].placement, curr.placements[j]) &&
+          !_samePlacement(prev.elements[j].placement, curr.placements[j])) {
+        return false;
+      }
+    }
+    for (var j = 0; j < prev.images.length; j++) {
+      if (!identical(prev.images[j], curr.placedImages[j]) &&
+          !_sameImage(prev.images[j], curr.placedImages[j])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool sameContent(ProjectDocument other) =>
       script == other.script &&
       mapEquals(fonts, other.fonts) &&
       _samePages(pages, other.pages);
+
   static bool _samePages(List<DocumentPage> a, List<DocumentPage> b) {
     if (a.length != b.length) return false;
     for (var i = 0; i < a.length; i++) {
-      if (a[i].id != b[i].id ||
-          a[i].name != b[i].name ||
-          a[i].orderRank != b[i].orderRank ||
-          !listEquals(a[i].elements.map(_textKey).toList(),
-              b[i].elements.map(_textKey).toList()) ||
-          a[i].approved != b[i].approved ||
-          !listEquals(a[i].images.map(_imageKey).toList(),
-              b[i].images.map(_imageKey).toList())) return false;
+      final pa = a[i];
+      final pb = b[i];
+      if (identical(pa, pb)) continue;
+      if (pa.id != pb.id ||
+          pa.name != pb.name ||
+          pa.width != pb.width ||
+          pa.height != pb.height ||
+          pa.orderRank != pb.orderRank ||
+          pa.approved != pb.approved ||
+          pa.elements.length != pb.elements.length ||
+          pa.images.length != pb.images.length) {
+        return false;
+      }
+      for (var j = 0; j < pa.elements.length; j++) {
+        if (!_sameElement(pa.elements[j], pb.elements[j])) return false;
+      }
+      for (var j = 0; j < pa.images.length; j++) {
+        if (!_sameImage(pa.images[j], pb.images[j])) return false;
+      }
     }
-    // Script serializes every text object property and geometry.
     return true;
   }
 
-  static String _imageKey(PlacedImage i) =>
-      '${i.id}:${i.bubbleId}:${i.x}:${i.y}:'
-      '${i.width}:${i.height}:${i.rotation}:${i.opacity}:${i.fit}:${i.cropX}:${i.cropY}:${i.layer}';
-  static String _textKey(TextElement e) {
-    final b = e.placement;
-    return '${e.id}:${e.text}:${b.x}:${b.y}:${b.width}:${b.height}:${b.shape}:'
-        '${b.tailDirection}:${b.fontFamily}:${b.fontAssetId}:${b.fontDisplayName}:'
-        '${b.fontSize}:${b.fontColorValue}:${b.lineHeight}:${b.strokeWidth}:${b.fillOpacity}:'
-        '${b.textSizeMode}:${b.textStrokeWidth}:${b.textStrokeColorValue}:${b.letterSpacing}:${b.textAlign}:${b.styleId}';
+  static bool _sameImage(PlacedImage a, PlacedImage b) =>
+      identical(a, b) ||
+      (a.id == b.id &&
+          a.name == b.name &&
+          a.bubbleId == b.bubbleId &&
+          a.x == b.x &&
+          a.y == b.y &&
+          a.width == b.width &&
+          a.height == b.height &&
+          a.rotation == b.rotation &&
+          a.opacity == b.opacity &&
+          a.fit == b.fit &&
+          a.cropX == b.cropX &&
+          a.cropY == b.cropY &&
+          a.layer == b.layer);
+
+  static bool _sameElement(TextElement ea, TextElement eb) {
+    if (identical(ea, eb)) return true;
+    return _samePlacement(ea.placement, eb.placement);
+  }
+
+  static bool _samePlacement(BubblePlacement a, BubblePlacement b) {
+    if (identical(a, b)) return true;
+    return a.caption.bubbleId == b.caption.bubbleId &&
+        a.caption.text == b.caption.text &&
+        a.caption.speaker == b.caption.speaker &&
+        a.x == b.x &&
+        a.y == b.y &&
+        a.width == b.width &&
+        a.height == b.height &&
+        a.shape == b.shape &&
+        a.tailDirection == b.tailDirection &&
+        a.tailStyle == b.tailStyle &&
+        a.customTailStyleId == b.customTailStyleId &&
+        a.tailLength == b.tailLength &&
+        a.tailTipOffsetX == b.tailTipOffsetX &&
+        a.tailTipOffsetY == b.tailTipOffsetY &&
+        a.tailBaseAngle == b.tailBaseAngle &&
+        a.tailBend == b.tailBend &&
+        a.tailWidth == b.tailWidth &&
+        a.customBubbleStyleId == b.customBubbleStyleId &&
+        a.fontFamily == b.fontFamily &&
+        a.fontAssetId == b.fontAssetId &&
+        a.fontDisplayName == b.fontDisplayName &&
+        a.fontSize == b.fontSize &&
+        a.fontColorValue == b.fontColorValue &&
+        a.lineHeight == b.lineHeight &&
+        a.strokeWidth == b.strokeWidth &&
+        a.fillOpacity == b.fillOpacity &&
+        a.textSizeMode == b.textSizeMode &&
+        a.textStrokeWidth == b.textStrokeWidth &&
+        a.textStrokeColorValue == b.textStrokeColorValue &&
+        a.letterSpacing == b.letterSpacing &&
+        a.textAlign == b.textAlign &&
+        a.styleId == b.styleId;
   }
 }
 

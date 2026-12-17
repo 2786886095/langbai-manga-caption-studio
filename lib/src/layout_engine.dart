@@ -40,6 +40,10 @@ class LayoutEngine {
       if (spec?.heightPercent != null) {
         height = imageHeight * spec!.heightPercent! / 100;
       }
+      final maxImgW = math.max(1.0, imageWidth.toDouble());
+      final maxImgH = math.max(1.0, imageHeight.toDouble());
+      width = width.isFinite ? width.clamp(1.0, maxImgW).toDouble() : bubbleWidth.clamp(1.0, maxImgW).toDouble();
+      height = height.isFinite ? height.clamp(1.0, maxImgH).toDouble() : (maxImgH * 0.16).clamp(1.0, maxImgH).toDouble();
       var x = column == 0 ? margin : imageWidth - margin - width;
       var y = margin + row * (imageHeight * .22 + gap);
       if (spec?.positionPreset != null) {
@@ -63,8 +67,8 @@ class LayoutEngine {
         x = spec!.x!;
         y = spec.y!;
       }
-      x = x.clamp(0, imageWidth - width);
-      y = y.clamp(0, imageHeight - height);
+      x = (x.isFinite ? x : 0.0).clamp(0.0, math.max(0.0, imageWidth - width)).toDouble();
+      y = (y.isFinite ? y : 0.0).clamp(0.0, math.max(0.0, imageHeight - height)).toDouble();
       placements.add(
         BubblePlacement(
           caption: captions[i],
@@ -76,6 +80,30 @@ class LayoutEngine {
           shape: spec?.shape ?? BubbleShape.ellipse,
           tailDirection: spec?.tailDirection ??
               (column == 0 ? TailDirection.downRight : TailDirection.downLeft),
+          tailStyle: spec?.tailStyle ?? TailStyle.auto,
+          customTailStyleId: spec?.customTailStyleId,
+          tailLength: (spec?.tailLength ?? TextStyleLimits.defaultTailLength)
+              .clamp(TextStyleLimits.minTailLength,
+                  TextStyleLimits.maxTailLength),
+          tailTipOffsetX: spec?.tailTipOffsetX?.clamp(
+            -TextStyleLimits.maxTailTipOffset,
+            TextStyleLimits.maxTailTipOffset,
+          ),
+          tailTipOffsetY: spec?.tailTipOffsetY?.clamp(
+            -TextStyleLimits.maxTailTipOffset,
+            TextStyleLimits.maxTailTipOffset,
+          ),
+          tailBaseAngle: spec?.tailBaseAngle,
+          tailBend: (spec?.tailBend ?? TextStyleLimits.defaultTailBend).clamp(
+            TextStyleLimits.minTailBend,
+            TextStyleLimits.maxTailBend,
+          ),
+          tailWidth:
+              (spec?.tailWidth ?? TextStyleLimits.defaultTailWidth).clamp(
+            TextStyleLimits.minTailWidth,
+            TextStyleLimits.maxTailWidth,
+          ),
+          customBubbleStyleId: spec?.customBubbleStyleId,
           fontFamily: normalizeBubbleFontFamily(spec?.fontFamily),
           fontDisplayName: spec?.fontDisplayName,
           fontAssetId: spec?.fontAssetId,

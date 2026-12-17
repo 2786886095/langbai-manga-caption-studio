@@ -30,6 +30,9 @@ Future<String?> saveBinaryFile({
 
 Future<OpenedBinaryFile?> openProjectFile() => implementation.openProjectFile();
 
+Future<OpenedBinaryFile?> openCustomBubblePackFile() =>
+    implementation.openCustomBubblePackFile();
+
 Future<List<OpenedBinaryFile>?> pickImageFiles({bool allowMultiple = true}) {
   final override = debugPickImageFilesOverride;
   if (override != null) return override(allowMultiple: allowMultiple);

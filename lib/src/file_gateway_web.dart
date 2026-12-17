@@ -26,13 +26,26 @@ String _errorName(Object error) {
   }
 }
 
-String _safeFileName(String name) =>
-    name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+String _safeFileName(String name) {
+  final cleaned = name
+      .replaceAll(RegExp(r'[\x00-\x1f\\/:*?"<>|]'), '_')
+      .replaceAll(RegExp(r'[. ]+$'), '');
+  if (cleaned.isEmpty || cleaned == '.' || cleaned == '..') return 'export';
+  return cleaned;
+}
+
+JSUint8Array _toJsBytes(Uint8List bytes) {
+  if (bytes.offsetInBytes == 0 &&
+      bytes.lengthInBytes == bytes.buffer.lengthInBytes) {
+    return bytes.toJS;
+  }
+  return Uint8List.fromList(bytes).toJS;
+}
 
 Future<String> _downloadBytes(String name, Uint8List bytes, String mime) async {
   final blob =
       (globalContext['Blob'] as JSFunction).callAsConstructor<JSObject>(
-    [Uint8List.fromList(bytes).toJS].toJS,
+    [_toJsBytes(bytes)].toJS,
     {'type': mime}.jsify(),
   );
   final urls = globalContext['URL'] as JSObject;
@@ -43,6 +56,7 @@ Future<String> _downloadBytes(String name, Uint8List bytes, String mime) async {
   anchor['download'] = _safeFileName(name).toJS;
   final body = document['body'] as JSObject?;
   if (body == null) {
+    urls.callMethod<JSAny?>('revokeObjectURL'.toJS, objectUrl);
     throw StateError('Browser download document is unavailable');
   }
   body.callMethod<JSAny?>('appendChild'.toJS, anchor);
@@ -50,7 +64,7 @@ Future<String> _downloadBytes(String name, Uint8List bytes, String mime) async {
     anchor.callMethod<JSAny?>('click'.toJS);
   } finally {
     anchor.callMethod<JSAny?>('remove'.toJS);
-    Timer(const Duration(seconds: 2), () {
+    Timer(const Duration(seconds: 60), () {
       urls.callMethod<JSAny?>('revokeObjectURL'.toJS, objectUrl);
     });
   }
@@ -78,8 +92,8 @@ Future<String?> saveBinaryFile({
   }
   final request = <String, Object>{
     'title': title,
-    'fileName': fileName,
-    'bytes': Uint8List.fromList(bytes).toJS,
+    'fileName': _safeFileName(fileName),
+    'bytes': _toJsBytes(bytes),
     'kind': kind,
   }.jsify()!;
   final promise = bridge.callMethod<JSPromise<JSAny?>>(
@@ -103,6 +117,32 @@ Future<OpenedBinaryFile?> openProjectFile() async {
     return OpenedBinaryFile(name: file.name, bytes: file.bytes!);
   }
   final promise = bridge.callMethod<JSPromise<JSAny?>>('openProject'.toJS);
+  final value = await promise.toDart;
+  if (value == null) return null;
+  final object = value as JSObject;
+  return OpenedBinaryFile(
+    name: (object['name'] as JSString).toDart,
+    path: (object['path'] as JSString?)?.toDart,
+    bytes: object.has('bytes')
+        ? (object['bytes'] as JSUint8Array).toDart
+        : base64Decode((object['base64'] as JSString).toDart),
+  );
+}
+
+Future<OpenedBinaryFile?> openCustomBubblePackFile() async {
+  final bridge = _desktopBridge;
+  if (bridge == null || !bridge.has('openCustomBubblePack')) {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const ['json'],
+      withData: true,
+    );
+    final file = result?.files.singleOrNull;
+    if (file == null || file.bytes == null) return null;
+    return OpenedBinaryFile(name: file.name, bytes: file.bytes!);
+  }
+  final promise =
+      bridge.callMethod<JSPromise<JSAny?>>('openCustomBubblePack'.toJS);
   final value = await promise.toDart;
   if (value == null) return null;
   final object = value as JSObject;
@@ -252,8 +292,7 @@ Future<void> writeExportImage(
         .toDart;
     try {
       await writer
-          .callMethod<JSPromise<JSAny?>>(
-              'write'.toJS, Uint8List.fromList(bytes).toJS)
+          .callMethod<JSPromise<JSAny?>>('write'.toJS, _toJsBytes(bytes))
           .toDart;
       await writer.callMethod<JSPromise<JSAny?>>('close'.toJS).toDart;
     } catch (_) {
@@ -268,8 +307,8 @@ Future<void> writeExportImage(
   }
   final request = <String, Object>{
     'directory': directory,
-    'fileName': fileName,
-    'bytes': Uint8List.fromList(bytes).toJS,
+    'fileName': _safeFileName(fileName),
+    'bytes': _toJsBytes(bytes),
     'overwrite': overwrite,
   }.jsify()!;
   final promise = bridge.callMethod<JSPromise<JSAny?>>(

@@ -171,7 +171,7 @@ List<BubblePlacement> preserveEditedPlacements(
     for (final bubble in existing)
       if (bubble.caption.bubbleId.isNotEmpty) bubble.caption.bubbleId: bubble,
   };
-  for (var i = 0; i < result.length; i++) {
+  for (var i = 0; i < result.length && i < captions.length; i++) {
     final id = captions[i].bubbleId;
     final previous = id.isNotEmpty ? byId[id] : null;
     final layout = captions[i].layout;
@@ -197,19 +197,42 @@ List<BubblePlacement> preserveEditedPlacements(
     }
     if (retained != null && !hasExplicitGeometry) {
       // Keep manual placement, but explicit style directives are authoritative.
+      final nextShape = layout?.shape ?? retained.shape;
+      final nextCustomBubbleStyleId = layout?.customBubbleStyleId != null
+          ? layout!.customBubbleStyleId
+          : (nextShape != BubbleShape.custom
+              ? null
+              : retained.customBubbleStyleId);
+      final nextTailStyle = layout?.tailStyle ?? retained.tailStyle;
+      final nextCustomTailStyleId = layout?.customTailStyleId != null
+          ? layout!.customTailStyleId
+          : (nextTailStyle != TailStyle.custom &&
+                  nextTailStyle != TailStyle.auto
+              ? null
+              : retained.customTailStyleId);
       result[i] = retained.copyWith(
         caption: captions[i],
-        shape: layout?.shape,
+        shape: nextShape,
+        customBubbleStyleId: nextCustomBubbleStyleId,
         tailDirection: layout?.tailDirection,
+        tailStyle: nextTailStyle,
+        customTailStyleId: nextCustomTailStyleId,
+        tailLength: layout?.tailLength,
+        tailTipOffsetX: layout?.tailTipOffsetX ?? retained.tailTipOffsetX,
+        tailTipOffsetY: layout?.tailTipOffsetY ?? retained.tailTipOffsetY,
+        tailBaseAngle: layout?.tailBaseAngle ?? retained.tailBaseAngle,
+        tailBend: layout?.tailBend,
+        tailWidth: layout?.tailWidth,
         fontFamily: layout?.fontFamily == null
             ? null
             : normalizeBubbleFontFamily(layout!.fontFamily),
-        fontAssetId: layout?.fontFamily != null
+        fontAssetId: (layout?.fontAssetId != null || layout?.fontFamily != null)
             ? layout?.fontAssetId
             : retained.fontAssetId,
-        fontDisplayName: layout?.fontFamily != null
-            ? layout?.fontDisplayName
-            : retained.fontDisplayName,
+        fontDisplayName:
+            (layout?.fontAssetId != null || layout?.fontFamily != null)
+                ? layout?.fontDisplayName
+                : retained.fontDisplayName,
         textSizeMode: layout?.textSizeMode,
         textStrokeWidth: layout?.textStrokeWidth,
         textStrokeColorValue: layout?.textStrokeColorValue,

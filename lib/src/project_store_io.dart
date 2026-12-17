@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:path_provider/path_provider.dart';
@@ -8,6 +10,30 @@ import 'project_store.dart'
     show LocalProjectSummary, LocalProjectVersion, projectVersionIdForBytes;
 
 bool get supportsIncrementalProjectStorage => true;
+
+int _atomicTempSeq = 0;
+final Set<String> _legacyPreservedCheckedIo = <String>{};
+final Map<String, Future<void>> _catalogWriteQueues = <String, Future<void>>{};
+
+Future<T> _serializeCatalogOp<T>(Future<T> Function() action) async {
+  final rootPath = (await _projectDirectory()).path;
+  final previous = _catalogWriteQueues[rootPath] ?? Future<void>.value();
+  final completer = Completer<T>();
+  late final Future<void> current;
+  current = previous.then((_) async {
+    try {
+      completer.complete(await action());
+    } catch (error, stack) {
+      completer.completeError(error, stack);
+    } finally {
+      if (identical(_catalogWriteQueues[rootPath], current)) {
+        _catalogWriteQueues.remove(rootPath);
+      }
+    }
+  });
+  _catalogWriteQueues[rootPath] = current;
+  return completer.future;
+}
 
 String _storageName(String value) {
   if (value.isEmpty || value == '.' || value == '..') {
@@ -85,14 +111,58 @@ Future<void> saveLocalProjectAsset(
       bytes);
 }
 
+Future<Uint8List?> loadLocalProjectThumbnail(String id) async {
+  final directory = await _incrementalDirectory(id);
+  final thumbFile =
+      File('${directory.path}${Platform.pathSeparator}thumbnail.bin');
+  if (await thumbFile.exists()) {
+    return thumbFile.readAsBytes();
+  }
+  final projects = await listLocalProjects();
+  final match = projects.where((p) => p.id == id).firstOrNull;
+  if (match?.thumbnailBase64 != null && match!.thumbnailBase64!.isNotEmpty) {
+    try {
+      return base64Decode(match.thumbnailBase64!);
+    } catch (_) {
+      return null;
+    }
+  }
+  return null;
+}
+
+Future<void> deleteLocalProjectAsset(String id, String assetId) async {
+  final directory = await _incrementalDirectory(id);
+  final file = File(
+    '${directory.path}${Platform.pathSeparator}assets${Platform.pathSeparator}${_storageName(assetId)}.bin',
+  );
+  if (await file.exists()) await file.delete();
+  final bak = File('${file.path}.bak');
+  if (await bak.exists()) await bak.delete();
+}
+
+Future<void> _writeThumbnailIfPresent(
+    String id, String? thumbnailBase64) async {
+  if (thumbnailBase64 == null || thumbnailBase64.isEmpty) return;
+  final directory = await _incrementalDirectory(id);
+  await directory.create(recursive: true);
+  await _atomicWriteBytes(
+    File('${directory.path}${Platform.pathSeparator}thumbnail.bin'),
+    base64Decode(thumbnailBase64),
+  );
+}
+
 Future<void> saveLocalProjectManifest(
   String id,
   String name,
   Uint8List bytes, {
   String? thumbnailBase64,
   int? revision,
+  bool recordHistory = true,
+  bool preValidated = false,
 }) async {
-  _validateJsonBytes(bytes, 'bubble-caption-studio-manifest');
+  if (!preValidated) {
+    _validateJsonBytes(bytes, 'bubble-caption-studio-manifest');
+  }
   final directory = await _incrementalDirectory(id);
   await directory.create(recursive: true);
   await _preserveLegacyVersions(id, name, includeManifest: true);
@@ -101,21 +171,26 @@ Future<void> saveLocalProjectManifest(
         '${directory.path}${Platform.pathSeparator}manifest.json',
       ),
       bytes);
+  await _writeThumbnailIfPresent(id, thumbnailBase64);
   // Retain the previous packed project as a recovery source after migration.
-  final projects = await listLocalProjects();
-  final previous = projects.where((project) => project.id == id).firstOrNull;
-  await _writeCatalog([
-    LocalProjectSummary(
-      id: id,
-      name: name,
-      updatedAt: DateTime.now().toUtc(),
-      hasData: true,
-      thumbnailBase64: thumbnailBase64 ?? previous?.thumbnailBase64,
-    ),
-    for (final project in projects)
-      if (project.id != id) project,
-  ]);
-  await _recordVersion(id, name, bytes, 'manifest', revision);
+  await _serializeCatalogOp(() async {
+    final projects = await listLocalProjects();
+    final previous = projects.where((project) => project.id == id).firstOrNull;
+    await _writeCatalog([
+      LocalProjectSummary(
+        id: id,
+        name: name,
+        updatedAt: DateTime.now().toUtc(),
+        hasData: true,
+        thumbnailBase64: thumbnailBase64 ?? previous?.thumbnailBase64,
+      ),
+      for (final project in projects)
+        if (project.id != id) project,
+    ]);
+  });
+  if (recordHistory) {
+    await _recordVersion(id, name, bytes, 'manifest', revision);
+  }
 }
 
 Future<Directory> _projectDirectory() async {
@@ -162,9 +237,7 @@ Future<void> _writeCatalog(List<LocalProjectSummary> projects) async {
     file,
     Uint8List.fromList(
       utf8.encode(
-        const JsonEncoder.withIndent(
-          ' ',
-        ).convert(projects.map((project) => project.toJson()).toList()),
+        jsonEncode(projects.map((project) => project.toJson()).toList()),
       ),
     ),
   );
@@ -172,14 +245,12 @@ Future<void> _writeCatalog(List<LocalProjectSummary> projects) async {
 
 Future<void> _atomicWriteBytes(File file, Uint8List bytes) async {
   await file.parent.create(recursive: true);
+  _atomicTempSeq = (_atomicTempSeq + 1) % 1000000;
   final temporary = File(
-    '${file.path}.tmp-${DateTime.now().microsecondsSinceEpoch}',
+    '${file.path}.tmp-${DateTime.now().microsecondsSinceEpoch}-$_atomicTempSeq',
   );
   await temporary.writeAsBytes(bytes, flush: true);
   try {
-    if (!_sameBytes(await temporary.readAsBytes(), bytes)) {
-      throw FileSystemException('临时保存文件校验失败', temporary.path);
-    }
     if (await file.exists()) {
       await file.copy('${file.path}.bak');
     }
@@ -191,9 +262,6 @@ Future<void> _atomicWriteBytes(File file, Uint8List bytes) async {
       if (!await temporary.exists() || !await file.exists()) rethrow;
       await file.delete();
       await temporary.rename(file.path);
-    }
-    if (!_sameBytes(await file.readAsBytes(), bytes)) {
-      throw FileSystemException('保存文件回读校验失败', file.path);
     }
   } catch (_) {
     final backup = File('${file.path}.bak');
@@ -250,13 +318,16 @@ Future<Uint8List?> _readJsonArtifact(File file, String expectedFormat) async {
 
 Future<LocalProjectSummary> createLocalProject(String name) async {
   final now = DateTime.now().toUtc();
+  final salt = math.Random().nextInt(0x1000000).toRadixString(16);
   final project = LocalProjectSummary(
-    id: 'project-${now.microsecondsSinceEpoch}',
+    id: 'project-${now.microsecondsSinceEpoch}-$salt',
     name: name,
     updatedAt: now,
     hasData: false,
   );
-  await _writeCatalog([project, ...await listLocalProjects()]);
+  await _serializeCatalogOp(() async {
+    await _writeCatalog([project, ...await listLocalProjects()]);
+  });
   return project;
 }
 
@@ -274,9 +345,13 @@ Future<void> saveLocalProject(
   Uint8List bytes, {
   String? thumbnailBase64,
   int? revision,
+  bool recordHistory = true,
+  bool preValidated = false,
 }) async {
   _validateProjectId(id);
-  _validateJsonBytes(bytes, 'bubble-caption-studio');
+  if (!preValidated) {
+    _validateJsonBytes(bytes, 'bubble-caption-studio');
+  }
   final directory = await _projectDirectory();
   await _preserveLegacyVersions(id, name, includeManifest: false);
   await _atomicWriteBytes(
@@ -284,25 +359,30 @@ Future<void> saveLocalProject(
         '${directory.path}${Platform.pathSeparator}$id.bcs.json',
       ),
       bytes);
-  final now = DateTime.now().toUtc();
-  final projects = await listLocalProjects();
-  final updated = LocalProjectSummary(
-    id: id,
-    name: name,
-    updatedAt: now,
-    hasData: true,
-    thumbnailBase64: thumbnailBase64 ??
-        projects
-            .where((project) => project.id == id)
-            .firstOrNull
-            ?.thumbnailBase64,
-  );
-  await _writeCatalog([
-    updated,
-    for (final project in projects)
-      if (project.id != id) project,
-  ]);
-  await _recordVersion(id, name, bytes, 'packed', revision);
+  await _writeThumbnailIfPresent(id, thumbnailBase64);
+  await _serializeCatalogOp(() async {
+    final now = DateTime.now().toUtc();
+    final projects = await listLocalProjects();
+    final updated = LocalProjectSummary(
+      id: id,
+      name: name,
+      updatedAt: now,
+      hasData: true,
+      thumbnailBase64: thumbnailBase64 ??
+          projects
+              .where((project) => project.id == id)
+              .firstOrNull
+              ?.thumbnailBase64,
+    );
+    await _writeCatalog([
+      updated,
+      for (final project in projects)
+        if (project.id != id) project,
+    ]);
+  });
+  if (recordHistory) {
+    await _recordVersion(id, name, bytes, 'packed', revision);
+  }
 }
 
 Future<List<LocalProjectVersion>> listLocalProjectVersions(String id) async {
@@ -328,11 +408,14 @@ Future<List<LocalProjectVersion>> _readVersionCatalog(String id,
   final file = File('${directory.path}${Platform.pathSeparator}catalog.json');
   final bytes = await _readJsonArtifact(file, 'bubble-caption-studio-history');
   if (bytes == null) return const [];
-  final root = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+  final root = jsonDecode(utf8.decode(bytes));
+  if (root is! Map<String, dynamic> || root['versions'] is! List) {
+    throw const FormatException('保存历史目录无法通过格式校验');
+  }
   final versions = root['versions'] as List;
   return [
-    for (final item in versions)
-      LocalProjectVersion.fromJson(item as Map<String, dynamic>)
+    for (final item in versions.whereType<Map<String, dynamic>>())
+      LocalProjectVersion.fromJson(item)
   ];
 }
 
@@ -407,6 +490,8 @@ bool _isLegacySchema(Uint8List bytes) {
 Future<void> _preserveLegacyVersions(String id, String name,
     {required bool includeManifest}) async {
   final root = await _projectDirectory();
+  final checkKey = '${root.path}:$id:${includeManifest ? 'manifest' : 'packed'}';
+  if (_legacyPreservedCheckedIo.contains(checkKey)) return;
   final preserved = await _readVersionCatalog(id, permanent: true);
   final packedAlreadyProtected =
       includeManifest && preserved.any((version) => version.kind == 'packed');
@@ -418,9 +503,6 @@ Future<void> _preserveLegacyVersions(String id, String name,
         'manifest',
         'bubble-caption-studio-manifest',
       ),
-    // Manifest saves never replace packed source data. Do not reread potentially
-    // very large embedded-image projects after their permanent backup exists.
-    // Explicit packed writes still inspect the source before replacing it.
     if (!packedAlreadyProtected)
       (
         File('${root.path}${Platform.pathSeparator}$id.bcs.json'),
@@ -435,7 +517,6 @@ Future<void> _preserveLegacyVersions(String id, String name,
       try {
         _validateJsonBytes(bytes, entry.$3);
       } on FormatException {
-        // Do not reinterpret a damaged generation as a valid migration backup.
         continue;
       }
       if (_isLegacySchema(bytes)) {
@@ -443,6 +524,7 @@ Future<void> _preserveLegacyVersions(String id, String name,
       }
     }
   }
+  _legacyPreservedCheckedIo.add(checkKey);
 }
 
 Future<Uint8List?> loadLocalProjectEdits(String id) async {
@@ -458,49 +540,63 @@ Future<void> saveLocalProjectEdits(
   String name,
   Uint8List bytes, {
   String? thumbnailBase64,
+  bool preValidated = false,
 }) async {
   _validateProjectId(id);
-  _validateJsonBytes(bytes, 'bubble-caption-studio-edits');
+  if (!preValidated) {
+    _validateJsonBytes(bytes, 'bubble-caption-studio-edits');
+  }
   final directory = await _projectDirectory();
   await _atomicWriteBytes(
       File(
         '${directory.path}${Platform.pathSeparator}$id.edits.json',
       ),
       bytes);
-  final now = DateTime.now().toUtc();
-  final projects = await listLocalProjects();
-  final previous = projects.where((project) => project.id == id).firstOrNull;
-  await _writeCatalog([
-    LocalProjectSummary(
-      id: id,
-      name: name,
-      updatedAt: now,
-      hasData: true,
-      thumbnailBase64: thumbnailBase64 ?? previous?.thumbnailBase64,
-    ),
-    for (final project in projects)
-      if (project.id != id) project,
-  ]);
+  await _writeThumbnailIfPresent(id, thumbnailBase64);
+  await _serializeCatalogOp(() async {
+    final now = DateTime.now().toUtc();
+    final projects = await listLocalProjects();
+    final previous = projects.where((project) => project.id == id).firstOrNull;
+    await _writeCatalog([
+      LocalProjectSummary(
+        id: id,
+        name: name,
+        updatedAt: now,
+        hasData: true,
+        thumbnailBase64: thumbnailBase64 ?? previous?.thumbnailBase64,
+      ),
+      for (final project in projects)
+        if (project.id != id) project,
+    ]);
+  });
 }
 
 Future<void> deleteLocalProject(String id) async {
   _validateProjectId(id);
-  final file = File(
-    '${(await _projectDirectory()).path}${Platform.pathSeparator}$id.bcs.json',
-  );
-  if (await file.exists()) await file.delete();
-  final fileBackup = File('${file.path}.bak');
-  if (await fileBackup.exists()) await fileBackup.delete();
-  final edits = File(
-    '${(await _projectDirectory()).path}${Platform.pathSeparator}$id.edits.json',
-  );
-  if (await edits.exists()) await edits.delete();
-  final editsBackup = File('${edits.path}.bak');
-  if (await editsBackup.exists()) await editsBackup.delete();
+  final root = await _projectDirectory();
+  _legacyPreservedCheckedIo.removeWhere((k) => k.startsWith('${root.path}:$id:'));
+  await _serializeCatalogOp(() async {
+    await _writeCatalog([
+      for (final project in await listLocalProjects())
+        if (project.id != id) project,
+    ]);
+  });
+  for (final target in [
+    File('${root.path}${Platform.pathSeparator}$id.bcs.json'),
+    File('${root.path}${Platform.pathSeparator}$id.bcs.json.bak'),
+    File('${root.path}${Platform.pathSeparator}$id.edits.json'),
+    File('${root.path}${Platform.pathSeparator}$id.edits.json.bak'),
+  ]) {
+    try {
+      if (await target.exists()) await target.delete();
+    } catch (_) {
+      // Continue deleting remaining files.
+    }
+  }
   final incremental = await _incrementalDirectory(id);
-  if (await incremental.exists()) await incremental.delete(recursive: true);
-  await _writeCatalog([
-    for (final project in await listLocalProjects())
-      if (project.id != id) project,
-  ]);
+  try {
+    if (await incremental.exists()) await incremental.delete(recursive: true);
+  } catch (_) {
+    // Ignore already-deleted directory.
+  }
 }

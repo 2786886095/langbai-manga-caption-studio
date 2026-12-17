@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'project_store.dart'
@@ -35,16 +36,29 @@ Uint8List? _bridgeBytes(JSAny? value) {
   if (value.typeofEquals('string')) {
     return base64Decode((value as JSString).toDart);
   }
-  return Uint8List.fromList((value as JSUint8Array).toDart);
+  return (value as JSUint8Array).toDart;
+}
+
+JSUint8Array _toJsBytes(Uint8List bytes) {
+  if (bytes.offsetInBytes == 0 &&
+      bytes.lengthInBytes == bytes.buffer.lengthInBytes) {
+    return bytes.toJS;
+  }
+  return Uint8List.fromList(bytes).toJS;
 }
 
 String _binaryKey(String id, String kind, [String? assetId]) =>
     jsonEncode([id, kind, if (assetId != null) assetId]);
 
 String? _legacyValue(String key) {
-  final storage = globalContext['localStorage'] as JSObject;
-  return (storage.callMethod<JSAny?>('getItem'.toJS, key.toJS) as JSString?)
-      ?.toDart;
+  try {
+    final storage = globalContext['localStorage'] as JSObject?;
+    if (storage == null) return null;
+    return (storage.callMethod<JSAny?>('getItem'.toJS, key.toJS) as JSString?)
+        ?.toDart;
+  } catch (_) {
+    return null;
+  }
 }
 
 Object _storageError(JSObject source, String operation) {
@@ -155,11 +169,17 @@ Future<List<LocalProjectSummary>> _catalog(JSObject db) async {
   final values = await _request(
       _store(transaction, 'projects').callMethod<JSObject>('getAll'.toJS));
   final records = (values as JSArray<JSString>).toDart;
-  final projects = [
-    for (final raw in records)
-      LocalProjectSummary.fromJson(
-          jsonDecode(raw.toDart) as Map<String, dynamic>),
-  ];
+  final projects = <LocalProjectSummary>[];
+  for (final raw in records) {
+    try {
+      final decoded = jsonDecode(raw.toDart);
+      if (decoded is Map<String, dynamic>) {
+        projects.add(LocalProjectSummary.fromJson(decoded));
+      }
+    } catch (_) {
+      // Skip malformed entry instead of breaking all projects.
+    }
+  }
   projects.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
   return projects;
 }
@@ -297,8 +317,9 @@ Future<LocalProjectSummary> createLocalProject(String name) async {
   }
   await _ensureReady();
   final now = DateTime.now().toUtc();
+  final salt = math.Random().nextInt(0x1000000).toRadixString(16);
   final project = LocalProjectSummary(
-      id: 'project-${now.microsecondsSinceEpoch}',
+      id: 'project-${now.microsecondsSinceEpoch}-$salt',
       name: name,
       updatedAt: now,
       hasData: false);
@@ -317,9 +338,17 @@ Future<Uint8List?> _loadBinary(String id, String kind,
   await _ensureReady();
   final value = await _get(
       await _openDatabase(), 'binary', _binaryKey(id, kind, assetId));
-  return value == null
-      ? null
-      : Uint8List.fromList((value as JSUint8Array).toDart);
+  return value == null ? null : (value as JSUint8Array).toDart;
+}
+
+Future<Uint8List?> loadLocalProjectThumbnail(String id) async {
+  final bridge = _desktopBridge;
+  if (bridge != null) {
+    if (!bridge.has('loadProjectThumbnail')) return null;
+    return _bridgeBytes(
+        await _invokeBridgeAny('loadProjectThumbnail', {'id': id}.jsify()));
+  }
+  return _loadBinary(id, 'thumbnail');
 }
 
 Future<Uint8List?> loadLocalProject(String id) async => _desktopBridge != null
@@ -396,15 +425,30 @@ Future<void> _saveBinary(String id, String kind, Uint8List bytes,
     }
     return;
   }
-  _store(tx, 'binary').callMethod<JSObject>('put'.toJS,
-      Uint8List.fromList(bytes).toJS, _binaryKey(id, kind, assetId).toJS);
+  _store(tx, 'binary').callMethod<JSObject>(
+      'put'.toJS, _toJsBytes(bytes), _binaryKey(id, kind, assetId).toJS);
+  if (thumbnailBase64 != null && thumbnailBase64.isNotEmpty) {
+    try {
+      _store(tx, 'binary').callMethod<JSObject>(
+          'put'.toJS,
+          _toJsBytes(base64Decode(thumbnailBase64)),
+          _binaryKey(id, 'thumbnail').toJS);
+    } catch (_) {
+      // Ignore invalid thumbnail payload.
+    }
+  }
   if (name != null) {
+    final hasThumb = (thumbnailBase64 != null && thumbnailBase64.isNotEmpty) ||
+        (previous?.hasThumbnail ?? false);
     final summary = LocalProjectSummary(
         id: id,
         name: name,
         updatedAt: DateTime.now().toUtc(),
         hasData: true,
-        thumbnailBase64: thumbnailBase64 ?? previous?.thumbnailBase64);
+        hasThumbnail: hasThumb,
+        thumbnailVersion: (thumbnailBase64 != null && thumbnailBase64.isNotEmpty)
+            ? DateTime.now().millisecondsSinceEpoch.toString()
+            : previous?.thumbnailVersion);
     _store(tx, 'projects').callMethod<JSObject>(
         'put'.toJS, jsonEncode(summary.toJson()).toJS, id.toJS);
   }
@@ -414,10 +458,8 @@ Future<void> _saveBinary(String id, String kind, Uint8List bytes,
 Future<void> saveLocalProjectImage(
     String id, String pageId, Uint8List bytes) async {
   if (_desktopBridge != null) {
-    await _invokeBridgeAny(
-        'saveProjectImage',
-        {'id': id, 'pageId': pageId, 'bytes': Uint8List.fromList(bytes).toJS}
-            .jsify());
+    await _invokeBridgeAny('saveProjectImage',
+        {'id': id, 'pageId': pageId, 'bytes': _toJsBytes(bytes)}.jsify());
   } else {
     await _saveBinary(id, 'image', bytes, assetId: pageId);
   }
@@ -426,19 +468,39 @@ Future<void> saveLocalProjectImage(
 Future<void> saveLocalProjectAsset(
     String id, String assetId, Uint8List bytes) async {
   if (_desktopBridge != null) {
-    await _invokeBridgeAny(
-        'saveProjectAsset',
-        {'id': id, 'assetId': assetId, 'bytes': Uint8List.fromList(bytes).toJS}
-            .jsify());
+    await _invokeBridgeAny('saveProjectAsset',
+        {'id': id, 'assetId': assetId, 'bytes': _toJsBytes(bytes)}.jsify());
   } else {
     await _saveBinary(id, 'asset', bytes, assetId: assetId);
   }
 }
 
+Future<void> deleteLocalProjectAsset(String id, String assetId) async {
+  final bridge = _desktopBridge;
+  if (bridge != null) {
+    if (!bridge.has('deleteProjectAsset')) return;
+    await _invokeBridgeAny(
+        'deleteProjectAsset', {'id': id, 'assetId': assetId}.jsify());
+    return;
+  }
+  await _ensureReady();
+  final db = await _openDatabase();
+  final tx = db.callMethod<JSObject>(
+      'transaction'.toJS, 'binary'.toJS, 'readwrite'.toJS);
+  final committed = _transaction(tx);
+  _store(tx, 'binary').callMethod<JSObject>(
+      'delete'.toJS, _binaryKey(id, 'asset', assetId).toJS);
+  await committed;
+}
+
 Future<void> _saveJson(String id, String name, Uint8List bytes, String kind,
     String format, String bridgeMethod, String? thumbnail,
-    [int? revision]) async {
-  _validateJson(bytes, format);
+    {int? revision,
+    bool recordHistory = true,
+    bool preValidated = false}) async {
+  if (!preValidated) {
+    _validateJson(bytes, format);
+  }
   if (kind == 'manifest' || kind == 'packed') {
     await _preserveLegacyVersions(id, name, kind);
   }
@@ -448,13 +510,13 @@ Future<void> _saveJson(String id, String name, Uint8List bytes, String kind,
         {
           'id': id,
           'name': name,
-          'bytes': Uint8List.fromList(bytes).toJS,
+          'bytes': _toJsBytes(bytes),
           if (thumbnail != null) 'thumbnailBase64': thumbnail
         }.jsify());
   } else {
     await _saveBinary(id, kind, bytes, name: name, thumbnailBase64: thumbnail);
   }
-  if (kind == 'manifest' || kind == 'packed') {
+  if (recordHistory && (kind == 'manifest' || kind == 'packed')) {
     if (_desktopBridge != null) {
       await _recordBridgeVersion(id, name, bytes, kind, revision);
     } else {
@@ -464,14 +526,26 @@ Future<void> _saveJson(String id, String name, Uint8List bytes, String kind,
 }
 
 Future<void> saveLocalProjectManifest(String id, String name, Uint8List bytes,
-        {String? thumbnailBase64, int? revision}) =>
+        {String? thumbnailBase64,
+        int? revision,
+        bool recordHistory = true,
+        bool preValidated = false}) =>
     _saveJson(id, name, bytes, 'manifest', 'bubble-caption-studio-manifest',
-        'saveProjectManifest', thumbnailBase64, revision);
+        'saveProjectManifest', thumbnailBase64,
+        revision: revision,
+        recordHistory: recordHistory,
+        preValidated: preValidated);
 
 Future<void> saveLocalProject(String id, String name, Uint8List bytes,
-        {String? thumbnailBase64, int? revision}) =>
+        {String? thumbnailBase64,
+        int? revision,
+        bool recordHistory = true,
+        bool preValidated = false}) =>
     _saveJson(id, name, bytes, 'packed', 'bubble-caption-studio',
-        'saveProjectData', thumbnailBase64, revision);
+        'saveProjectData', thumbnailBase64,
+        revision: revision,
+        recordHistory: recordHistory,
+        preValidated: preValidated);
 
 Future<Uint8List?> loadLocalProjectEdits(String id) async =>
     _desktopBridge != null
@@ -480,11 +554,13 @@ Future<Uint8List?> loadLocalProjectEdits(String id) async =>
         : _loadBinary(id, 'edits');
 
 Future<void> saveLocalProjectEdits(String id, String name, Uint8List bytes,
-        {String? thumbnailBase64}) =>
+        {String? thumbnailBase64, bool preValidated = false}) =>
     _saveJson(id, name, bytes, 'edits', 'bubble-caption-studio-edits',
-        'saveProjectEdits', thumbnailBase64);
+        'saveProjectEdits', thumbnailBase64,
+        preValidated: preValidated);
 
 Future<void> deleteLocalProject(String id) async {
+  _legacyPreservedChecked.removeWhere((k) => k.startsWith('$id:'));
   if (_desktopBridge != null) {
     await _invokeBridgeAny('deleteProject', {'id': id}.jsify());
     return;
@@ -496,8 +572,12 @@ Future<void> deleteLocalProject(String id) async {
   final rawKeys = await _request(
       _store(readTx, 'binary').callMethod<JSObject>('getAllKeys'.toJS));
   final keys = (rawKeys as JSArray<JSString>).toDart.where((key) {
-    final decoded = jsonDecode(key.toDart) as List;
-    return decoded.first == id;
+    try {
+      final decoded = jsonDecode(key.toDart);
+      return decoded is List && decoded.isNotEmpty && decoded.first == id;
+    } catch (_) {
+      return false;
+    }
   }).toList();
   final tx = db.callMethod<JSObject>('transaction'.toJS,
       ['projects'.toJS, 'binary'.toJS, 'meta'.toJS].toJS, 'readwrite'.toJS);
@@ -687,11 +767,13 @@ Future<void> _recordBridgeVersion(
       {
         'id': id,
         'assetId': versionAsset,
-        'bytes': Uint8List.fromList(bytes).toJS
+        'bytes': _toJsBytes(bytes)
       }.jsify());
-  final restored = await _optionalBridgeAsset(id, versionAsset);
-  if (restored == null || !_sameBytes(restored, bytes)) {
-    throw StateError('保存历史正文回读校验失败');
+  if (permanent) {
+    final restored = await _optionalBridgeAsset(id, versionAsset);
+    if (restored == null || !_sameBytes(restored, bytes)) {
+      throw StateError('保存历史正文回读校验失败');
+    }
   }
   if (previous.isNotEmpty) {
     await _invokeBridgeAny(
@@ -699,7 +781,7 @@ Future<void> _recordBridgeVersion(
         {
           'id': id,
           'assetId': '$prefix-catalog-backup',
-          'bytes': Uint8List.fromList(_encodeHistory(previous)).toJS
+          'bytes': _toJsBytes(_encodeHistory(previous))
         }.jsify());
   }
   final next = [
@@ -718,14 +800,23 @@ Future<void> _recordBridgeVersion(
       {
         'id': id,
         'assetId': '$prefix-catalog',
-        'bytes': Uint8List.fromList(catalog).toJS
+        'bytes': _toJsBytes(catalog)
       }.jsify());
-  final verified = await _optionalBridgeAsset(id, '$prefix-catalog');
-  if (verified == null || !_sameBytes(verified, catalog)) {
-    throw StateError('保存历史目录回读校验失败');
+  if (permanent) {
+    final verified = await _optionalBridgeAsset(id, '$prefix-catalog');
+    if (verified == null || !_sameBytes(verified, catalog)) {
+      throw StateError('保存历史目录回读校验失败');
+    }
   }
-  // Old bridge APIs cannot enumerate/delete individual assets. Only the 20-entry
-  // history catalog is bounded; we never delete unknown source or image assets.
+  if (!permanent && next.length > 20) {
+    for (final expired in next.skip(20)) {
+      try {
+        await deleteLocalProjectAsset(id, '$prefix-${expired.id}');
+      } catch (_) {
+        // Best-effort cleanup of expired history snapshots.
+      }
+    }
+  }
 }
 
 bool _isLegacySchema(Uint8List bytes) {
@@ -734,8 +825,12 @@ bool _isLegacySchema(Uint8List bytes) {
   return schema == null || (schema is num && schema > 0 && schema < 3);
 }
 
+final Set<String> _legacyPreservedChecked = <String>{};
+
 Future<void> _preserveLegacyVersions(
     String id, String name, String kind) async {
+  final checkKey = '$id:$kind';
+  if (_legacyPreservedChecked.contains(checkKey)) return;
   final protected = _desktopBridge != null
       ? await _bridgeHistory(id, permanent: true)
       : await _browserHistory(id, permanent: true);
@@ -766,4 +861,5 @@ Future<void> _preserveLegacyVersions(
           permanent: true);
     }
   }
+  _legacyPreservedChecked.add(checkKey);
 }

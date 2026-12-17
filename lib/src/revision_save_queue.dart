@@ -95,6 +95,20 @@ class RevisionSaveQueue {
     } finally {
       _writing = false;
       _activeRevision = null;
+      if (_pending == null && _waiters.isNotEmpty) {
+        final orphaned = List<_RevisionWaiter>.of(_waiters);
+        _waiters.clear();
+        final err = _lastError ??
+            StateError('Requested revision has not been persisted');
+        final stack = _lastErrorStack ?? StackTrace.current;
+        for (final waiter in orphaned) {
+          if (waiter.revision <= _persistedRevision) {
+            waiter.completer.complete(_persistedRevision);
+          } else {
+            waiter.completer.completeError(err, stack);
+          }
+        }
+      }
       onStateChanged?.call();
       _schedule();
     }

@@ -3,8 +3,11 @@ import 'dart:ui' as ui;
 import 'package:flutter/services.dart';
 
 import 'models.dart';
+import 'project_document.dart';
 import 'image_decoder.dart';
 import 'font_library.dart';
+import 'custom_bubble_library.dart';
+import 'custom_tail_library.dart';
 import 'bcs_script_exporter.dart';
 
 class ProjectData {
@@ -15,6 +18,7 @@ class ProjectData {
     this.fontWarnings = const [],
     this.fontAliases = const {},
     this.fontAssetReferences = const {},
+    this.customBubbleStyles = const [],
     this.schemaVersion = 3,
     this.revision,
   });
@@ -25,6 +29,7 @@ class ProjectData {
   final List<String> fontWarnings;
   final Map<String, String> fontAliases;
   final Map<String, String> fontAssetReferences;
+  final List<CustomBubbleStyle> customBubbleStyles;
   final int schemaVersion;
   final int? revision;
 }
@@ -63,6 +68,152 @@ Uint8List encodeProjectManifest(
       revision: revision,
     );
 
+/// Encodes a manifest directly from an immutable [ProjectDocument] without
+/// cloning or disposing `ui.Image` handles across every page.
+Uint8List encodeProjectManifestFromDocument(
+  ProjectDocument document, {
+  Map<String, String> fontAssetReferences = const {},
+  int? revision,
+}) {
+  final effectiveRevision = revision ?? document.revision;
+  _validateRevision(effectiveRevision);
+  final embeddedCustomStyles = <String, CustomBubbleStyle>{};
+  final embeddedCustomTails = <String, CustomTailStyle>{};
+  for (final page in document.pages) {
+    for (final element in page.elements) {
+      final bubble = element.placement;
+      final styleId = bubble.customBubbleStyleId;
+      if (styleId != null &&
+          styleId.isNotEmpty &&
+          !embeddedCustomStyles.containsKey(styleId)) {
+        final style = CustomBubbleLibrary.instance.styleFor(styleId);
+        if (style != null) {
+          embeddedCustomStyles[styleId] = style;
+          final comboTailId = style.defaultCustomTailStyleId;
+          if (style.supportsTail &&
+              style.resolvedDefaultTailStyle == TailStyle.custom &&
+              comboTailId != null &&
+              comboTailId.isNotEmpty &&
+              !embeddedCustomTails.containsKey(comboTailId)) {
+            final comboTail = CustomTailLibrary.instance.styleFor(comboTailId);
+            if (comboTail != null) embeddedCustomTails[comboTailId] = comboTail;
+          }
+        }
+      }
+      final tailId = bubble.customTailStyleId;
+      if (tailId != null &&
+          tailId.isNotEmpty &&
+          !embeddedCustomTails.containsKey(tailId)) {
+        final tail = CustomTailLibrary.instance.styleFor(tailId);
+        if (tail != null) embeddedCustomTails[tailId] = tail;
+      }
+    }
+  }
+  final json = <String, Object?>{
+    'format': 'bubble-caption-studio-manifest',
+    'schemaVersion': 3,
+    if (document.pages.isEmpty) 'allowEmptyPages': true,
+    'revision': effectiveRevision,
+    'savedAt': DateTime.now().toUtc().toIso8601String(),
+    'script': document.script,
+    if (embeddedCustomStyles.isNotEmpty)
+      'customBubbleStyles': [
+        for (final style in embeddedCustomStyles.values) style.toJson(),
+      ],
+    if (embeddedCustomTails.isNotEmpty)
+      'customTailStyles': [
+        for (final tail in embeddedCustomTails.values) tail.toJson(),
+      ],
+    'fonts': {
+      for (final entry in document.fonts.entries)
+        if (!fontAssetReferences.containsKey(entry.key))
+          entry.key: base64Encode(entry.value),
+    },
+    if (fontAssetReferences.isNotEmpty) 'fontAssets': fontAssetReferences,
+    'fontMetadata': {
+      for (final entry in document.fonts.entries)
+        entry.key: {
+          'id': FontLibrary.instance.recordFor(entry.key)?.id ??
+              fontAssetIdForBytes(entry.value),
+          'displayName':
+              FontLibrary.instance.recordFor(entry.key)?.displayName ??
+                  entry.key,
+          'runtimeFamily': entry.key,
+        },
+      for (final entry in fontAssetReferences.entries)
+        if (!document.fonts.containsKey(entry.key))
+          entry.key: _referencedFontMetadata(entry.key),
+    },
+    'pages': [
+      for (final page in document.pages)
+        {
+          'pageId': page.id,
+          'orderRank': page.orderRank,
+          'name': page.name,
+          'originalWidth': page.width,
+          'originalHeight': page.height,
+          'approved': page.approved,
+          'captions': [
+            for (final element in page.elements)
+              {
+                'speaker': element.placement.caption.speaker,
+                'text': element.placement.caption.text,
+                'bubbleId': element.placement.caption.bubbleId,
+              },
+          ],
+          'placements': [
+            for (final element in page.elements)
+              _encodePlacement(element.placement),
+          ],
+          'placedImages': [
+            for (final image in page.images)
+              _encodePlacedImage(image, includeBytes: false),
+          ],
+        },
+    ],
+  };
+  return Uint8List.fromList(utf8.encode(jsonEncode(json)));
+}
+
+Uint8List encodeProjectEditsFromDocument(
+  ProjectDocument document, {
+  int? revision,
+}) {
+  final effectiveRevision = revision ?? document.revision;
+  _validateRevision(effectiveRevision);
+  final json = <String, Object?>{
+    'format': 'bubble-caption-studio-edits',
+    'schemaVersion': 3,
+    'revision': effectiveRevision,
+    'savedAt': DateTime.now().toUtc().toIso8601String(),
+    'script': document.script,
+    'pages': [
+      for (final page in document.pages)
+        {
+          'pageId': page.id,
+          'approved': page.approved,
+          'captions': [
+            for (final element in page.elements)
+              {
+                'speaker': element.placement.caption.speaker,
+                'text': element.placement.caption.text,
+                'bubbleId': element.placement.caption.bubbleId,
+              },
+          ],
+          'placements': [
+            for (final element in page.elements)
+              _encodePlacement(element.placement),
+          ],
+          'placedImages': [
+            for (final image in page.images)
+              _encodePlacedImage(image, includeBytes: false),
+          ],
+        },
+    ],
+  };
+  return Uint8List.fromList(utf8.encode(jsonEncode(json)));
+}
+
 Uint8List _encodeProjectDocument(
   List<ImagePage> pages,
   String script, {
@@ -74,6 +225,37 @@ Uint8List _encodeProjectDocument(
   int? revision,
 }) {
   _validateRevision(revision);
+  final embeddedCustomStyles = <String, CustomBubbleStyle>{};
+  final embeddedCustomTails = <String, CustomTailStyle>{};
+  for (final page in pages) {
+    for (final bubble in page.placements) {
+      final styleId = bubble.customBubbleStyleId;
+      if (styleId != null &&
+          styleId.isNotEmpty &&
+          !embeddedCustomStyles.containsKey(styleId)) {
+        final style = CustomBubbleLibrary.instance.styleFor(styleId);
+        if (style != null) {
+          embeddedCustomStyles[styleId] = style;
+          final comboTailId = style.defaultCustomTailStyleId;
+          if (style.supportsTail &&
+              style.resolvedDefaultTailStyle == TailStyle.custom &&
+              comboTailId != null &&
+              comboTailId.isNotEmpty &&
+              !embeddedCustomTails.containsKey(comboTailId)) {
+            final comboTail = CustomTailLibrary.instance.styleFor(comboTailId);
+            if (comboTail != null) embeddedCustomTails[comboTailId] = comboTail;
+          }
+        }
+      }
+      final tailId = bubble.customTailStyleId;
+      if (tailId != null &&
+          tailId.isNotEmpty &&
+          !embeddedCustomTails.containsKey(tailId)) {
+        final tail = CustomTailLibrary.instance.styleFor(tailId);
+        if (tail != null) embeddedCustomTails[tailId] = tail;
+      }
+    }
+  }
   final json = <String, Object?>{
     'format': format,
     'schemaVersion': 3,
@@ -81,6 +263,14 @@ Uint8List _encodeProjectDocument(
     if (revision != null) 'revision': revision,
     'savedAt': DateTime.now().toUtc().toIso8601String(),
     'script': script,
+    if (embeddedCustomStyles.isNotEmpty)
+      'customBubbleStyles': [
+        for (final style in embeddedCustomStyles.values) style.toJson(),
+      ],
+    if (embeddedCustomTails.isNotEmpty)
+      'customTailStyles': [
+        for (final tail in embeddedCustomTails.values) tail.toJson(),
+      ],
     'fonts': {
       for (final entry in fonts.entries)
         if (!fontAssetReferences.containsKey(entry.key))
@@ -180,6 +370,18 @@ Map<String, Object?> _encodePlacement(BubblePlacement bubble) => {
       'tailX': bubble.tailX,
       'tailY': bubble.tailY,
       'tailDirection': bubble.tailDirection.name,
+      'tailStyle': bubble.tailStyle.name,
+      if (bubble.customTailStyleId != null)
+        'customTailStyleId': bubble.customTailStyleId,
+      'tailLength': bubble.tailLength,
+      if (bubble.hasCustomTailTip) 'tailTipOffsetX': bubble.tailTipOffsetX,
+      if (bubble.hasCustomTailTip) 'tailTipOffsetY': bubble.tailTipOffsetY,
+      if (bubble.tailBaseAngle != null) 'tailBaseAngle': bubble.tailBaseAngle,
+      if (bubble.tailBend.abs() > 0.0001) 'tailBend': bubble.tailBend,
+      if ((bubble.tailWidth - TextStyleLimits.defaultTailWidth).abs() > 0.0001)
+        'tailWidth': bubble.tailWidth,
+      if (bubble.customBubbleStyleId != null)
+        'customBubbleStyleId': bubble.customBubbleStyleId,
       'fontSize': bubble.fontSize,
       'textSizeMode': bubble.textSizeMode.name,
       'textStrokeWidth': bubble.textStrokeWidth,
@@ -248,6 +450,7 @@ Future<ProjectEditApplyResult> applyProjectEdits(
   List<ImagePage> pages, {
   Map<String, String> fontAliases = const {},
   int? projectRevision,
+  Future<Uint8List> Function(String assetId)? loadPlacedImage,
 }) async {
   final root = jsonDecode(utf8.decode(bytes));
   final schemaVersion = root is Map<String, dynamic>
@@ -312,13 +515,33 @@ Future<ProjectEditApplyResult> applyProjectEdits(
     final decodedImages = <PlacedImage>[];
     for (final item in (raw['placedImages'] as List? ?? const [])
         .whereType<Map<String, dynamic>>()) {
+      final id = item['id']?.toString() ?? '';
+      final prev = previousImages[id];
+      ui.Image? tempDecoded;
       try {
-        final id = item['id']?.toString() ?? '';
-        decodedImages.add(
-          await _decodePlacedImage(item, source: previousImages[id]),
-        );
+        PlacedImage? source = prev;
+        if (source == null &&
+            !item.containsKey('bytes') &&
+            loadPlacedImage != null &&
+            id.isNotEmpty) {
+          final assetBytes = await loadPlacedImage(id);
+          tempDecoded = await decodeOriginalImage(assetBytes);
+          source = PlacedImage(
+            id: id,
+            name: item['name']?.toString() ?? '图片元素',
+            bytes: assetBytes,
+            image: tempDecoded,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+          );
+        }
+        decodedImages.add(await _decodePlacedImage(item, source: source));
+        tempDecoded = null;
       } catch (_) {
-        // A damaged optional image element must not erase valid captions.
+        tempDecoded?.dispose();
+        if (prev != null) decodedImages.add(prev);
       }
     }
     for (final image in page.placedImages) {
@@ -373,6 +596,11 @@ Future<PlacedImage> _decodePlacedImage(
   );
 }
 
+String? _nonEmptyCodecString(Object? value) {
+  final text = value?.toString().trim();
+  return (text == null || text.isEmpty) ? null : text;
+}
+
 BubblePlacement _decodePlacement(
   Map<String, dynamic> item,
   CaptionLine caption, {
@@ -380,7 +608,7 @@ BubblePlacement _decodePlacement(
 }) {
   final storedFamily =
       normalizeBubbleFontFamily(item['fontFamily']?.toString());
-  final assetId = item['fontAssetId']?.toString();
+  final assetId = _nonEmptyCodecString(item['fontAssetId']);
   final record = FontLibrary.instance.recordFor(assetId ?? storedFamily);
   final family =
       fontAliases[storedFamily] ?? record?.runtimeFamily ?? storedFamily;
@@ -394,6 +622,42 @@ BubblePlacement _decodePlacement(
     tailX: .5,
     tailY: _number(item, 'tailY', 1.15),
     tailDirection: _decodeTailDirection(item['tailDirection']),
+    tailStyle: _enumValue(TailStyle.values, item['tailStyle'], TailStyle.auto),
+    customTailStyleId: _nonEmptyCodecString(item['customTailStyleId']),
+    tailLength: _number(
+      item,
+      'tailLength',
+      TextStyleLimits.defaultTailLength,
+    ).clamp(TextStyleLimits.minTailLength, TextStyleLimits.maxTailLength),
+    tailTipOffsetX: item['tailTipOffsetX'] is num &&
+            (item['tailTipOffsetX'] as num).toDouble().isFinite
+        ? (item['tailTipOffsetX'] as num).toDouble().clamp(
+              -TextStyleLimits.maxTailTipOffset,
+              TextStyleLimits.maxTailTipOffset,
+            )
+        : null,
+    tailTipOffsetY: item['tailTipOffsetY'] is num &&
+            (item['tailTipOffsetY'] as num).toDouble().isFinite
+        ? (item['tailTipOffsetY'] as num).toDouble().clamp(
+              -TextStyleLimits.maxTailTipOffset,
+              TextStyleLimits.maxTailTipOffset,
+            )
+        : null,
+    tailBaseAngle: item['tailBaseAngle'] is num &&
+            (item['tailBaseAngle'] as num).toDouble().isFinite
+        ? (item['tailBaseAngle'] as num).toDouble()
+        : null,
+    tailBend: _number(
+      item,
+      'tailBend',
+      TextStyleLimits.defaultTailBend,
+    ).clamp(TextStyleLimits.minTailBend, TextStyleLimits.maxTailBend),
+    tailWidth: _number(
+      item,
+      'tailWidth',
+      TextStyleLimits.defaultTailWidth,
+    ).clamp(TextStyleLimits.minTailWidth, TextStyleLimits.maxTailWidth),
+    customBubbleStyleId: _nonEmptyCodecString(item['customBubbleStyleId']),
     fontSize: _number(item, 'fontSize', TextStyleLimits.maxFontSize),
     textSizeMode:
         _enumValue(TextSizeMode.values, item['textSizeMode'], TextSizeMode.fit),
@@ -403,9 +667,9 @@ BubblePlacement _decodePlacement(
     letterSpacing: _number(item, 'letterSpacing'),
     textAlign: _decodeTextAlign(item['textAlign']),
     fontAssetId: assetId ?? FontLibrary.instance.recordFor(family)?.id,
-    fontDisplayName: item['fontDisplayName']?.toString() ??
+    fontDisplayName: _nonEmptyCodecString(item['fontDisplayName']) ??
         FontLibrary.instance.recordFor(family)?.displayName,
-    styleId: item['styleId']?.toString(),
+    styleId: _nonEmptyCodecString(item['styleId']),
     lineHeight: _number(item, 'lineHeight', 1.25),
     strokeWidth: _number(item, 'strokeWidth', 3),
     fillOpacity: _number(item, 'fillOpacity', 1).clamp(0, 1),
@@ -454,6 +718,35 @@ Future<ProjectData> _decodeProjectRoot(
     throw const FormatException('工程中没有图片页面');
   }
   final pages = <ImagePage>[];
+  final embeddedCustomStyles = <CustomBubbleStyle>[];
+  final rawCustomStyles = root['customBubbleStyles'];
+  if (rawCustomStyles is List) {
+    for (final item in rawCustomStyles.whereType<Map<String, dynamic>>()) {
+      try {
+        embeddedCustomStyles.add(CustomBubbleStyle.fromJson(item));
+      } catch (_) {
+        // Damaged optional custom bubble metadata must not block loading.
+      }
+    }
+  }
+  if (embeddedCustomStyles.isNotEmpty) {
+    await CustomBubbleLibrary.instance
+        .registerEmbeddedStyles(embeddedCustomStyles);
+  }
+  final embeddedCustomTails = <CustomTailStyle>[];
+  final rawCustomTails = root['customTailStyles'];
+  if (rawCustomTails is List) {
+    for (final item in rawCustomTails.whereType<Map<String, dynamic>>()) {
+      try {
+        embeddedCustomTails.add(CustomTailStyle.fromJson(item));
+      } catch (_) {
+        // Damaged optional custom tail metadata must not block loading.
+      }
+    }
+  }
+  if (embeddedCustomTails.isNotEmpty) {
+    await CustomTailLibrary.instance.registerEmbedded(embeddedCustomTails);
+  }
   final previewDimension = previewDimensionForPageCount(rawPages.length);
   final fonts = <String, Uint8List>{};
   final fontWarnings = <String>[];
@@ -523,15 +816,23 @@ Future<ProjectData> _decodeProjectRoot(
       if (pageId == null || pageId.isEmpty) {
         throw const FormatException('工程图片缺少 pageId');
       }
+      final rawSourceImage = raw['sourceImage'];
+      if (loadImage == null && rawSourceImage is! String) {
+        throw const FormatException('工程图片缺少源图像数据');
+      }
       final imageBytes = loadImage == null
-          ? base64Decode(raw['sourceImage'] as String)
+          ? base64Decode(rawSourceImage as String)
           : await loadImage(pageId);
       final preview = await decodeImagePreview(
         imageBytes,
         maxDimension: previewDimension,
       );
+      final rawName = raw['name'];
+      final pageName = (rawName is String && rawName.isNotEmpty)
+          ? rawName
+          : '$pageId.png';
       final page = ImagePage(
-        name: raw['name'] as String,
+        name: pageName,
         bytes: imageBytes,
         image: preview.image,
         originalWidth: preview.originalWidth,
@@ -570,26 +871,31 @@ Future<ProjectData> _decodeProjectRoot(
       }
       for (final item in (raw['placedImages'] as List? ?? const [])
           .whereType<Map<String, dynamic>>()) {
+        ui.Image? tempDecoded;
         try {
           final id = item['id']?.toString() ?? '';
           final assetBytes =
               item.containsKey('bytes') || loadPlacedImage == null
                   ? null
                   : await loadPlacedImage(id);
-          final source = item.containsKey('bytes') || loadPlacedImage == null
-              ? null
-              : PlacedImage(
-                  id: id,
-                  name: item['name']?.toString() ?? '图片元素',
-                  bytes: assetBytes!,
-                  image: await decodeOriginalImage(assetBytes),
-                  x: 0,
-                  y: 0,
-                  width: 1,
-                  height: 1,
-                );
+          PlacedImage? source;
+          if (!item.containsKey('bytes') && loadPlacedImage != null) {
+            tempDecoded = await decodeOriginalImage(assetBytes!);
+            source = PlacedImage(
+              id: id,
+              name: item['name']?.toString() ?? '图片元素',
+              bytes: assetBytes,
+              image: tempDecoded,
+              x: 0,
+              y: 0,
+              width: 1,
+              height: 1,
+            );
+          }
           page.placedImages.add(await _decodePlacedImage(item, source: source));
+          tempDecoded = null;
         } catch (_) {
+          tempDecoded?.dispose();
           // Preserve the rest of an older or partially damaged project.
         }
       }
@@ -607,6 +913,43 @@ Future<ProjectData> _decodeProjectRoot(
   for (var i = 0; i < pages.length; i++) {
     pages[i].orderRank = i;
   }
+  final referencedCustomStyleIds = <String>{
+    for (final s in embeddedCustomStyles) s.id,
+    for (final p in pages)
+      for (final b in p.placements)
+        if (b.customBubbleStyleId?.isNotEmpty == true) b.customBubbleStyleId!,
+  };
+  if (referencedCustomStyleIds.isNotEmpty) {
+    try {
+      await CustomBubbleLibrary.instance.ensureLoaded();
+      await CustomBubbleLibrary.instance
+          .ensureDecodedIds(referencedCustomStyleIds);
+    } catch (_) {
+      // Decoding failure falls back to placeholder frame without breaking open.
+    }
+  }
+  final referencedCustomTailIds = <String>{
+    for (final t in embeddedCustomTails) t.id,
+    for (final p in pages)
+      for (final b in p.placements) ...[
+        if (b.customTailStyleId?.isNotEmpty == true) b.customTailStyleId!,
+        if (b.shape == BubbleShape.custom &&
+            b.customBubbleStyleId?.isNotEmpty == true)
+          if (CustomBubbleLibrary.instance
+                  .styleFor(b.customBubbleStyleId)
+                  ?.defaultCustomTailStyleId
+              case final tid?)
+            if (tid.isNotEmpty) tid,
+      ],
+  };
+  if (referencedCustomTailIds.isNotEmpty) {
+    try {
+      await CustomTailLibrary.instance
+          .ensureDecodedIds(referencedCustomTailIds);
+    } catch (_) {
+      // Tail image decoding fallback must not break project open.
+    }
+  }
   return ProjectData(
     pages: pages,
     script: root['script']?.toString() ?? '',
@@ -614,6 +957,7 @@ Future<ProjectData> _decodeProjectRoot(
     fontWarnings: fontWarnings,
     fontAliases: fontAliases,
     fontAssetReferences: fontAssetReferences,
+    customBubbleStyles: embeddedCustomStyles,
     schemaVersion: (root['schemaVersion'] as num?)?.toInt() ?? 1,
     revision: revision,
   );

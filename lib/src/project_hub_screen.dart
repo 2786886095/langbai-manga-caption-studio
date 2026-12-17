@@ -4,9 +4,12 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import 'agent_activity_dialog.dart';
 import 'app_theme.dart';
 import 'app_settings.dart';
 import 'app_localization.dart';
+import 'custom_bubble_library.dart';
+import 'mcp_bridge.dart';
 import 'project_store.dart';
 import 'settings_dialog.dart';
 import 'text_context_menu.dart';
@@ -21,16 +24,24 @@ class ProjectHubScreen extends StatefulWidget {
 }
 
 class _ProjectHubScreenState extends State<ProjectHubScreen> {
+  static const int _maxCachedThumbnails = 48;
+
   List<LocalProjectSummary> _projects = const [];
   bool _loading = true;
+  bool _openingProject = false;
+  bool _pollingUpdate = false;
+  String? _loadError;
   AppSettings _settings = const AppSettings();
   AppUpdateInfo? _updateInfo;
   Timer? _updatePoll;
-  final Map<String, ({String encoded, Uint8List bytes})> _thumbnailCache = {};
+  final Map<String, ({String key, Uint8List bytes})> _thumbnailCache = {};
+  final Set<String> _thumbnailLoading = <String>{};
+  final Set<String> _thumbnailMissing = <String>{};
 
   @override
   void initState() {
     super.initState();
+    McpBridgeController.instance.registerHubHandler(_handleHubMcpCommand);
     _refresh();
     _loadSettings();
     _checkUpdates();
@@ -38,47 +49,234 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
 
   @override
   void dispose() {
+    McpBridgeController.instance.unregisterHubHandler(_handleHubMcpCommand);
     _updatePoll?.cancel();
     super.dispose();
   }
 
-  Future<void> _checkUpdates({bool manual = false}) async {
-    final info = await checkForAppUpdate();
-    if (!mounted) return;
-    setState(() => _updateInfo = info);
-    if (info.state == 'downloading') {
-      _updatePoll?.cancel();
-      _updatePoll = Timer.periodic(const Duration(seconds: 1), (_) async {
+  Future<Map<String, dynamic>> _handleHubMcpCommand(
+    String tool,
+    Map<String, dynamic> args,
+  ) async {
+    switch (tool) {
+      case 'get_app_state':
+        final projects = await listLocalProjects();
+        return {
+          'screen': 'project_hub',
+          'projectCount': projects.length,
+          'customBubbleCount': CustomBubbleLibrary.instance.styles.length,
+          'projects': [
+            for (final p in projects)
+              {
+                'id': p.id,
+                'name': p.name,
+                'updatedAt': p.updatedAt.toUtc().toIso8601String(),
+                'hasData': p.hasData,
+              },
+          ],
+          'summary': '当前位于项目中心，共 ${projects.length} 个本地工程',
+        };
+
+      case 'list_projects':
+        final projects = await _refresh();
+        return {
+          'count': projects.length,
+          'projects': [
+            for (final p in projects)
+              {
+                'id': p.id,
+                'name': p.name,
+                'updatedAt': p.updatedAt.toUtc().toIso8601String(),
+                'hasData': p.hasData,
+              },
+          ],
+          'summary': '列出 ${projects.length} 个本地工程',
+        };
+
+      case 'create_project':
+        final rawName = args['name']?.toString().trim() ?? '';
+        final name = rawName.isEmpty ? _defaultName(DateTime.now()) : rawName;
+        final open = args['open'] != false;
+        final project = await createLocalProject(name);
+        await _refresh();
+        if (open && mounted) {
+          if (Navigator.of(context).canPop()) {
+            Navigator.of(context).popUntil((route) => route.isFirst);
+            await Future<void>.delayed(const Duration(milliseconds: 120));
+          }
+          if (mounted) {
+            unawaited(_openProject(project));
+            await McpBridgeController.instance
+                .waitForWorkspaceReady(project.id);
+          }
+        }
+        return {
+          'projectId': project.id,
+          'projectName': project.name,
+          'opened': open,
+          'summary': '已新建工程「${project.name}」${open ? '并打开工作区' : ''}',
+        };
+
+      case 'open_project':
+        final projects = await listLocalProjects();
+        final targetId = args['projectId']?.toString().trim();
+        final targetName = args['name']?.toString().trim();
+        LocalProjectSummary? matched;
+        if (targetId != null && targetId.isNotEmpty) {
+          for (final p in projects) {
+            if (p.id == targetId) {
+              matched = p;
+              break;
+            }
+          }
+        }
+        if (matched == null && targetName != null && targetName.isNotEmpty) {
+          for (final p in projects) {
+            if (p.name == targetName) {
+              matched = p;
+              break;
+            }
+          }
+          matched ??= projects
+              .where((p) =>
+                  p.name.toLowerCase().contains(targetName.toLowerCase()))
+              .firstOrNull;
+        }
+        if (matched == null) {
+          throw StateError('未找到匹配的工程（projectId=$targetId, name=$targetName）');
+        }
+        if (mounted) {
+          if (Navigator.of(context).canPop()) {
+            Navigator.of(context).popUntil((route) => route.isFirst);
+            await Future<void>.delayed(const Duration(milliseconds: 120));
+          }
+          if (mounted) {
+            unawaited(_openProject(matched));
+            await McpBridgeController.instance
+                .waitForWorkspaceReady(matched.id);
+          }
+        }
+        return {
+          'projectId': matched.id,
+          'projectName': matched.name,
+          'summary': '已打开工程「${matched.name}」',
+        };
+
+      case 'delete_project':
+        final projectId = args['projectId']?.toString().trim() ?? '';
+        if (projectId.isEmpty) throw ArgumentError('缺少 projectId');
+        final projects = await listLocalProjects();
+        final existing =
+            projects.where((p) => p.id == projectId).firstOrNull;
+        if (existing == null) throw StateError('未找到工程：$projectId');
+        if (McpBridgeController.instance.activeWorkspaceProjectId ==
+            projectId) {
+          await McpBridgeController.instance
+              .closeActiveWorkspaceWithoutSaving();
+        }
+        await deleteLocalProject(projectId);
+        await _refresh();
+        return {
+          'deletedProjectId': projectId,
+          'projectName': existing.name,
+          'summary': '已删除工程「${existing.name}」',
+        };
+
+      case 'rename_project':
+        final projectId = args['projectId']?.toString().trim() ?? '';
+        final newName = args['name']?.toString().trim() ?? '';
+        if (projectId.isEmpty || newName.isEmpty) {
+          throw ArgumentError('重命名工程需要有效的 projectId 和 name');
+        }
+        final manifest = await loadLocalProjectManifest(projectId);
+        if (manifest != null) {
+          await saveLocalProjectManifest(
+            projectId,
+            newName,
+            manifest,
+            recordHistory: false,
+            preValidated: true,
+          );
+        } else {
+          final data = await loadLocalProject(projectId);
+          if (data != null) {
+            await saveLocalProject(
+              projectId,
+              newName,
+              data,
+              recordHistory: false,
+              preValidated: true,
+            );
+          } else {
+            throw StateError('工程尚未有保存数据，请先打开该工程后再重命名');
+          }
+        }
+        await _refresh();
+        return {
+          'projectId': projectId,
+          'projectName': newName,
+          'summary': '已将工程重命名为「$newName」',
+        };
+
+      default:
+        throw UnsupportedError('项目中心不支持指令：$tool');
+    }
+  }
+
+  void _startUpdatePolling(Duration interval, {bool onlyDownloading = false}) {
+    _updatePoll?.cancel();
+    _updatePoll = Timer.periodic(interval, (_) async {
+      if (_pollingUpdate) return;
+      _pollingUpdate = true;
+      try {
         final next = await getAppUpdateStatus();
         if (!mounted) return;
         setState(() => _updateInfo = next);
-        if (!const {'checking', 'available', 'downloading'}
-            .contains(next.state)) {
+        final keepPolling = onlyDownloading
+            ? next.state == 'downloading'
+            : const {'checking', 'available', 'downloading'}
+                .contains(next.state);
+        if (!keepPolling) {
           _updatePoll?.cancel();
         }
-      });
-    } else if (manual && info.state == 'upToDate') {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: LText('当前已经是最新版本 ${info.currentVersion}'),
-          duration: const Duration(milliseconds: 1200),
-        ),
-      );
+      } catch (_) {
+        _updatePoll?.cancel();
+      } finally {
+        _pollingUpdate = false;
+      }
+    });
+  }
+
+  Future<void> _checkUpdates({bool manual = false}) async {
+    try {
+      final info = await checkForAppUpdate();
+      if (!mounted) return;
+      setState(() => _updateInfo = info);
+      if (info.state == 'downloading') {
+        _startUpdatePolling(const Duration(seconds: 1));
+      } else if (manual && info.state == 'upToDate') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: LText('当前已经是最新版本 ${info.currentVersion}'),
+            duration: const Duration(milliseconds: 1200),
+          ),
+        );
+      }
+    } catch (_) {
+      // Update check failure should never crash ProjectHub.
     }
   }
 
   Future<void> _downloadUpdate() async {
-    final info = await downloadAppUpdate();
-    if (!mounted) return;
-    setState(() => _updateInfo = info);
-    if (info.state != 'downloading') return;
-    _updatePoll?.cancel();
-    _updatePoll = Timer.periodic(const Duration(seconds: 2), (_) async {
-      final next = await getAppUpdateStatus();
+    try {
+      final info = await downloadAppUpdate();
       if (!mounted) return;
-      setState(() => _updateInfo = next);
-      if (next.state != 'downloading') _updatePoll?.cancel();
-    });
+      setState(() => _updateInfo = info);
+      if (info.state != 'downloading') return;
+      _startUpdatePolling(const Duration(seconds: 2), onlyDownloading: true);
+    } catch (_) {
+      // Handled gracefully.
+    }
   }
 
   Widget _updateBanner() {
@@ -223,29 +421,95 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
     ));
   }
 
-  Future<void> _refresh() async {
-    final projects = await listLocalProjects();
-    if (!mounted) return;
-    final activeIds = projects.map((project) => project.id).toSet();
-    _thumbnailCache.removeWhere((id, _) => !activeIds.contains(id));
-    for (final project in projects) {
-      final encoded = project.thumbnailBase64;
-      if (encoded == null || encoded.isEmpty) continue;
-      final cached = _thumbnailCache[project.id];
-      if (cached?.encoded == encoded) continue;
+  Future<List<LocalProjectSummary>> _refresh() async {
+    try {
+      final projects = await listLocalProjects();
+      if (!mounted) return projects;
+      final activeIds = projects.map((project) => project.id).toSet();
+      _thumbnailCache.removeWhere((id, _) => !activeIds.contains(id));
+      _thumbnailMissing.removeWhere((id) => !activeIds.contains(id));
+      for (final project in projects) {
+        final cached = _thumbnailCache[project.id];
+        final expectedKey = _thumbnailCacheKey(project);
+        if (cached != null && cached.key != expectedKey) {
+          _thumbnailCache.remove(project.id);
+          _thumbnailMissing.remove(project.id);
+        }
+      }
+      setState(() {
+        _projects = projects;
+        _loading = false;
+        _loadError = null;
+      });
+      return projects;
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _loadError = error.toString();
+        });
+      }
+      return _projects;
+    }
+  }
+
+  String _thumbnailCacheKey(LocalProjectSummary project) {
+    final encoded = project.thumbnailBase64;
+    if (encoded != null && encoded.isNotEmpty) return 'b64:$encoded';
+    return 'ext:${project.thumbnailVersion ?? project.updatedAt.millisecondsSinceEpoch}';
+  }
+
+  void _cacheThumbnail(String projectId, String key, Uint8List bytes) {
+    _thumbnailCache.remove(projectId);
+    _thumbnailCache[projectId] = (key: key, bytes: bytes);
+    while (_thumbnailCache.length > _maxCachedThumbnails) {
+      _thumbnailCache.remove(_thumbnailCache.keys.first);
+    }
+  }
+
+  Uint8List? _thumbnailFor(LocalProjectSummary project) {
+    final expectedKey = _thumbnailCacheKey(project);
+    final cached = _thumbnailCache[project.id];
+    if (cached != null && cached.key == expectedKey) {
+      // Touch LRU position without mutating during build when already latest.
+      return cached.bytes;
+    }
+    final encoded = project.thumbnailBase64;
+    if (encoded != null && encoded.isNotEmpty) {
       try {
-        _thumbnailCache[project.id] = (
-          encoded: encoded,
-          bytes: base64Decode(encoded),
-        );
+        final bytes = base64Decode(encoded);
+        _cacheThumbnail(project.id, expectedKey, bytes);
+        return bytes;
       } catch (_) {
         _thumbnailCache.remove(project.id);
+        return null;
       }
     }
-    setState(() {
-      _projects = projects;
-      _loading = false;
-    });
+    if (!project.hasThumbnail ||
+        _thumbnailMissing.contains(project.id) ||
+        _thumbnailLoading.contains(project.id)) {
+      return null;
+    }
+    _thumbnailLoading.add(project.id);
+    unawaited(_loadExternalThumbnail(project.id, expectedKey));
+    return null;
+  }
+
+  Future<void> _loadExternalThumbnail(String projectId, String key) async {
+    try {
+      final bytes = await loadLocalProjectThumbnail(projectId);
+      if (!mounted) return;
+      if (bytes != null && bytes.isNotEmpty) {
+        _cacheThumbnail(projectId, key, bytes);
+        setState(() {});
+      } else {
+        _thumbnailMissing.add(projectId);
+      }
+    } catch (_) {
+      _thumbnailMissing.add(projectId);
+    } finally {
+      _thumbnailLoading.remove(projectId);
+    }
   }
 
   String _defaultName(DateTime value) {
@@ -256,7 +520,7 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
 
   Future<void> _createProject() async {
     final controller = TextEditingController();
-    final name = await showDialog<String>(
+    final route = DialogRoute<String>(
       context: context,
       builder: (context) => AlertDialog(
         title: LText('新建项目'),
@@ -295,26 +559,41 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
         ],
       ),
     );
-    controller.dispose();
+    unawaited(route.completed.whenComplete(controller.dispose));
+    final name = await Navigator.of(context, rootNavigator: true).push(route);
     if (name == null || !mounted) return;
-    final project = await createLocalProject(
-      name.isEmpty ? _defaultName(DateTime.now()) : name,
-    );
-    if (!mounted) return;
-    await _openProject(project);
+    try {
+      final project = await createLocalProject(
+        name.isEmpty ? _defaultName(DateTime.now()) : name,
+      );
+      if (!mounted) return;
+      await _openProject(project);
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(trArgs('创建项目失败：{error}', {'error': error})),
+        duration: const Duration(seconds: 3),
+      ));
+    }
   }
 
   Future<void> _openProject(LocalProjectSummary project) async {
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (context) => WorkspaceScreen(
-          projectId: project.id,
-          projectName: project.name,
-          onExitToProjects: () => Navigator.pop(context),
+    if (_openingProject) return;
+    _openingProject = true;
+    try {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (context) => WorkspaceScreen(
+            projectId: project.id,
+            projectName: project.name,
+            onExitToProjects: () => Navigator.pop(context),
+          ),
         ),
-      ),
-    );
-    await _refresh();
+      );
+    } finally {
+      _openingProject = false;
+    }
+    if (mounted) await _refresh();
   }
 
   Future<void> _deleteProject(LocalProjectSummary project) async {
@@ -322,7 +601,7 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: LText('删除项目？'),
-        content: LText(
+        content: Text(
           trArgs(
             '“{name}”及其本地图片、字幕和排版将被永久删除。',
             {'name': project.name},
@@ -342,8 +621,16 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
       ),
     );
     if (confirmed != true) return;
-    await deleteLocalProject(project.id);
-    await _refresh();
+    try {
+      await deleteLocalProject(project.id);
+      await _refresh();
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(trArgs('删除项目失败：{error}', {'error': error})),
+        duration: const Duration(seconds: 3),
+      ));
+    }
   }
 
   String _updatedLabel(DateTime value) {
@@ -354,7 +641,7 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
   }
 
   Widget _projectCover(LocalProjectSummary project) {
-    final thumbnail = _thumbnailCache[project.id];
+    final thumbnail = _thumbnailFor(project);
     if (thumbnail != null) {
       return Semantics(
         label: trArgs('项目第一张图片：{name}', {'name': project.name}),
@@ -364,9 +651,10 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
             ClipRRect(
               borderRadius: BorderRadius.circular(10),
               child: Image.memory(
-                thumbnail.bytes,
+                thumbnail,
                 width: 96,
                 height: 96,
+                cacheWidth: 220,
                 fit: BoxFit.cover,
                 gaplessPlayback: true,
               ),
@@ -488,6 +776,13 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
                     ),
                     const SizedBox(width: 8),
                   ],
+                  AgentActivityButton(
+                    compact: compact,
+                    onPressed: () => showAgentActivityDialog(
+                      context,
+                      onOpenSettings: _showSettings,
+                    ),
+                  ),
                   IconButton(
                     onPressed: () => _checkUpdates(manual: true),
                     tooltip: tr('检查更新'),
@@ -504,9 +799,45 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
             Expanded(
               child: _loading
                   ? const Center(child: CircularProgressIndicator())
-                  : _projects.isEmpty
-                      ? _emptyState()
-                      : _projectList(),
+                  : _loadError != null && _projects.isEmpty
+                      ? Center(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 460),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.error_outline,
+                                    size: 42, color: AppColors.pink),
+                                const SizedBox(height: 12),
+                                LText(
+                                  '无法读取本地项目列表',
+                                  style: const TextStyle(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w800),
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  _loadError!,
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                      color: AppColors.muted, fontSize: 12),
+                                ),
+                                const SizedBox(height: 16),
+                                FilledButton.icon(
+                                  onPressed: () {
+                                    setState(() => _loading = true);
+                                    _refresh();
+                                  },
+                                  icon: const Icon(Icons.refresh),
+                                  label: LText('重试'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        )
+                      : _projects.isEmpty
+                          ? _emptyState()
+                          : _projectList(),
             ),
           ],
         ),
@@ -567,11 +898,13 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
               : constraints.maxWidth >= 720
                   ? 2
                   : 1;
+          final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+          final cardHeight = (216.0 * textScale.clamp(1.0, 1.35)).ceilToDouble();
           return GridView.builder(
             padding: EdgeInsets.all(compact ? 12 : 24),
             gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
               crossAxisCount: columns,
-              mainAxisExtent: 216,
+              mainAxisExtent: cardHeight,
               crossAxisSpacing: 16,
               mainAxisSpacing: 16,
             ),
@@ -608,10 +941,10 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
                           project.name,
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
+                          style: normalizeAppFontStyle(const TextStyle(
                             fontSize: 18,
                             fontWeight: FontWeight.w800,
-                          ),
+                          )),
                         ),
                         const Spacer(),
                         Row(
@@ -635,7 +968,7 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
                                 ),
                               ),
                             ),
-                            LText(
+                            Text(
                               _updatedLabel(project.updatedAt),
                               style: const TextStyle(
                                 color: AppColors.muted,

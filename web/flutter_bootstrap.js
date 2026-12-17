@@ -7,5 +7,8 @@ _flutter.loader.load({
     // The generated default uses /canvaskit for local CanvasKit, which points
     // at the drive root and leaves the packaged desktop window black.
     canvasKitBaseUrl: 'canvaskit/',
+    // Avoid blocking on external fonts.gstatic.com lookups when offline or in
+    // restricted networks; all CJK & UI fonts are bundled locally.
+    fontFallbackBaseUrl: 'assets/assets/fonts/',
   },
 });

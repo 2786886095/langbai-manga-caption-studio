@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -8,16 +9,25 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_colorpicker/flutter_colorpicker.dart';
+import 'agent_activity_dialog.dart';
+import 'ai_bubble_policy.dart';
+import 'ai_bubble_policy_dialog.dart';
 import 'app_theme.dart';
 import 'app_settings.dart';
 import 'app_localization.dart';
 import 'bcs_script_exporter.dart';
+import 'bubble_frame_editor_dialog.dart';
 import 'bubble_painter.dart';
 import 'bubble_text_editor.dart';
+import 'custom_bubble_library.dart';
+import 'custom_bubble_manager_dialog.dart';
+import 'custom_tail_library.dart';
+import 'custom_tail_manager_dialog.dart';
 import 'exporter.dart';
 import 'file_gateway.dart';
 import 'layout_engine.dart';
 import 'image_decoder.dart';
+import 'mcp_bridge.dart';
 import 'models.dart';
 import 'page_collection.dart';
 import 'project_codec.dart';
@@ -25,6 +35,7 @@ import 'project_store.dart';
 import 'script_parser.dart';
 import 'settings_dialog.dart';
 import 'sticker_library.dart';
+import 'tail_editor_dialog.dart';
 import 'text_context_menu.dart';
 import 'project_document.dart';
 import 'script_merge.dart';
@@ -44,6 +55,9 @@ enum _DragMode {
   bottomLeft,
   left,
   rotate,
+  tailTip,
+  tailBend,
+  tailBase,
 }
 
 enum _CanvasSelection { none, bubble, image }
@@ -56,6 +70,8 @@ enum _BubbleStyleProperty {
   strokeWidth,
   shape,
   tailDirection,
+  tailStyle,
+  tailLength,
   fillOpacity,
   textSizeMode,
   letterSpacing,
@@ -137,12 +153,29 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   List<DocumentCommand> get _undoStack => _history.undoEntries;
   List<DocumentCommand> get _redoStack => _history.redoEntries;
   final ValueNotifier<int> _canvasRevision = ValueNotifier(0);
+  final ValueNotifier<int> _textLayoutRevision = ValueNotifier(0);
+  final ValueNotifier<int> _inspectorUiRevision = ValueNotifier(0);
+  final ValueNotifier<int> _saveStatusRevision = ValueNotifier(0);
+  final ValueNotifier<int> _sourceImageRevision = ValueNotifier(0);
+  final TransformationController _canvasTransformController =
+      TransformationController();
+  String? _cachedFontResKey;
+  Future<FontResolution>? _cachedFontResFuture;
+  DateTime? _lastHistorySnapshotAt;
+  bool _thumbnailDirty = false;
+  int _lastHoverMicros = 0;
   final ValueNotifier<MouseCursor> _canvasCursor =
       ValueNotifier<MouseCursor>(SystemMouseCursors.basic);
   bool _dragMutated = false;
   final List<ui.Image> _deferredImageDisposals = <ui.Image>[];
   final List<ImagePage> _deferredPageDisposals = <ImagePage>[];
   Timer? _autoSaveTimer;
+  Timer? _textCommitTimer;
+  final LinkedHashMap<String, ui.Image> _sourceImageCache =
+      LinkedHashMap<String, ui.Image>();
+  static const int _maxSourceImageCacheEntries = 4;
+  final Set<String> _persistedImageKeys = <String>{};
+  final Set<String> _persistedAssetKeys = <String>{};
   ProjectDocument? _lastSavedCheckpoint;
   ProjectDocument? _previousSavedCheckpoint;
   int _selectedPage = 0;
@@ -165,6 +198,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   double _zoom = 1;
   _DragMode? _dragMode;
   _DragMode? _hoverMode;
+  bool _tailEditMode = false;
+  bool _suppressNextTapUp = false;
+  bool _suppressSaveOnDispose = false;
+  int _exportGeneration = 0;
+  bool _showAdvancedTailSliders = false;
+  bool _secBubbleOpen = true;
+  bool _secTypographyOpen = false;
+  bool _secTailOpen = false;
+  bool _secAppearanceOpen = false;
+  bool _secPlainTextTypographyOpen = true;
+  DateTime? _lastTailTipTapAt;
+  late final AgentWorkspaceHistoryDelegate _mcpHistoryDelegate;
+  late final Future<void> _projectReady;
   bool _selectionVisible = false;
   bool _structureDirty = false;
   int _editRevision = 0;
@@ -215,9 +261,38 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     WidgetsBinding.instance.addObserver(this);
     _projectName = widget.projectName;
     _activeProjectId = widget.projectId;
+    _mcpHistoryDelegate = AgentWorkspaceHistoryDelegate(
+      projectId: () => _activeProjectId,
+      captureSnapshot: () => _pages.isEmpty && _document == null
+          ? _captureDocument()
+          : _captureDocument(),
+      restoreSnapshot: (doc, {required String label}) =>
+          _restoreDocument(doc, record: true, label: label),
+      canUndo: () => _undoStack.isNotEmpty,
+      canRedo: () => _redoStack.isNotEmpty,
+      undoCount: () => _undoStack.length,
+      redoCount: () => _redoStack.length,
+      lastUndoLabel: () => _undoStack.isEmpty ? null : _undoStack.last.label,
+      lastRedoLabel: () => _redoStack.isEmpty ? null : _redoStack.last.label,
+      undo: _undo,
+      redo: _redo,
+    );
+    McpBridgeController.instance
+        .registerWorkspaceHandler(_handleWorkspaceMcpCommand);
+    McpBridgeController.instance
+        .registerWorkspaceHistoryDelegate(_mcpHistoryDelegate);
+    McpBridgeController.instance.registerWorkspaceLifecycle(
+      closeSilently: _closeWorkspaceSilentlyForMcp,
+    );
+    McpBridgeController.instance
+        .registerPolicyChangedListener(_reloadPolicyFromSettings);
+    CustomBubbleLibrary.instance.revision.addListener(_onCustomLibraryChanged);
+    CustomTailLibrary.instance.revision.addListener(_onCustomLibraryChanged);
     _settingsReady = _loadSettings();
-    _loadStoredProject();
+    _projectReady = _loadStoredProject();
     _loadStickerAssets();
+    unawaited(CustomBubbleLibrary.instance.ensureLoaded());
+    unawaited(CustomTailLibrary.instance.ensureLoaded());
     unawaited(FontLibrary.instance.load().catchError((Object e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -226,9 +301,1676 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }));
   }
 
+  void _onCustomLibraryChanged() {
+    if (!mounted) return;
+    setState(() {
+      if (_tailEditMode && !_bubbleHasVisibleTail(_bubble)) {
+        _tailEditMode = false;
+      }
+    });
+    _canvasRevision.value++;
+    _inspectorUiRevision.value++;
+  }
+
+  Future<void> _closeWorkspaceSilentlyForMcp() async {
+    _suppressSaveOnDispose = true;
+    _autoSaveTimer?.cancel();
+    if (mounted && Navigator.of(context).canPop()) {
+      Navigator.of(context).popUntil((route) => route.isFirst);
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+    }
+  }
+
   Future<void> _loadStickerAssets() async {
     final assets = await loadStickerLibrary();
-    if (mounted) setState(() => _stickers = assets);
+    if (mounted) _stickers = assets;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Live External Agent MCP Workspace Controller
+  // ---------------------------------------------------------------------------
+
+  int _resolveMcpPageIndex(Map<String, dynamic> args, {bool required = false}) {
+    if (_pages.isEmpty) {
+      throw StateError('当前工程还没有任何图片页面，请先调用 import_images 导入图片。');
+    }
+    final pageId = args['pageId']?.toString().trim();
+    if (pageId != null && pageId.isNotEmpty) {
+      final idx = _pages.indexWhere((p) => p.pageId == pageId);
+      if (idx < 0) throw StateError('未找到页面 ID：$pageId');
+      return idx;
+    }
+    final rawIndex = args['pageIndex'];
+    if (rawIndex is num) {
+      final idx = rawIndex.toInt();
+      if (idx < 0 || idx >= _pages.length) {
+        throw RangeError('pageIndex 超出范围：$idx（共 ${_pages.length} 页，0-based）');
+      }
+      return idx;
+    }
+    if (required) {
+      throw ArgumentError('请提供 pageId 或 pageIndex');
+    }
+    return _selectedPage.clamp(0, _pages.length - 1);
+  }
+
+  (int pageIndex, int bubbleIndex) _findMcpBubble(Map<String, dynamic> args) {
+    final bubbleId = args['bubbleId']?.toString().trim();
+    if (bubbleId != null && bubbleId.isNotEmpty) {
+      for (var p = 0; p < _pages.length; p++) {
+        final idx = _pages[p]
+            .placements
+            .indexWhere((b) => b.caption.bubbleId == bubbleId);
+        if (idx >= 0) return (p, idx);
+      }
+      throw StateError('未找到气泡 ID：$bubbleId');
+    }
+    final pIdx = _resolveMcpPageIndex(args);
+    final rawBIdx = args['bubbleIndex'];
+    final page = _pages[pIdx];
+    if (page.placements.isEmpty) {
+      throw StateError('第 ${pIdx + 1} 页没有任何气泡。');
+    }
+    final bIdx = rawBIdx is num
+        ? rawBIdx.toInt()
+        : (pIdx == _selectedPage ? _selectedBubble : 0);
+    if (bIdx < 0 || bIdx >= page.placements.length) {
+      throw RangeError(
+          'bubbleIndex 超出范围：$bIdx（第 ${pIdx + 1} 页共 ${page.placements.length} 个气泡）');
+    }
+    return (pIdx, bIdx);
+  }
+
+  String _nextUniqueBubbleId(ImagePage page) {
+    final existing = <String>{
+      for (final p in _pages)
+        for (final b in p.placements) b.caption.bubbleId,
+    };
+    var suffix = page.placements.length + 1;
+    var candidate = '${page.pageId}-b$suffix';
+    while (existing.contains(candidate)) {
+      candidate = '${page.pageId}-b${++suffix}';
+    }
+    return candidate;
+  }
+
+  String _colorHex(int argb) =>
+      '#${argb.toRadixString(16).padLeft(8, '0').substring(2).toUpperCase()}';
+
+  int? _parseHexColorValue(Object? raw) {
+    if (raw == null) return null;
+    if (raw is int) return raw;
+    final text = raw.toString().trim().replaceFirst('#', '');
+    if (RegExp(r'^[0-9a-fA-F]{6}$').hasMatch(text)) {
+      return int.parse('ff$text', radix: 16);
+    }
+    if (RegExp(r'^[0-9a-fA-F]{8}$').hasMatch(text)) {
+      return int.parse(text, radix: 16);
+    }
+    throw ArgumentError('颜色格式无效：$raw（应为六位十六进制如 #141518）');
+  }
+
+  BubbleShape? _parseMcpShape(Object? raw) {
+    if (raw == null) return null;
+    final value = raw.toString().trim();
+    if (value.isEmpty) return null;
+    for (final shape in BubbleShape.values) {
+      if (shape.name.toLowerCase() == value.toLowerCase()) return shape;
+    }
+    return switch (value) {
+      '对话' || '对话气泡' || '椭圆' => BubbleShape.ellipse,
+      '旁白' || '旁白框' || '圆角' => BubbleShape.rounded,
+      '心理' || '心理气泡' || '思考' => BubbleShape.thought,
+      '惊喊' || '惊喊气泡' || '爆炸' => BubbleShape.shout,
+      '耳语' || '耳语气泡' => BubbleShape.whisper,
+      '纯文字' || '无框文字' => BubbleShape.plainText,
+      '柔雾' || '柔雾气泡' || '柔光' => BubbleShape.softGlow,
+      '颤抖' || '颤抖气泡' || '波浪' => BubbleShape.wavy,
+      '闪光' || '闪光气泡' || '海胆' => BubbleShape.flash,
+      '暗黑' || '暗黑气泡' => BubbleShape.gloom,
+      '电波' || '电波气泡' => BubbleShape.electric,
+      '自定义' || '自定义气泡' => BubbleShape.custom,
+      _ => throw ArgumentError('不支持的气泡样式：$value'),
+    };
+  }
+
+  TailDirection? _parseMcpTailDirection(Object? raw) {
+    if (raw == null) return null;
+    final value = raw.toString().trim();
+    if (value.isEmpty) return null;
+    return switch (value) {
+      'upLeft' || '左上' => TailDirection.upLeft,
+      'upRight' || '右上' => TailDirection.upRight,
+      'downLeft' || '左下' => TailDirection.downLeft,
+      'downRight' || '右下' => TailDirection.downRight,
+      _ => throw ArgumentError('不支持的尾巴方向：$value'),
+    };
+  }
+
+  TailStyle? _parseMcpTailStyle(Object? raw) {
+    if (raw == null) return null;
+    final value = raw.toString().trim();
+    if (value.isEmpty) return null;
+    for (final s in TailStyle.values) {
+      if (s.name.toLowerCase() == value.toLowerCase()) return s;
+    }
+    return switch (value) {
+      '默认' || '自动' => TailStyle.auto,
+      '无' || '无尾' || '无尾巴' || '隐藏' => TailStyle.none,
+      '弯尾' || '经典' || '经典弯尾' => TailStyle.curved,
+      '尖尾' || '直尾' || '尖锐' => TailStyle.sharp,
+      '波浪' || '波浪尾' || '颤抖尾' => TailStyle.wavy,
+      '闪电' || '闪电尾' || '电波尾' => TailStyle.electric,
+      '圆珠' || '圆珠尾' || '思考尾' => TailStyle.thought,
+      '自定义' || '自定义尾' || '自定义尾巴' => TailStyle.custom,
+      _ => throw ArgumentError('不支持的尾巴样式：$value'),
+    };
+  }
+
+  ui.TextAlign? _parseMcpTextAlign(Object? raw) {
+    if (raw == null) return null;
+    final value = raw.toString().trim().toLowerCase();
+    return switch (value) {
+      'left' || '左' || '左对齐' => ui.TextAlign.left,
+      'right' || '右' || '右对齐' => ui.TextAlign.right,
+      'center' || '中' || '居中' => ui.TextAlign.center,
+      _ => throw ArgumentError('不支持的文字对齐：$raw'),
+    };
+  }
+
+  TextSizeMode? _parseMcpTextSizeMode(Object? raw) {
+    if (raw == null) return null;
+    final value = raw.toString().trim().toLowerCase();
+    return switch (value) {
+      'fit' || '自动' || '自动挡' || '自动适配' => TextSizeMode.fit,
+      'fixed' || '手动' || '手动挡' || '固定' => TextSizeMode.fixed,
+      _ => throw ArgumentError('不支持的字号模式：$raw'),
+    };
+  }
+
+  Map<String, Object?> _serializeMcpBubble(
+    BubblePlacement b,
+    int pageIndex,
+    int bubbleIndex,
+    ImagePage page,
+  ) {
+    final layout = const TextLayoutService().layout(b, includeStroke: false);
+    final effectiveSize = layout.effectiveFontSize;
+    final overflow = layout.overflow;
+    layout.dispose();
+    return {
+      'pageIndex': pageIndex,
+      'pageId': page.pageId,
+      'bubbleIndex': bubbleIndex,
+      'bubbleId': b.caption.bubbleId,
+      'speaker': b.caption.speaker,
+      'text': b.caption.text,
+      'x': double.parse(b.x.toStringAsFixed(2)),
+      'y': double.parse(b.y.toStringAsFixed(2)),
+      'width': double.parse(b.width.toStringAsFixed(2)),
+      'height': double.parse(b.height.toStringAsFixed(2)),
+      'shape': b.shape.name,
+      'shapeLabel': bcsShapeName(b.shape),
+      if (b.customBubbleStyleId != null)
+        'customBubbleStyleId': b.customBubbleStyleId,
+      'tailDirection': b.tailDirection.name,
+      'tailStyle': b.tailStyle.name,
+      if (b.customTailStyleId != null)
+        'customTailStyleId': b.customTailStyleId,
+      'tailLength': double.parse(b.tailLength.toStringAsFixed(2)),
+      if (b.hasCustomTailTip) ...{
+        'tailTipOffsetX': double.parse(b.tailTipOffsetX!.toStringAsFixed(3)),
+        'tailTipOffsetY': double.parse(b.tailTipOffsetY!.toStringAsFixed(3)),
+      },
+      if (b.tailBaseAngle != null)
+        'tailBaseAngle': double.parse(b.tailBaseAngle!.toStringAsFixed(4)),
+      if (b.tailBend.abs() > 0.001)
+        'tailBend': double.parse(b.tailBend.toStringAsFixed(3)),
+      if ((b.tailWidth - TextStyleLimits.defaultTailWidth).abs() > 0.001)
+        'tailWidth': double.parse(b.tailWidth.toStringAsFixed(2)),
+      'fontFamily': b.fontDisplayName ?? b.fontFamily,
+      'fontColor': _colorHex(b.fontColorValue),
+      'fontSize': double.parse(b.fontSize.toStringAsFixed(2)),
+      'effectiveFontSize': double.parse(effectiveSize.toStringAsFixed(2)),
+      'overflow': overflow,
+      'textSizeMode': b.textSizeMode.name,
+      'lineHeight': b.lineHeight,
+      'letterSpacing': b.letterSpacing,
+      'strokeWidth': b.strokeWidth,
+      'textStrokeWidth': b.textStrokeWidth,
+      'textStrokeColor': _colorHex(b.textStrokeColorValue),
+      'textAlign': b.textAlign.name,
+      'fillOpacity': b.fillOpacity,
+      if (b.styleId != null) 'styleId': b.styleId,
+    };
+  }
+
+  Future<BubblePlacement> _applyMcpBubblePatch(
+    BubblePlacement base,
+    ImagePage page,
+    Map<String, dynamic> patch,
+  ) async {
+    var next = base;
+    if (patch.containsKey('text') || patch.containsKey('speaker')) {
+      next = next.copyWith(
+        caption: next.caption.copyWith(
+          text: patch['text']?.toString(),
+          speaker: patch['speaker']?.toString(),
+        ),
+      );
+    }
+    final nextWidth = patch['width'] is num
+        ? (patch['width'] as num)
+            .toDouble()
+            .clamp(36.0, page.originalWidth.toDouble())
+        : next.width;
+    final nextHeight = patch['height'] is num
+        ? (patch['height'] as num)
+            .toDouble()
+            .clamp(28.0, page.originalHeight.toDouble())
+        : next.height;
+    final nextX = patch['x'] is num
+        ? _safeClamp(
+            (patch['x'] as num).toDouble(),
+            0,
+            page.originalWidth - nextWidth,
+          )
+        : _safeClamp(next.x, 0, page.originalWidth - nextWidth);
+    final nextY = patch['y'] is num
+        ? _safeClamp(
+            (patch['y'] as num).toDouble(),
+            0,
+            page.originalHeight - nextHeight,
+          )
+        : _safeClamp(next.y, 0, page.originalHeight - nextHeight);
+
+    final parsedShape = _parseMcpShape(patch['shape']);
+    final customStyleIdRaw = patch['customBubbleStyleId']?.toString().trim();
+    final hasCustomIdKey = patch.containsKey('customBubbleStyleId');
+    final nextCustomStyleId = hasCustomIdKey
+        ? (customStyleIdRaw != null && customStyleIdRaw.isNotEmpty
+            ? customStyleIdRaw
+            : null)
+        : (parsedShape != null && parsedShape != BubbleShape.custom
+            ? null
+            : next.customBubbleStyleId);
+    final nextShape = parsedShape ??
+        (nextCustomStyleId != null && hasCustomIdKey
+            ? BubbleShape.custom
+            : next.shape);
+
+    if (nextCustomStyleId != null) {
+      await CustomBubbleLibrary.instance.ensureDecodedById(nextCustomStyleId);
+      final combo = CustomBubbleLibrary.instance.styleFor(nextCustomStyleId);
+      if (combo != null &&
+          combo.supportsTail &&
+          combo.resolvedDefaultTailStyle == TailStyle.custom &&
+          combo.defaultCustomTailStyleId != null) {
+        await CustomTailLibrary.instance
+            .ensureDecodedById(combo.defaultCustomTailStyleId);
+      }
+    }
+
+    String? resolvedFamily;
+    String? resolvedAssetId;
+    String? resolvedDisplayName;
+    if (patch['fontFamily'] != null &&
+        patch['fontFamily'].toString().trim().isNotEmpty) {
+      final rawFont = normalizeBubbleFontFamily(patch['fontFamily'].toString());
+      final resolved = await FontLibrary.instance.resolve(rawFont);
+      if (resolved.asset != null && !resolved.missingFont) {
+        resolvedFamily = resolved.asset!.runtimeFamily;
+        resolvedAssetId = resolved.asset!.id;
+        resolvedDisplayName = resolved.asset!.displayName;
+        if (resolved.asset!.record.source != FontSource.builtIn) {
+          _fontBytes[resolved.asset!.runtimeFamily] = resolved.asset!.bytes;
+          _structureDirty = true;
+        }
+      } else {
+        resolvedFamily = rawFont;
+        resolvedAssetId = null;
+        resolvedDisplayName = patch['fontFamily'].toString().trim();
+      }
+    }
+
+    final nextMode = _parseMcpTextSizeMode(patch['textSizeMode']);
+    double? nextFontSize;
+    if (patch['fontSize'] is num) {
+      nextFontSize = (patch['fontSize'] as num)
+          .toDouble()
+          .clamp(TextStyleLimits.minFontSize, TextStyleLimits.maxFontSize);
+    } else if (nextMode == TextSizeMode.fit) {
+      nextFontSize = TextStyleLimits.maxFontSize;
+    }
+
+    final nextTailLength = patch['tailLength'] is num
+        ? (patch['tailLength'] as num).toDouble().clamp(
+              TextStyleLimits.minTailLength,
+              TextStyleLimits.maxTailLength,
+            )
+        : null;
+    final resetTail = patch['resetTail'] == true;
+    final parsedTailStyle = _parseMcpTailStyle(patch['tailStyle']);
+    final customTailIdRaw = patch['customTailStyleId']?.toString().trim();
+    final hasCustomTailIdKey = patch.containsKey('customTailStyleId');
+    final nextCustomTailStyleId = resetTail
+        ? null
+        : hasCustomTailIdKey
+            ? (customTailIdRaw != null && customTailIdRaw.isNotEmpty
+                ? customTailIdRaw
+                : null)
+            : (parsedTailStyle != null && parsedTailStyle != TailStyle.custom
+                ? null
+                : next.customTailStyleId);
+    final nextTailStyle = resetTail
+        ? TailStyle.auto
+        : (parsedTailStyle ??
+            (nextCustomTailStyleId != null && hasCustomTailIdKey
+                ? TailStyle.custom
+                : null));
+    if (nextCustomTailStyleId != null) {
+      await CustomTailLibrary.instance.ensureDecodedById(nextCustomTailStyleId);
+    }
+    final hasTipX = patch.containsKey('tailTipOffsetX');
+    final hasTipY = patch.containsKey('tailTipOffsetY');
+    final hasBaseAngle = patch.containsKey('tailBaseAngle');
+    final double? nextTipX = resetTail
+        ? null
+        : hasTipX
+            ? (patch['tailTipOffsetX'] is num
+                ? (patch['tailTipOffsetX'] as num).toDouble().clamp(
+                      -TextStyleLimits.maxTailTipOffset,
+                      TextStyleLimits.maxTailTipOffset,
+                    )
+                : null)
+            : next.tailTipOffsetX;
+    final double? nextTipY = resetTail
+        ? null
+        : hasTipY
+            ? (patch['tailTipOffsetY'] is num
+                ? (patch['tailTipOffsetY'] as num).toDouble().clamp(
+                      -TextStyleLimits.maxTailTipOffset,
+                      TextStyleLimits.maxTailTipOffset,
+                    )
+                : null)
+            : next.tailTipOffsetY;
+    final double? nextBaseAngle = resetTail
+        ? null
+        : hasBaseAngle
+            ? (patch['tailBaseAngle'] is num
+                ? (patch['tailBaseAngle'] as num).toDouble()
+                : null)
+            : next.tailBaseAngle;
+    final double? nextTailBend = resetTail
+        ? TextStyleLimits.defaultTailBend
+        : patch['tailBend'] is num
+            ? (patch['tailBend'] as num).toDouble().clamp(
+                  TextStyleLimits.minTailBend,
+                  TextStyleLimits.maxTailBend,
+                )
+            : null;
+    final double? nextTailWidth = resetTail
+        ? TextStyleLimits.defaultTailWidth
+        : patch['tailWidth'] is num
+            ? (patch['tailWidth'] as num).toDouble().clamp(
+                  TextStyleLimits.minTailWidth,
+                  TextStyleLimits.maxTailWidth,
+                )
+            : null;
+
+    next = next.copyWith(
+      x: nextX,
+      y: nextY,
+      width: nextWidth,
+      height: nextHeight,
+      shape: nextShape,
+      customBubbleStyleId: nextCustomStyleId,
+      tailDirection: _parseMcpTailDirection(patch['tailDirection']),
+      tailStyle: nextTailStyle,
+      customTailStyleId: nextCustomTailStyleId,
+      tailLength: resetTail ? TextStyleLimits.defaultTailLength : nextTailLength,
+      tailTipOffsetX: nextTipX,
+      tailTipOffsetY: nextTipY,
+      tailBaseAngle: nextBaseAngle,
+      tailBend: nextTailBend,
+      tailWidth: nextTailWidth,
+      fontFamily: resolvedFamily,
+      fontAssetId: resolvedFamily != null ? resolvedAssetId : next.fontAssetId,
+      fontDisplayName: resolvedFamily != null
+          ? resolvedDisplayName
+          : next.fontDisplayName,
+      fontColorValue: _parseHexColorValue(patch['fontColor']),
+      fontSize: nextFontSize,
+      textSizeMode: nextMode,
+      lineHeight: patch['lineHeight'] is num
+          ? (patch['lineHeight'] as num).toDouble().clamp(
+                TextStyleLimits.minLineHeight,
+                TextStyleLimits.maxLineHeight,
+              )
+          : null,
+      letterSpacing: patch['letterSpacing'] is num
+          ? (patch['letterSpacing'] as num).toDouble().clamp(
+                TextStyleLimits.minLetterSpacing,
+                TextStyleLimits.maxLetterSpacing,
+              )
+          : null,
+      strokeWidth: patch['strokeWidth'] is num
+          ? (patch['strokeWidth'] as num).toDouble().clamp(
+                TextStyleLimits.minStrokeWidth,
+                TextStyleLimits.maxStrokeWidth,
+              )
+          : null,
+      textStrokeWidth: patch['textStrokeWidth'] is num
+          ? (patch['textStrokeWidth'] as num).toDouble().clamp(
+                TextStyleLimits.minStrokeWidth,
+                TextStyleLimits.maxStrokeWidth,
+              )
+          : null,
+      textStrokeColorValue: _parseHexColorValue(patch['textStrokeColor']),
+      textAlign: _parseMcpTextAlign(patch['textAlign']),
+      fillOpacity: patch['fillOpacity'] is num
+          ? (patch['fillOpacity'] as num).toDouble().clamp(0.0, 1.0)
+          : null,
+    );
+    return next;
+  }
+
+  Future<Map<String, dynamic>> _handleWorkspaceMcpCommand(
+    String tool,
+    Map<String, dynamic> args,
+  ) async {
+    await _settingsReady;
+    await _projectReady;
+    switch (tool) {
+      case 'get_app_state':
+        final page = _page;
+        return {
+          'screen': 'workspace',
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'pageCount': _pages.length,
+          'selectedPageIndex': _pages.isEmpty ? -1 : _selectedPage,
+          'selectedPageId': page?.pageId,
+          'selectedBubbleIndex':
+              page == null || page.placements.isEmpty ? -1 : _selectedBubble,
+          'selectedBubbleId': _bubble?.caption.bubbleId,
+          'dirty': _dirty,
+          'undoDepth': _undoStack.length,
+          'redoDepth': _redoStack.length,
+          'customBubbleCount': CustomBubbleLibrary.instance.styles.length,
+          'customTailCount': CustomTailLibrary.instance.styles.length,
+          'summary': '工作区「$_projectName」共 ${_pages.length} 页',
+        };
+
+      case 'rename_project':
+        final nextName = args['name']?.toString().trim() ?? '';
+        if (nextName.isEmpty) throw ArgumentError('新工程名不能为空');
+        setState(() {
+          _projectName = nextName;
+          _editRevision++;
+          _dirty = true;
+        });
+        _saveStatusRevision.value++;
+        await _persistLocalProject(
+          includeManifest: true,
+          allowEmpty: true,
+        );
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'summary': '已将当前工程重命名为「$_projectName」',
+        };
+
+      case 'save_project':
+        _finishEdit();
+        await _persistLocalProject(
+          includeManifest: true,
+          recordHistory: true,
+          allowEmpty: _hadPersistedPages,
+        );
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'pageCount': _pages.length,
+          'summary': '已保存工程「$_projectName」到本地',
+        };
+
+      case 'list_pages':
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'selectedPageIndex': _pages.isEmpty ? -1 : _selectedPage,
+          'count': _pages.length,
+          'pages': [
+            for (var i = 0; i < _pages.length; i++)
+              {
+                'pageIndex': i,
+                'pageId': _pages[i].pageId,
+                'name': _pages[i].name,
+                'width': _pages[i].originalWidth,
+                'height': _pages[i].originalHeight,
+                'bubbleCount': _pages[i].placements.length,
+                'stickerCount': _pages[i].placedImages.length,
+                'approved': _pages[i].approved,
+                'captionPreview': _pages[i]
+                    .placements
+                    .take(3)
+                    .map((b) => b.caption.text)
+                    .join(' / '),
+              },
+          ],
+          'summary': '工程「$_projectName」共 ${_pages.length} 张图片',
+        };
+
+      case 'import_images':
+      case 'insert_images':
+        final rawFiles = args['files'];
+        if (rawFiles is! List || rawFiles.isEmpty) {
+          throw ArgumentError('缺少有效的图片文件数据');
+        }
+        final opened = <OpenedBinaryFile>[];
+        for (final item in rawFiles.whereType<Map>()) {
+          final b64 = item['base64']?.toString() ?? '';
+          opened.add(
+            OpenedBinaryFile(
+              name: item['name']?.toString() ?? 'image.png',
+              bytes: base64Decode(b64),
+              path: item['path']?.toString(),
+            ),
+          );
+        }
+        final decoded = await _decodePickedImages(
+          opened,
+          targetPageCount: _pages.length + opened.length,
+        );
+        if (!mounted) {
+          _disposePages(decoded.pages);
+          throw StateError('工作区已关闭，导入图片已取消');
+        }
+        if (decoded.pages.isEmpty) {
+          throw StateError('无法解析传入的图片文件（${decoded.failed.join(', ')}）');
+        }
+        final incoming = decoded.pages;
+        if (args['naturalSort'] == true) {
+          incoming.sort((a, b) => compareNaturalNames(a.name, b.name));
+        }
+        final isInsert = tool == 'insert_images';
+        final insertAt = isInsert
+            ? ((args['index'] as num?)?.toInt() ?? _pages.length)
+                .clamp(0, _pages.length)
+            : _pages.length;
+        final selectedPageId = incoming.first.pageId;
+        final prevFirstId = _pages.isEmpty ? null : _pages.first.pageId;
+        _clearActiveSourceImage();
+        _finishEdit();
+        _remember(label: isInsert ? 'AI: 插入图片' : 'AI: 导入图片');
+        setState(() {
+          final merged = isInsert
+              ? insertImagePages(_pages, incoming, insertAt: insertAt)
+              : mergeImagePages(_pages, incoming, replace: false);
+          _pages
+            ..clear()
+            ..addAll(merged);
+          _selectedPage =
+              _pages.indexWhere((p) => p.pageId == selectedPageId).clamp(0, _pages.length - 1);
+          _selectedBubble = 0;
+          _selectedImage = 0;
+          _canvasSelection = _CanvasSelection.none;
+          _selectionVisible = false;
+          _hadPersistedPages = true;
+          _isDemoProject = false;
+          _structureDirty = true;
+          _markDirty();
+        });
+        unawaited(_loadSelectedPageSource());
+        if (prevFirstId == null || _pages.first.pageId != prevFirstId) {
+          await _refreshProjectThumbnail();
+        }
+        await _persistLocalProject(includeManifest: true, recordHistory: true);
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'addedCount': incoming.length,
+          'failed': decoded.failed,
+          'insertIndex': insertAt,
+          'totalPages': _pages.length,
+          'addedPageIds': [for (final p in incoming) p.pageId],
+          'summary': isInsert
+              ? '在第 ${insertAt + 1} 位插入了 ${incoming.length} 张图片（共 ${_pages.length} 张）'
+              : '批量导入了 ${incoming.length} 张图片（共 ${_pages.length} 张）',
+        };
+
+      case 'replace_page_image':
+        final idx = _resolveMcpPageIndex(args);
+        final targetPageId = _pages[idx].pageId;
+        final file = args['file'];
+        if (file is! Map) throw ArgumentError('缺少替换图片文件载荷');
+        final opened = OpenedBinaryFile(
+          name: file['name']?.toString() ?? 'replaced.png',
+          bytes: base64Decode(file['base64']?.toString() ?? ''),
+          path: file['path']?.toString(),
+        );
+        final decoded = await _decodePickedImages(
+          [opened],
+          targetPageCount: _pages.length,
+        );
+        if (!mounted) {
+          _disposePages(decoded.pages);
+          throw StateError('工作区已关闭，替换图片已取消');
+        }
+        if (decoded.pages.isEmpty) {
+          throw StateError('无法解析替换图片：${opened.name}');
+        }
+        final replacement = decoded.pages.first;
+        final liveIdx = _pages.indexWhere((p) => p.pageId == targetPageId);
+        if (liveIdx < 0) {
+          replacement.dispose();
+          throw StateError('目标图片已不存在，替换已取消');
+        }
+        final keepAnnotations = args['keepAnnotations'] != false;
+        final oldPage = _pages[liveIdx];
+        final removedBubbleIds = keepAnnotations
+            ? const <String>{}
+            : oldPage.placements.map((b) => b.caption.bubbleId).toSet();
+        _clearActiveSourceImage();
+        _finishEdit();
+        _remember(label: 'AI: 替换图片');
+        setState(() {
+          final updated = replaceImagePageAt(
+            _pages,
+            liveIdx,
+            replacement,
+            keepAnnotations: keepAnnotations,
+          );
+          _pages
+            ..clear()
+            ..addAll(updated);
+          if (removedBubbleIds.isNotEmpty) {
+            _multiSelected.removeAll(removedBubbleIds);
+          }
+          _selectedPage = liveIdx.clamp(0, _pages.length - 1);
+          _selectedBubble = 0;
+          _selectedImage = 0;
+          _canvasSelection = _CanvasSelection.none;
+          _selectionVisible = false;
+          _hadPersistedPages = true;
+          _isDemoProject = false;
+          _structureDirty = true;
+          _markDirty();
+        });
+        _disposePagesSafely([oldPage]);
+        unawaited(_loadSelectedPageSource());
+        if (liveIdx == 0) await _refreshProjectThumbnail();
+        await _persistLocalProject(includeManifest: true, recordHistory: true);
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'pageIndex': liveIdx,
+          'pageId': _pages[liveIdx].pageId,
+          'name': _pages[liveIdx].name,
+          'width': _pages[liveIdx].originalWidth,
+          'height': _pages[liveIdx].originalHeight,
+          'keepAnnotations': keepAnnotations,
+          'bubbleCount': _pages[liveIdx].placements.length,
+          'summary':
+              '已替换第 ${liveIdx + 1} 张原图为「${_pages[liveIdx].name}」（${keepAnnotations ? '保留字幕' : '已清空字幕'}）',
+        };
+
+      case 'reorder_pages':
+        if (_pages.length < 2) {
+          return {
+            'projectId': _activeProjectId,
+            'projectName': _projectName,
+            'pageOrder': [for (final p in _pages) p.pageId],
+            'summary': '当前页数不足 2 页，无需调整顺序',
+          };
+        }
+        final activePageId = _page?.pageId;
+        late List<ImagePage> nextPages;
+        if (args['pageIds'] is List) {
+          final ids = (args['pageIds'] as List).map((e) => e.toString()).toList();
+          if (ids.length != _pages.length || ids.toSet().length != _pages.length) {
+            throw ArgumentError('pageIds 必须包含当前工程全部 ${_pages.length} 个唯一 pageId');
+          }
+          final byId = {for (final p in _pages) p.pageId: p};
+          nextPages = [
+            for (final id in ids)
+              byId[id] ?? (throw ArgumentError('未知 pageId：$id')),
+          ];
+        } else if (args['orderIndices'] is List) {
+          final indices = (args['orderIndices'] as List)
+              .map((e) => (e as num).toInt())
+              .toList();
+          if (indices.length != _pages.length ||
+              indices.toSet().length != _pages.length ||
+              indices.any((i) => i < 0 || i >= _pages.length)) {
+            throw ArgumentError(
+                'orderIndices 必须是 0..${_pages.length - 1} 的完整排列');
+          }
+          nextPages = [for (final i in indices) _pages[i]];
+        } else if (args['fromIndex'] is num && args['toIndex'] is num) {
+          final from = (args['fromIndex'] as num).toInt();
+          final to = (args['toIndex'] as num).toInt();
+          if (from < 0 ||
+              from >= _pages.length ||
+              to < 0 ||
+              to >= _pages.length) {
+            throw RangeError('fromIndex/toIndex 超出页面范围 0..${_pages.length - 1}');
+          }
+          nextPages = List<ImagePage>.of(_pages);
+          final moved = nextPages.removeAt(from);
+          nextPages.insert(to, moved);
+        } else {
+          throw ArgumentError('请提供 pageIds、orderIndices 或 fromIndex+toIndex');
+        }
+        final prevFirstId = _pages.first.pageId;
+        _finishEdit();
+        _remember(label: 'AI: 调整图片顺序');
+        setState(() {
+          for (var i = 0; i < nextPages.length; i++) {
+            nextPages[i].orderRank = i;
+          }
+          _pages
+            ..clear()
+            ..addAll(nextPages);
+          if (activePageId != null) {
+            final idx = _pages.indexWhere((p) => p.pageId == activePageId);
+            if (idx >= 0) _selectedPage = idx;
+          }
+          _structureDirty = true;
+          _markDirty();
+        });
+        if (_pages.first.pageId != prevFirstId) {
+          await _refreshProjectThumbnail();
+        }
+        await _persistLocalProject(includeManifest: true, recordHistory: true);
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'pageOrder': [
+            for (var i = 0; i < _pages.length; i++)
+              {'pageIndex': i, 'pageId': _pages[i].pageId, 'name': _pages[i].name},
+          ],
+          'summary': '已重新排序 ${_pages.length} 张图片页面',
+        };
+
+      case 'delete_page':
+        final idx = _resolveMcpPageIndex(args, required: true);
+        final removedPage = _pages[idx];
+        final removedBubbleIds =
+            removedPage.placements.map((b) => b.caption.bubbleId).toSet();
+        _clearActiveSourceImage();
+        _finishEdit();
+        _remember(label: 'AI: 删除图片');
+        final removal =
+            removeImagePageAt(_pages, idx, selectedPage: _selectedPage);
+        setState(() {
+          _pages
+            ..clear()
+            ..addAll(removal.pages);
+          if (removedBubbleIds.isNotEmpty) {
+            _multiSelected.removeAll(removedBubbleIds);
+          }
+          _selectedPage = removal.nextSelectedPage;
+          _selectedBubble = 0;
+          _selectedImage = 0;
+          _canvasSelection = _CanvasSelection.none;
+          _selectionVisible = false;
+          _tailEditMode = false;
+          _structureDirty = true;
+          _markDirty();
+        });
+        _disposePagesSafely([removedPage]);
+        unawaited(_loadSelectedPageSource());
+        if (idx == 0 || _pages.isEmpty) await _refreshProjectThumbnail();
+        await _persistLocalProject(
+          includeManifest: true,
+          recordHistory: true,
+          allowEmpty: _hadPersistedPages,
+        );
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'deletedPageId': removedPage.pageId,
+          'deletedName': removedPage.name,
+          'remainingPages': _pages.length,
+          'summary': '已删除第 ${idx + 1} 张图片「${removedPage.name}」，剩余 ${_pages.length} 张',
+        };
+
+      case 'select_page':
+        final idx = _resolveMcpPageIndex(args, required: true);
+        _selectPage(idx);
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'selectedPageIndex': _selectedPage,
+          'pageId': _pages[_selectedPage].pageId,
+          'name': _pages[_selectedPage].name,
+          'summary': '已切换到第 ${_selectedPage + 1} 张图片「${_pages[_selectedPage].name}」',
+        };
+
+      case 'set_page_approved':
+        final idx = _resolveMcpPageIndex(args);
+        final approved = args['approved'] == true;
+        _finishEdit();
+        _remember(label: approved ? 'AI: 标记已核对' : 'AI: 取消已核对');
+        setState(() {
+          _pages[idx].approved = approved;
+          _markDirty();
+        });
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'pageIndex': idx,
+          'pageId': _pages[idx].pageId,
+          'approved': approved,
+          'summary': '已将第 ${idx + 1} 页标记为${approved ? '已核对' : '待核对'}',
+        };
+
+      case 'render_page_preview':
+        final idx = _resolveMcpPageIndex(args);
+        final page = _pages[idx];
+        final rendered = await renderPageForExport(page, idx);
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'pageIndex': idx,
+          'pageId': page.pageId,
+          'fileName': rendered.fileName,
+          'width': page.originalWidth,
+          'height': page.originalHeight,
+          'sizeBytes': rendered.bytes.length,
+          'pngBase64': base64Encode(rendered.bytes),
+          'summary': '已渲染第 ${idx + 1} 页预览图（${page.originalWidth}×${page.originalHeight}）',
+        };
+
+      case 'export_bcs_script':
+        final version = (args['version'] as num?)?.toInt() == 2 ? 2 : 3;
+        final script = buildBcsScript(_pages, version: version);
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'version': version,
+          'pageCount': _pages.length,
+          'bubbleCount':
+              _pages.fold<int>(0, (sum, p) => sum + p.placements.length),
+          'script': script,
+          'summary': '已导出 BCS v$version 脚本（共 ${_pages.length} 页）',
+        };
+
+      case 'import_bcs_script':
+        final scriptText = args['script']?.toString() ?? '';
+        if (scriptText.trim().isEmpty) throw ArgumentError('script 内容不能为空');
+        if (_pages.isEmpty) {
+          throw StateError('当前工程还没有导入图片，请先导入图片再导入字幕脚本。');
+        }
+        final parsed = parseCaptionScript(scriptText);
+        final blocking = validateScriptForPages(parsed, _pages);
+        if (blocking.isNotEmpty) {
+          throw FormatException('BCS 脚本校验失败：\n${blocking.join('\n')}');
+        }
+        final policyErrors = _settings.aiBubblePolicy.validateBubbles(
+          [
+            for (var p = 0; p < parsed.sections.length; p++)
+              for (var b = 0; b < parsed.sections[p].captions.length; b++)
+                (
+                  shape: parsed.sections[p].captions[b].layout?.shape ??
+                      BubbleShape.ellipse,
+                  customStyleId: parsed
+                      .sections[p].captions[b].layout?.customBubbleStyleId,
+                  label: '第 ${p + 1} 页气泡 ${b + 1}',
+                ),
+          ],
+          CustomBubbleLibrary.instance.styles,
+        );
+        if (policyErrors.isNotEmpty) {
+          throw FormatException('违反用户 AI 气泡白名单：\n${policyErrors.join('\n')}');
+        }
+        final options = ScriptImportOptions(
+          text: args['applyText'] != false,
+          style: args['applyStyle'] != false,
+          geometry: args['applyGeometry'] != false,
+        );
+        final baseline = parseCaptionScript(buildBcsScript(_pages));
+        final candidates = _captureDocument().toPages();
+        final beforeFlat = _pages.expand((p) => p.placements).toList();
+        try {
+          for (var pageIndex = 0; pageIndex < candidates.length; pageIndex++) {
+            final page = candidates[pageIndex];
+            final incoming = parsed.sections[pageIndex].captions;
+            final generated = _engine.arrange(
+              incoming,
+              imageWidth: page.originalWidth,
+              imageHeight: page.originalHeight,
+              defaultTextSizeMode: _settings.defaultTextSizeMode,
+              defaultManualFontSize: _settings.defaultManualFontSize,
+            );
+            final oldPlacements = page.placements;
+            final placements = mergeScriptPlacements(
+              oldPlacements,
+              generated,
+              pageIndex < baseline.sections.length
+                  ? baseline.sections[pageIndex].captions
+                  : const [],
+              options: options,
+            );
+            page
+              ..captions = placements.map((b) => b.caption).toList()
+              ..placements = placements
+              ..approved = false;
+          }
+          _ensureBubbleIds(candidates);
+          final merged = mergeLinkedStyleChanges(
+            beforeFlat,
+            candidates.expand((p) => p.placements).toList(),
+            applyStyle: options.style,
+          );
+          var offset = 0;
+          for (final page in candidates) {
+            final count = page.placements.length;
+            page.placements = merged.sublist(offset, offset + count);
+            page.captions = page.placements.map((b) => b.caption).toList();
+            offset += count;
+          }
+        } catch (error) {
+          _disposePages(candidates);
+          rethrow;
+        }
+        final oldPages = List<ImagePage>.of(_pages);
+        _finishEdit();
+        _remember(label: 'AI: 导入字幕脚本');
+        setState(() {
+          _pages
+            ..clear()
+            ..addAll(candidates);
+          _pruneMultiSelected();
+          _selectedBubble = 0;
+          _selectionVisible = false;
+          _canvasSelection = _CanvasSelection.none;
+          _tailEditMode = false;
+          _markDirty();
+        });
+        _disposePagesSafely(oldPages);
+        await _resolveDocumentFonts();
+        final customIds = <String>{
+          for (final p in _pages)
+            for (final b in p.placements)
+              if (b.customBubbleStyleId?.isNotEmpty == true)
+                b.customBubbleStyleId!,
+        };
+        if (customIds.isNotEmpty) {
+          await CustomBubbleLibrary.instance.ensureDecodedIds(customIds);
+        }
+        final customTailIds = <String>{
+          for (final p in _pages)
+            for (final b in p.placements) ...[
+              if (b.customTailStyleId?.isNotEmpty == true)
+                b.customTailStyleId!,
+              if (b.shape == BubbleShape.custom &&
+                  b.customBubbleStyleId?.isNotEmpty == true)
+                if (CustomBubbleLibrary.instance
+                        .styleFor(b.customBubbleStyleId)
+                        ?.defaultCustomTailStyleId
+                    case final tid?)
+                  if (tid.isNotEmpty) tid,
+            ],
+        };
+        if (customTailIds.isNotEmpty) {
+          await CustomTailLibrary.instance.ensureDecodedIds(customTailIds);
+        }
+        if (mounted) {
+          setState(() {
+            _document = _captureDocument();
+            _canvasRevision.value++;
+          });
+        }
+        final totalBubbles =
+            _pages.fold<int>(0, (sum, p) => sum + p.placements.length);
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'pageCount': _pages.length,
+          'bubbleCount': totalBubbles,
+          'warnings': parsed.warnings,
+          'summary': '已导入并应用 BCS 脚本（${_pages.length} 页 / 共 $totalBubbles 个气泡）',
+        };
+
+      case 'list_bubbles':
+        final allPages = args['allPages'] == true;
+        final pageIndices = allPages
+            ? [for (var i = 0; i < _pages.length; i++) i]
+            : [_resolveMcpPageIndex(args)];
+        final bubbles = <Map<String, Object?>>[];
+        for (final pIdx in pageIndices) {
+          final page = _pages[pIdx];
+          for (var bIdx = 0; bIdx < page.placements.length; bIdx++) {
+            bubbles.add(
+              _serializeMcpBubble(page.placements[bIdx], pIdx, bIdx, page),
+            );
+          }
+        }
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'count': bubbles.length,
+          'bubbles': bubbles,
+          'summary': '查询到 ${bubbles.length} 个气泡',
+        };
+
+      case 'add_bubble':
+        final pIdx = _resolveMcpPageIndex(args);
+        final page = _pages[pIdx];
+        final requestedId = args['bubbleId']?.toString().trim() ?? '';
+        if (requestedId.isNotEmpty) {
+          final exists = _pages.any(
+            (p) => p.placements.any((b) => b.caption.bubbleId == requestedId),
+          );
+          if (exists) {
+            throw ArgumentError('气泡 ID 已存在：$requestedId');
+          }
+        }
+        final bubbleId =
+            requestedId.isNotEmpty ? requestedId : _nextUniqueBubbleId(page);
+        final defaultW =
+            math.min(page.originalWidth * .40, math.max(180.0, page.originalWidth * .32));
+        final defaultH =
+            math.min(page.originalHeight * .22, math.max(100.0, page.originalHeight * .16));
+        final base = BubblePlacement(
+          caption: CaptionLine(
+            speaker: args['speaker']?.toString() ?? '',
+            text: args['text']?.toString() ?? '',
+            bubbleId: bubbleId,
+          ),
+          x: (page.originalWidth - defaultW) / 2,
+          y: (page.originalHeight - defaultH) / 2,
+          width: defaultW,
+          height: defaultH,
+          textSizeMode: _settings.defaultTextSizeMode,
+          fontSize: _settings.defaultTextSizeMode == TextSizeMode.fit
+              ? TextStyleLimits.maxFontSize
+              : _settings.defaultManualFontSize,
+        );
+        final created = await _applyMcpBubblePatch(base, page, args);
+        final policyErrors = _settings.aiBubblePolicy.validateBubbles(
+          [
+            (
+              shape: created.shape,
+              customStyleId: created.customBubbleStyleId,
+              label: '新增气泡',
+            ),
+          ],
+          CustomBubbleLibrary.instance.styles,
+        );
+        if (policyErrors.isNotEmpty) {
+          throw StateError(policyErrors.first);
+        }
+        final pageChanged = _selectedPage != pIdx;
+        _finishEdit();
+        _remember(label: 'AI: 新增气泡');
+        setState(() {
+          page.placements.add(created);
+          page.captions.add(created.caption);
+          page.approved = false;
+          _selectedPage = pIdx;
+          _selectedBubble = page.placements.length - 1;
+          _canvasSelection = _CanvasSelection.bubble;
+          _selectionVisible = true;
+          _tailEditMode = false;
+          _markDirty();
+        });
+        if (pageChanged) unawaited(_loadSelectedPageSource());
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'bubble': _serializeMcpBubble(
+            created,
+            pIdx,
+            page.placements.length - 1,
+            page,
+          ),
+          'summary':
+              '在第 ${pIdx + 1} 页新增气泡「${created.caption.text.replaceAll('\n', ' ').trim()}」',
+        };
+
+      case 'update_bubble':
+        final (pIdx, bIdx) = _findMcpBubble(args);
+        final page = _pages[pIdx];
+        final updated =
+            await _applyMcpBubblePatch(page.placements[bIdx], page, args);
+        if (args.containsKey('shape') ||
+            args.containsKey('customBubbleStyleId')) {
+          final policyErrors = _settings.aiBubblePolicy.validateBubbles(
+            [
+              (
+                shape: updated.shape,
+                customStyleId: updated.customBubbleStyleId,
+                label: '气泡 ${updated.caption.bubbleId}',
+              ),
+            ],
+            CustomBubbleLibrary.instance.styles,
+          );
+          if (policyErrors.isNotEmpty) {
+            throw StateError(policyErrors.first);
+          }
+        }
+        final pageChanged = _selectedPage != pIdx;
+        _finishEdit();
+        _remember(label: 'AI: 修改气泡');
+        setState(() {
+          page.placements[bIdx] = updated;
+          page.captions[bIdx] = updated.caption;
+          page.approved = false;
+          _selectedPage = pIdx;
+          _selectedBubble = bIdx;
+          _canvasSelection = _CanvasSelection.bubble;
+          _selectionVisible = true;
+          if (_tailEditMode && !_bubbleHasVisibleTail(updated)) {
+            _tailEditMode = false;
+          }
+          _markDirty();
+        });
+        if (pageChanged) unawaited(_loadSelectedPageSource());
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'bubble': _serializeMcpBubble(updated, pIdx, bIdx, page),
+          'summary': '已修改第 ${pIdx + 1} 页气泡 ${updated.caption.bubbleId}',
+        };
+
+      case 'batch_update_bubbles':
+        final rawPatch = args['patch'];
+        if (rawPatch is! Map) throw ArgumentError('缺少 patch 对象');
+        final patch = Map<String, dynamic>.from(rawPatch);
+        final targetIds = args['bubbleIds'] is List
+            ? (args['bubbleIds'] as List).map((e) => e.toString()).toSet()
+            : null;
+        final allPages = args['allPages'] == true || targetIds != null;
+        final targetPageIndices = allPages
+            ? [for (var i = 0; i < _pages.length; i++) i]
+            : [_resolveMcpPageIndex(args)];
+        final updates = <({int pIdx, int bIdx, BubblePlacement next})>[];
+        for (final pIdx in targetPageIndices) {
+          final page = _pages[pIdx];
+          for (var bIdx = 0; bIdx < page.placements.length; bIdx++) {
+            final current = page.placements[bIdx];
+            if (targetIds != null &&
+                !targetIds.contains(current.caption.bubbleId)) {
+              continue;
+            }
+            final next = await _applyMcpBubblePatch(current, page, patch);
+            updates.add((pIdx: pIdx, bIdx: bIdx, next: next));
+          }
+        }
+        if (updates.isEmpty) {
+          return {
+            'projectId': _activeProjectId,
+            'projectName': _projectName,
+            'updatedCount': 0,
+            'summary': '未匹配到需要批量修改的气泡',
+          };
+        }
+        if (patch.containsKey('shape') ||
+            patch.containsKey('customBubbleStyleId')) {
+          final policyErrors = _settings.aiBubblePolicy.validateBubbles(
+            [
+              for (final item in updates)
+                (
+                  shape: item.next.shape,
+                  customStyleId: item.next.customBubbleStyleId,
+                  label: '气泡 ${item.next.caption.bubbleId}',
+                ),
+            ],
+            CustomBubbleLibrary.instance.styles,
+          );
+          if (policyErrors.isNotEmpty) {
+            throw StateError(policyErrors.first);
+          }
+        }
+        _finishEdit();
+        _remember(label: 'AI: 批量修改气泡');
+        setState(() {
+          for (final item in updates) {
+            final page = _pages[item.pIdx];
+            page.placements[item.bIdx] = item.next;
+            page.captions[item.bIdx] = item.next.caption;
+            page.approved = false;
+          }
+          if (_tailEditMode && !_bubbleHasVisibleTail(_bubble)) {
+            _tailEditMode = false;
+          }
+          _markDirty();
+        });
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'updatedCount': updates.length,
+          'summary': '已批量修改 ${updates.length} 个气泡属性',
+        };
+
+      case 'delete_bubble':
+        final (pIdx, bIdx) = _findMcpBubble(args);
+        final page = _pages[pIdx];
+        final removed = page.placements[bIdx];
+        _finishEdit();
+        _remember(label: 'AI: 删除气泡');
+        setState(() {
+          page.placements.removeAt(bIdx);
+          page.captions.removeAt(bIdx);
+          _multiSelected.remove(removed.caption.bubbleId);
+          page.placedImages = [
+            for (final img in page.placedImages)
+              img.bubbleId == removed.caption.bubbleId
+                  ? img.copyWith(bubbleId: null)
+                  : img,
+          ];
+          page.approved = false;
+          if (_selectedPage == pIdx) {
+            if (page.placements.isEmpty) {
+              _selectedBubble = 0;
+              _canvasSelection = _CanvasSelection.none;
+              _selectionVisible = false;
+              _tailEditMode = false;
+            } else {
+              _selectedBubble =
+                  _selectedBubble.clamp(0, page.placements.length - 1);
+              if (_tailEditMode && !_bubbleHasVisibleTail(_bubble)) {
+                _tailEditMode = false;
+              }
+            }
+          }
+          _markDirty();
+        });
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'deletedBubbleId': removed.caption.bubbleId,
+          'remainingBubbles': page.placements.length,
+          'summary': '已删除第 ${pIdx + 1} 页气泡 ${removed.caption.bubbleId}',
+        };
+
+      case 'duplicate_bubble':
+        final (pIdx, bIdx) = _findMcpBubble(args);
+        final page = _pages[pIdx];
+        final source = page.placements[bIdx];
+        final dx = (args['offsetX'] as num?)?.toDouble() ?? 24.0;
+        final dy = (args['offsetY'] as num?)?.toDouble() ?? 24.0;
+        final newId = _nextUniqueBubbleId(page);
+        final copy = source.copyWith(
+          caption: source.caption.copyWith(bubbleId: newId),
+          x: _safeClamp(source.x + dx, 0, page.originalWidth - source.width),
+          y: _safeClamp(source.y + dy, 0, page.originalHeight - source.height),
+        );
+        final pageChanged = _selectedPage != pIdx;
+        _finishEdit();
+        _remember(label: 'AI: 复制气泡');
+        setState(() {
+          page.placements.add(copy);
+          page.captions.add(copy.caption);
+          page.approved = false;
+          _selectedPage = pIdx;
+          _selectedBubble = page.placements.length - 1;
+          _canvasSelection = _CanvasSelection.bubble;
+          _selectionVisible = true;
+          _tailEditMode = false;
+          _markDirty();
+        });
+        if (pageChanged) unawaited(_loadSelectedPageSource());
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'bubble': _serializeMcpBubble(
+            copy,
+            pIdx,
+            page.placements.length - 1,
+            page,
+          ),
+          'summary': '已复制气泡 ${source.caption.bubbleId} → $newId',
+        };
+
+      case 'reorder_bubbles':
+        final pIdx = _resolveMcpPageIndex(args);
+        final page = _pages[pIdx];
+        if (page.placements.length < 2) {
+          return {
+            'projectId': _activeProjectId,
+            'projectName': _projectName,
+            'pageIndex': pIdx,
+            'bubbleIds': [for (final b in page.placements) b.caption.bubbleId],
+            'summary': '当前页气泡少于 2 个，无需重排',
+          };
+        }
+        late List<BubblePlacement> nextList;
+        if (args['bubbleIds'] is List) {
+          final ids =
+              (args['bubbleIds'] as List).map((e) => e.toString()).toList();
+          if (ids.length != page.placements.length ||
+              ids.toSet().length != page.placements.length) {
+            throw ArgumentError('bubbleIds 必须包含该页全部唯一气泡 ID');
+          }
+          final byId = {
+            for (final b in page.placements) b.caption.bubbleId: b,
+          };
+          nextList = [
+            for (final id in ids)
+              byId[id] ?? (throw ArgumentError('该页不存在气泡 ID：$id')),
+          ];
+        } else if (args['fromIndex'] is num && args['toIndex'] is num) {
+          final from = (args['fromIndex'] as num).toInt();
+          final to = (args['toIndex'] as num).toInt();
+          if (from < 0 ||
+              from >= page.placements.length ||
+              to < 0 ||
+              to >= page.placements.length) {
+            throw RangeError('fromIndex/toIndex 超出该页气泡范围');
+          }
+          nextList = List<BubblePlacement>.of(page.placements);
+          final moved = nextList.removeAt(from);
+          nextList.insert(to, moved);
+        } else {
+          throw ArgumentError('请提供 bubbleIds 或 fromIndex+toIndex');
+        }
+        _finishEdit();
+        _remember(label: 'AI: 调整气泡顺序');
+        setState(() {
+          page.placements = nextList;
+          page.captions = [for (final b in nextList) b.caption];
+          page.approved = false;
+          _markDirty();
+        });
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'pageIndex': pIdx,
+          'bubbleIds': [for (final b in page.placements) b.caption.bubbleId],
+          'summary': '已调整第 ${pIdx + 1} 页气泡顺序',
+        };
+
+      case 'auto_relayout':
+        final allPages = args['allPages'] == true;
+        final targets = allPages ? _pages : [_pages[_resolveMcpPageIndex(args)]];
+        _finishEdit();
+        _remember(label: 'AI: 自动排版');
+        var count = 0;
+        setState(() {
+          count = _applyGeometricLayout(targets);
+          _markDirty();
+        });
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'relayoutCount': count,
+          'summary': '已自动重排 $count 个气泡',
+        };
+
+      case 'list_stickers':
+        final pIdx = _resolveMcpPageIndex(args);
+        final page = _pages[pIdx];
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'pageIndex': pIdx,
+          'count': page.placedImages.length,
+          'stickers': [
+            for (final s in page.placedImages)
+              {
+                'stickerId': s.id,
+                'name': s.name,
+                'x': s.x,
+                'y': s.y,
+                'width': s.width,
+                'height': s.height,
+                'rotation': s.rotation,
+                'opacity': s.opacity,
+                'layer': s.layer.name,
+                if (s.bubbleId != null) 'bubbleId': s.bubbleId,
+              },
+          ],
+          'summary': '第 ${pIdx + 1} 页共有 ${page.placedImages.length} 个贴图',
+        };
+
+      case 'add_sticker_from_file':
+        final pIdx = _resolveMcpPageIndex(args);
+        final page = _pages[pIdx];
+        final file = args['file'];
+        if (file is! Map) throw ArgumentError('缺少贴图图片文件载荷');
+        final bytes = base64Decode(file['base64']?.toString() ?? '');
+        final decodedImg = await decodeOriginalImage(bytes);
+        if (!mounted || pIdx < 0 || pIdx >= _pages.length) {
+          decodedImg.dispose();
+          throw StateError('工作区状态已变更，添加贴图已取消');
+        }
+        final ratio = decodedImg.width / math.max(1, decodedImg.height);
+        final rawW = (args['width'] as num?)?.toDouble() ??
+            math.min(page.originalWidth * .28, decodedImg.width.toDouble());
+        final w = (rawW.isFinite ? rawW : 160.0)
+            .clamp(16.0, math.max(16.0, page.originalWidth.toDouble() * 2))
+            .toDouble();
+        final rawH = (args['height'] as num?)?.toDouble() ?? (w / ratio);
+        final h = (rawH.isFinite ? rawH : 160.0)
+            .clamp(16.0, math.max(16.0, page.originalHeight.toDouble() * 2))
+            .toDouble();
+        final x = (args['x'] as num?)?.toDouble() ??
+            (page.originalWidth - w) / 2;
+        final y = (args['y'] as num?)?.toDouble() ??
+            (page.originalHeight - h) / 2;
+        final rawBubbleId = args['bubbleId']?.toString().trim();
+        final sticker = PlacedImage(
+          id: newPlacedImageId(),
+          name: file['name']?.toString() ?? '贴图',
+          bytes: bytes,
+          image: decodedImg,
+          x: x.isFinite ? x : 0,
+          y: y.isFinite ? y : 0,
+          width: w,
+          height: h,
+          rotation: (args['rotation'] as num?)?.toDouble() ?? 0,
+          opacity: ((args['opacity'] as num?)?.toDouble() ?? 1).clamp(0.0, 1.0),
+          layer: args['layer']?.toString() == 'behindBubbles'
+              ? PlacedImageLayer.behindBubbles
+              : PlacedImageLayer.aboveBubbles,
+          bubbleId: (rawBubbleId == null || rawBubbleId.isEmpty)
+              ? null
+              : rawBubbleId,
+        );
+        _finishEdit();
+        _remember(label: 'AI: 添加贴图');
+        setState(() {
+          page.placedImages.add(sticker);
+          page.approved = false;
+          _structureDirty = true;
+          _markDirty();
+        });
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'pageIndex': pIdx,
+          'stickerId': sticker.id,
+          'name': sticker.name,
+          'summary': '已在第 ${pIdx + 1} 页添加贴图「${sticker.name}」',
+        };
+
+      case 'update_sticker':
+        final pIdx = _resolveMcpPageIndex(args);
+        final page = _pages[pIdx];
+        final stickerId = args['stickerId']?.toString().trim() ?? '';
+        final idx = page.placedImages.indexWhere((s) => s.id == stickerId);
+        if (idx < 0) throw StateError('未找到贴图 ID：$stickerId');
+        final current = page.placedImages[idx];
+        final rawUpdateW = (args['width'] as num?)?.toDouble();
+        final rawUpdateH = (args['height'] as num?)?.toDouble();
+        final updated = current.copyWith(
+          x: (args['x'] as num?)?.toDouble(),
+          y: (args['y'] as num?)?.toDouble(),
+          width: rawUpdateW != null && rawUpdateW.isFinite
+              ? rawUpdateW
+                  .clamp(16.0, math.max(16.0, page.originalWidth.toDouble() * 2))
+                  .toDouble()
+              : null,
+          height: rawUpdateH != null && rawUpdateH.isFinite
+              ? rawUpdateH
+                  .clamp(16.0, math.max(16.0, page.originalHeight.toDouble() * 2))
+                  .toDouble()
+              : null,
+          rotation: (args['rotation'] as num?)?.toDouble(),
+          opacity: (args['opacity'] as num?)?.toDouble().clamp(0.0, 1.0),
+          layer: args['layer'] == null
+              ? null
+              : (args['layer'].toString() == 'behindBubbles'
+                  ? PlacedImageLayer.behindBubbles
+                  : PlacedImageLayer.aboveBubbles),
+        );
+        _finishEdit();
+        _remember(label: 'AI: 修改贴图');
+        setState(() {
+          page.placedImages[idx] = updated;
+          page.approved = false;
+          _markDirty();
+        });
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'pageIndex': pIdx,
+          'stickerId': updated.id,
+          'summary': '已修改贴图 ${updated.id}',
+        };
+
+      case 'delete_sticker':
+        final pIdx = _resolveMcpPageIndex(args);
+        final page = _pages[pIdx];
+        final stickerId = args['stickerId']?.toString().trim() ?? '';
+        final idx = page.placedImages.indexWhere((s) => s.id == stickerId);
+        if (idx < 0) throw StateError('未找到贴图 ID：$stickerId');
+        final removed = page.placedImages[idx];
+        _finishEdit();
+        _remember(label: 'AI: 删除贴图');
+        setState(() {
+          page.placedImages.removeAt(idx);
+          if (_selectedPage == pIdx) {
+            if (page.placedImages.isEmpty) {
+              _selectedImage = 0;
+              if (_canvasSelection == _CanvasSelection.image) {
+                _canvasSelection = _CanvasSelection.none;
+                _selectionVisible = false;
+              }
+            } else {
+              _selectedImage =
+                  _selectedImage.clamp(0, page.placedImages.length - 1);
+            }
+          }
+          page.approved = false;
+          _markDirty();
+        });
+        _disposeImageSafely(removed.image);
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'deletedStickerId': stickerId,
+          'summary': '已删除第 ${pIdx + 1} 页贴图 $stickerId',
+        };
+
+      case 'undo':
+        final steps = ((args['steps'] as num?)?.toInt() ?? 1).clamp(1, 20);
+        var done = 0;
+        for (var i = 0; i < steps && _undoStack.isNotEmpty; i++) {
+          _undo();
+          done++;
+        }
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'undoneSteps': done,
+          'remainingUndo': _undoStack.length,
+          'remainingRedo': _redoStack.length,
+          'summary': done > 0 ? '已撤销 $done 步操作' : '没有可撤销的历史记录',
+        };
+
+      case 'redo':
+        final steps = ((args['steps'] as num?)?.toInt() ?? 1).clamp(1, 20);
+        var done = 0;
+        for (var i = 0; i < steps && _redoStack.isNotEmpty; i++) {
+          _redo();
+          done++;
+        }
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'redoneSteps': done,
+          'remainingUndo': _undoStack.length,
+          'remainingRedo': _redoStack.length,
+          'summary': done > 0 ? '已重做 $done 步操作' : '没有可重做的历史记录',
+        };
+
+      case 'export_rendered_pages':
+        if (_pages.isEmpty) throw StateError('当前工程没有可导出的图片页');
+        _finishEdit();
+        final numbered = args['numbered'] != false;
+        final overwrite = args['overwrite'] != false;
+        final outputDir = args['outputDir']?.toString().trim() ?? '';
+        final streamDirectToDisk = outputDir.isNotEmpty &&
+            !isBrowserDownloadExport(outputDir);
+        final indices = args['pageIndices'] is List
+            ? (args['pageIndices'] as List)
+                .map((e) => (e as num).toInt())
+                .where((i) => i >= 0 && i < _pages.length)
+                .toList()
+            : [for (var i = 0; i < _pages.length; i++) i];
+        if (indices.isEmpty) throw ArgumentError('没有有效的导出页面索引');
+        final renderedFiles = <Map<String, Object?>>[];
+        for (final i in indices) {
+          if (!mounted) break;
+          final rendered =
+              await renderPageForExport(_pages[i], i, numbered: numbered);
+          if (streamDirectToDisk) {
+            await writeExportImage(
+              outputDir,
+              rendered.fileName,
+              rendered.bytes,
+              overwrite: overwrite,
+            );
+            renderedFiles.add({
+              'pageIndex': i,
+              'pageId': _pages[i].pageId,
+              'fileName': rendered.fileName,
+              'sizeBytes': rendered.bytes.length,
+              'alreadyWritten': true,
+            });
+          } else {
+            renderedFiles.add({
+              'pageIndex': i,
+              'pageId': _pages[i].pageId,
+              'fileName': rendered.fileName,
+              'pngBase64': base64Encode(rendered.bytes),
+            });
+          }
+          await Future<void>.delayed(Duration.zero);
+        }
+        return {
+          'projectId': _activeProjectId,
+          'projectName': _projectName,
+          'alreadyWritten': streamDirectToDisk,
+          'renderedFiles': renderedFiles,
+          'summary': '已渲染导出 ${renderedFiles.length} 张高清 PNG 成图',
+        };
+
+      default:
+        throw UnsupportedError('工作区暂不支持 MCP 工具：$tool');
+    }
+  }
+
+  void _reloadPolicyFromSettings(AiBubblePolicy policy) {
+    _settings = _settings.copyWith(aiBubblePolicy: policy);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _openAiBubblePolicy() async {
+    await _settingsReady;
+    if (!mounted) return;
+    final updated = await showAiBubblePolicyDialog(context, _settings);
+    if (updated != null && mounted) {
+      setState(() => _settings = updated);
+      ScaffoldMessenger.of(context)
+          .showSnackBar(_quickFeedback('已更新 AI 允许生成的气泡范围'));
+    }
   }
 
   @override
@@ -420,8 +2162,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       ),
     );
     if (accepted == true && mounted) {
+      final current = _bubble;
+      if (current == null ||
+          current.caption.bubbleId != bubble.caption.bubbleId) {
+        return;
+      }
       _replaceBubble(
-        bubble.copyWith(fontColorValue: selected.value),
+        current.copyWith(fontColorValue: selected.value),
         remember: true,
       );
     }
@@ -429,20 +2176,55 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   @override
   void dispose() {
+    McpBridgeController.instance
+        .unregisterWorkspaceHandler(_handleWorkspaceMcpCommand);
+    McpBridgeController.instance.unregisterWorkspaceHistoryDelegate(
+      _mcpHistoryDelegate,
+      clearProjectId: _activeProjectId,
+    );
+    McpBridgeController.instance
+        .unregisterWorkspaceLifecycle(_closeWorkspaceSilentlyForMcp);
+    McpBridgeController.instance
+        .unregisterPolicyChangedListener(_reloadPolicyFromSettings);
+    CustomBubbleLibrary.instance.revision
+        .removeListener(_onCustomLibraryChanged);
+    CustomTailLibrary.instance.revision
+        .removeListener(_onCustomLibraryChanged);
     WidgetsBinding.instance.removeObserver(this);
     _autoSaveTimer?.cancel();
-    if (_dirty && (_pages.isNotEmpty || _hadPersistedPages)) {
+    _textCommitTimer?.cancel();
+    if (!_suppressSaveOnDispose &&
+        (_dirty || _dragMutated) &&
+        (_pages.isNotEmpty || _hadPersistedPages)) {
+      if (_dragMutated) {
+        _dragMutated = false;
+        final script = _synchronizeTextObjects(pageIndex: _selectedPage);
+        _editRevision++;
+        _document = _captureDocument(
+          dirtyPageIndex: _selectedPage,
+          prebuiltScript: script,
+        );
+        _dirty = true;
+      }
       unawaited(
         _persistLocalProject(
           includeManifest: true,
+          recordHistory: true,
           allowEmpty: _hadPersistedPages,
         ),
       );
     }
-    _clearActiveSourceImage(immediate: true);
+    _clearActiveSourceImage(immediate: true, clearCache: true);
     _flushDeferredDisposals();
     _disposePages(_pages);
+    CustomBubbleLibrary.instance.clearEmbeddedStyles();
+    CustomTailLibrary.instance.clearEmbedded();
     _canvasRevision.dispose();
+    _textLayoutRevision.dispose();
+    _inspectorUiRevision.dispose();
+    _saveStatusRevision.dispose();
+    _sourceImageRevision.dispose();
+    _canvasTransformController.dispose();
     _canvasCursor.dispose();
     _exportProgress.dispose();
     _script.dispose();
@@ -509,13 +2291,30 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     if (shouldSchedule) _scheduleDeferredDisposalFlush();
   }
 
-  void _clearActiveSourceImage({bool immediate = false}) {
+  String _pageBytesCacheKey(ImagePage page) =>
+      '${page.pageId}:${identityHashCode(page.bytes)}';
+
+  void _clearActiveSourceImage({
+    bool immediate = false,
+    bool clearCache = false,
+  }) {
     _sourceLoadGeneration++;
     final previous = _activeSourceImage;
     _activeSourceImage = null;
     _activeSourcePageId = null;
     _loadingSourcePageId = null;
-    _disposeImageSafely(previous, immediate: immediate);
+    if (clearCache) {
+      final cached = _sourceImageCache.values.toList(growable: false);
+      _sourceImageCache.clear();
+      for (final img in cached) {
+        if (!identical(img, previous)) {
+          _disposeImageSafely(img, immediate: immediate);
+        }
+      }
+      _disposeImageSafely(previous, immediate: immediate);
+    } else if (previous != null && !_sourceImageCache.containsValue(previous)) {
+      _disposeImageSafely(previous, immediate: immediate);
+    }
   }
 
   bool _isTextInputFocused() {
@@ -533,55 +2332,84 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   Future<void> _loadSelectedPageSource() async {
     final page = _page;
-    if (page == null ||
-        _activeSourcePageId == page.pageId ||
-        _loadingSourcePageId == page.pageId) {
+    if (page == null) return;
+    final pageId = page.pageId;
+    final cacheKey = _pageBytesCacheKey(page);
+    if (_activeSourcePageId == pageId &&
+        _activeSourceImage != null &&
+        identical(_sourceImageCache[cacheKey], _activeSourceImage)) {
       return;
     }
-    final pageId = page.pageId;
-    final generation = ++_sourceLoadGeneration;
-    final previous = _activeSourceImage;
-    if (mounted) {
-      setState(() {
-        _activeSourceImage = null;
-        _activeSourcePageId = null;
-        _loadingSourcePageId = pageId;
-      });
+    final cached = _sourceImageCache.remove(cacheKey);
+    if (cached != null) {
+      _sourceImageCache[cacheKey] = cached;
+      _sourceLoadGeneration++;
+      _activeSourceImage = cached;
+      _activeSourcePageId = pageId;
+      _loadingSourcePageId = null;
+      _sourceImageRevision.value++;
+      return;
     }
-    _disposeImageSafely(previous);
+    if (_loadingSourcePageId == pageId) return;
+    final generation = ++_sourceLoadGeneration;
+    _activeSourceImage = null;
+    _activeSourcePageId = null;
+    _loadingSourcePageId = pageId;
+    if (mounted) _sourceImageRevision.value++;
     ui.Image source;
     try {
       source = await decodeOriginalImage(page.bytes);
     } catch (_) {
       if (mounted && generation == _sourceLoadGeneration) {
-        setState(() => _loadingSourcePageId = null);
+        _loadingSourcePageId = null;
+        _sourceImageRevision.value++;
       }
       return;
     }
     if (!mounted ||
         generation != _sourceLoadGeneration ||
-        _page?.pageId != pageId) {
+        _page?.pageId != pageId ||
+        _pageBytesCacheKey(_page!) != cacheKey) {
       source.dispose();
       return;
     }
-    setState(() {
-      _activeSourceImage = source;
-      _activeSourcePageId = pageId;
-      _loadingSourcePageId = null;
-      _canvasRevision.value++;
-    });
+    final existingKeyImg = _sourceImageCache.remove(cacheKey);
+    if (existingKeyImg != null && !identical(existingKeyImg, source)) {
+      _disposeImageSafely(existingKeyImg);
+    }
+    _sourceImageCache[cacheKey] = source;
+    while (_sourceImageCache.length > _maxSourceImageCacheEntries) {
+      final oldestKey = _sourceImageCache.keys.first;
+      if (oldestKey == cacheKey) break;
+      final evicted = _sourceImageCache.remove(oldestKey);
+      if (evicted != null && !identical(evicted, source)) {
+        _disposeImageSafely(evicted);
+      }
+    }
+    _activeSourceImage = source;
+    _activeSourcePageId = pageId;
+    _loadingSourcePageId = null;
+    _sourceImageRevision.value++;
   }
 
-  ProjectDocument _captureDocument() =>
-      ProjectDocument.capture(_pages, _documentAssets,
-          revision: _editRevision,
-          script: buildBcsScript(_pages),
-          selectedPage: _selectedPage,
-          selectedBubble: _selectedBubble,
-          fonts: _fontBytes);
+  ProjectDocument _captureDocument({
+    int? dirtyPageIndex,
+    String? prebuiltScript,
+  }) =>
+      ProjectDocument.capture(
+        _pages,
+        _documentAssets,
+        revision: _editRevision,
+        script: prebuiltScript ?? buildBcsScript(_pages),
+        selectedPage: _selectedPage,
+        selectedBubble: _selectedBubble,
+        fonts: _fontBytes,
+        previous: _document,
+        dirtyPageIndex: dirtyPageIndex,
+      );
 
-  void _synchronizeTextObjects() {
-    for (final page in _pages) {
+  String _synchronizeTextObjects({int? pageIndex}) {
+    void syncPage(ImagePage page) {
       page.placements = page.placements
           .map((b) => b.copyWith(
                   caption: b.caption.copyWith(
@@ -592,6 +2420,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 height: b.height,
                 shape: b.shape,
                 tailDirection: b.tailDirection,
+                tailStyle: b.tailStyle,
+                tailLength: b.tailLength,
+                tailTipOffsetX: b.tailTipOffsetX,
+                tailTipOffsetY: b.tailTipOffsetY,
+                tailBaseAngle: b.tailBaseAngle,
+                tailBend: b.tailBend,
+                tailWidth: b.tailWidth,
+                customTailStyleId: b.customTailStyleId,
+                customBubbleStyleId: b.customBubbleStyleId,
                 fontFamily: b.fontFamily,
                 fontDisplayName: b.fontDisplayName,
                 fontAssetId: b.fontAssetId,
@@ -610,15 +2447,28 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           .toList();
       page.captions = page.placements.map((b) => b.caption).toList();
     }
-    _script.text = buildBcsScript(_pages);
+
+    if (pageIndex != null && pageIndex >= 0 && pageIndex < _pages.length) {
+      syncPage(_pages[pageIndex]);
+    } else {
+      for (final page in _pages) {
+        syncPage(page);
+      }
+    }
+    final built = buildBcsScript(_pages);
+    _script.text = built;
+    return built;
   }
 
   bool _restoringDocument = false;
-  void _markDirty() {
+  void _markDirty({int? dirtyPageIndex}) {
     final before = _pendingBefore ?? _document ?? _captureDocument();
-    _synchronizeTextObjects();
+    final script = _synchronizeTextObjects(pageIndex: dirtyPageIndex);
     _editRevision++;
-    final after = _captureDocument();
+    final after = _captureDocument(
+      dirtyPageIndex: dirtyPageIndex,
+      prebuiltScript: script,
+    );
     if (!_restoringDocument) {
       _history.record(before, after, _commandLabel, group: _commandGroup);
     }
@@ -628,13 +2478,64 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     _autoSaveFailed = false;
     _saveError = null;
     _canvasRevision.value++;
+    _textLayoutRevision.value++;
+    _saveStatusRevision.value++;
     _scheduleAutoSave();
+    McpBridgeController.instance.notifyHistoryChanged();
+  }
+
+  void _pruneMultiSelected() {
+    if (_multiSelected.isEmpty) return;
+    final validIds = <String>{
+      for (final page in _pages)
+        for (final b in page.placements) b.caption.bubbleId,
+    };
+    _multiSelected.retainAll(validIds);
+  }
+
+  void _pruneDocumentAssets() {
+    final retainedPageIds = <String>{
+      for (final p in _pages) p.pageId,
+    };
+    final retainedAssetIds = <String>{
+      for (final p in _pages)
+        for (final img in p.placedImages) img.id,
+    };
+    void collectDoc(ProjectDocument? doc) {
+      if (doc == null) return;
+      for (final page in doc.pages) {
+        retainedPageIds.add(page.id);
+        for (final img in page.images) {
+          retainedAssetIds.add(img.id);
+        }
+      }
+    }
+
+    collectDoc(_document);
+    collectDoc(_pendingBefore);
+    collectDoc(_lastSavedCheckpoint);
+    collectDoc(_previousSavedCheckpoint);
+    for (final entry in _history.undoEntries) {
+      collectDoc(entry.before);
+      collectDoc(entry.after);
+    }
+    for (final entry in _history.redoEntries) {
+      collectDoc(entry.before);
+      collectDoc(entry.after);
+    }
+    for (final doc in McpBridgeController.instance
+        .checkpointDocumentsForProject(_activeProjectId)) {
+      collectDoc(doc);
+    }
+    _documentAssets.pruneUnreferenced(retainedPageIds, retainedAssetIds);
   }
 
   void _finishEdit() {
+    _textCommitTimer?.cancel();
+    _textCommitTimer = null;
     if (_dragMutated) {
       _dragMutated = false;
-      _markDirty();
+      _markDirty(dirtyPageIndex: _selectedPage);
     }
     _history.finishGroup();
     _commandGroup = null;
@@ -649,6 +2550,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final newBurst = _lastTextChange == null ||
         now.difference(_lastTextChange!).inMilliseconds > 1000 ||
         _commandGroup != group;
+    final shouldRefreshUndoBtn = newBurst && _undoStack.isEmpty;
     if (newBurst) {
       _finishEdit();
       _commandGroup = group;
@@ -659,7 +2561,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     _replaceBubble(
       bubble.copyWith(caption: bubble.caption.copyWith(text: value)),
       remember: false,
+      deferCommit: true,
     );
+    _textCommitTimer?.cancel();
+    _textCommitTimer = Timer(const Duration(milliseconds: 280), () {
+      if (!mounted || !_dragMutated) return;
+      _dragMutated = false;
+      _markDirty(dirtyPageIndex: _selectedPage);
+      _inspectorUiRevision.value++;
+    });
+    if (shouldRefreshUndoBtn && mounted) {
+      _inspectorUiRevision.value++;
+    }
   }
 
   void _scheduleAutoSave([Duration delay = _autoSaveDelay]) {
@@ -677,10 +2590,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   Future<void> _flushAutoSave() async {
     _autoSaveTimer?.cancel();
+    if (_dragMutated) _finishEdit();
     if (_dirty) await _runAutoSave();
   }
 
   Future<void> _runAutoSave() async {
+    if (_dragMutated) {
+      _finishEdit();
+    }
     if (!mounted ||
         (_pages.isEmpty && !_hadPersistedPages) ||
         !_dirty ||
@@ -689,7 +2606,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       if (_dirty && (_saving || _autoSaving)) _scheduleAutoSave();
       return;
     }
-    setState(() => _autoSaving = true);
+    _autoSaving = true;
+    _saveStatusRevision.value++;
     var failed = false;
     try {
       // A compact manifest checkpoint writes captions and geometry without
@@ -697,6 +2615,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       // independently recoverable copy.
       await _persistLocalProject(
         includeManifest: true,
+        recordHistory: true,
         allowEmpty: _hadPersistedPages,
       );
     } catch (error) {
@@ -705,10 +2624,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       failed = true;
     } finally {
       if (mounted) {
-        setState(() {
-          _autoSaving = false;
-          _autoSaveFailed = failed;
-        });
+        _autoSaving = false;
+        _autoSaveFailed = failed;
+        _saveStatusRevision.value++;
         if (_dirty) {
           _scheduleAutoSave(
             failed ? _autoSaveRetryDelay : _autoSaveDelay,
@@ -762,85 +2680,111 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         if (mounted) setState(() => _processing = false);
         return;
       }
-      final project = manifest != null
-          ? await decodeProjectManifest(
-              manifest,
-              (pageId) => loadLocalProjectImage(_activeProjectId, pageId),
-              (assetId) => loadLocalProjectAsset(_activeProjectId, assetId),
-            )
-          : await decodeProject(legacyBytes!);
-      final needsMigration = supportsIncrementalProjectStorage &&
-          (manifest == null || project.schemaVersion < 3);
-      var loadedRevision = project.revision ?? 0;
-      final thumbnail = project.pages.isEmpty
-          ? null
-          : await encodeThumbnailBase64(project.pages.first.image);
-      final edits = await loadLocalProjectEdits(_activeProjectId);
-      String? editedScript;
-      var recoveredLegacyPages = 0;
-      if (edits != null) {
-        try {
-          final result = await applyProjectEdits(edits, project.pages,
+      ProjectData? decodedProject;
+      try {
+        final project = manifest != null
+            ? await decodeProjectManifest(
+                manifest,
+                (pageId) => loadLocalProjectImage(_activeProjectId, pageId),
+                (assetId) => loadLocalProjectAsset(_activeProjectId, assetId),
+              )
+            : await decodeProject(legacyBytes!);
+        decodedProject = project;
+        final needsMigration = supportsIncrementalProjectStorage &&
+            (manifest == null || project.schemaVersion < 3);
+        var loadedRevision = project.revision ?? 0;
+        final thumbnail = (needsMigration && project.pages.isNotEmpty)
+            ? await encodeThumbnailBase64(project.pages.first.image)
+            : null;
+        final edits = await loadLocalProjectEdits(_activeProjectId);
+        String? editedScript;
+        var recoveredLegacyPages = 0;
+        if (edits != null) {
+          try {
+            final result = await applyProjectEdits(
+              edits,
+              project.pages,
               fontAliases: project.fontAliases,
-              projectRevision: project.revision);
-          loadedRevision = math.max(loadedRevision, result.revision ?? 0);
-          recoveredLegacyPages = result.preservedManifestPages;
-          editedScript = result.recoveredLegacyData
-              ? buildBcsScript(project.pages)
-              : result.script;
-        } catch (_) {
-          // The full project remains usable even if an optional edit layer fails.
-        }
-      }
-      _restoredFontRefs
-        ..clear()
-        ..addAll(project.fontAssetReferences);
-      if (mounted && project.fontWarnings.isNotEmpty) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text(project.fontWarnings.join('\n'))));
+              projectRevision: project.revision,
+              loadPlacedImage: (assetId) =>
+                  loadLocalProjectAsset(_activeProjectId, assetId),
+            );
+            loadedRevision = math.max(loadedRevision, result.revision ?? 0);
+            recoveredLegacyPages = result.preservedManifestPages;
+            editedScript = result.recoveredLegacyData
+                ? buildBcsScript(project.pages)
+                : result.script;
+          } catch (_) {
+            // The full project remains usable even if an optional edit layer fails.
           }
+        }
+        _restoredFontRefs
+          ..clear()
+          ..addAll(project.fontAssetReferences);
+        if (mounted && project.fontWarnings.isNotEmpty) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text(project.fontWarnings.join('\n'))));
+            }
+          });
+        }
+        _ensureBubbleIds(project.pages);
+        if (!mounted) {
+          _disposePages(project.pages);
+          return;
+        }
+        _persistedImageKeys.clear();
+        _persistedAssetKeys.clear();
+        if (manifest != null && !needsMigration) {
+          for (final p in project.pages) {
+            _persistedImageKeys.add(_pageBytesCacheKey(p));
+            for (final img in p.placedImages) {
+              _persistedAssetKeys.add('${img.id}:${identityHashCode(img.bytes)}');
+            }
+          }
+        }
+        decodedProject = null;
+        setState(() {
+          _pages
+            ..clear()
+            ..addAll(project.pages);
+          _fontBytes
+            ..clear()
+            ..addAll(project.fonts);
+          _importedFonts
+            ..clear()
+            ..addAll(project.fonts.keys);
+          _script.text = editedScript ?? buildBcsScript(project.pages);
+          _projectThumbnailBase64 = thumbnail;
+          _thumbnailDirty = thumbnail != null;
+          _selectedPage = 0;
+          _selectedBubble = 0;
+          _selectionVisible = false;
+          _canvasSelection = _CanvasSelection.none;
+          _tailEditMode = false;
+          _processing = false;
+          _dirty = needsMigration || recoveredLegacyPages > 0;
+          _hadPersistedPages = true;
+          _editRevision = loadedRevision;
+          _structureDirty = needsMigration;
         });
-      }
-      _ensureBubbleIds(project.pages);
-      if (!mounted) {
-        _disposePages(project.pages);
-        return;
-      }
-      setState(() {
-        _pages
-          ..clear()
-          ..addAll(project.pages);
-        _fontBytes
-          ..clear()
-          ..addAll(project.fonts);
-        _importedFonts
-          ..clear()
-          ..addAll(project.fonts.keys);
-        _script.text = editedScript ?? buildBcsScript(project.pages);
-        _projectThumbnailBase64 = thumbnail;
-        _selectedPage = 0;
-        _selectedBubble = 0;
-        _selectionVisible = false;
-        _processing = false;
-        _dirty = needsMigration || recoveredLegacyPages > 0;
-        _hadPersistedPages = true;
-        _editRevision = loadedRevision;
-        _structureDirty = needsMigration;
-      });
-      _recordSavedCheckpoint(resetHistory: true);
-      unawaited(_loadSelectedPageSource());
-      // Opening a project is read-only. In particular, never rewrite the edit
-      // layer during load: doing so used to make a stale/empty overlay
-      // permanently erase recoverable manifest bubbles.
-      if (needsMigration) await _persistLocalProject(forceFull: true);
-      if (mounted && recoveredLegacyPages > 0) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          _quickFeedback(
-            '已从项目主数据恢复 $recoveredLegacyPages 页气泡；请点击保存确认恢复结果。',
-          ),
-        );
+        _document = _captureDocument(prebuiltScript: _script.text);
+        _recordSavedCheckpoint(resetHistory: true);
+        unawaited(_loadSelectedPageSource());
+        if (needsMigration) await _persistLocalProject(forceFull: true);
+        if (mounted && recoveredLegacyPages > 0) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            _quickFeedback(
+              '已从项目主数据恢复 $recoveredLegacyPages 页气泡；请点击保存确认恢复结果。',
+            ),
+          );
+        }
+      } catch (_) {
+        if (decodedProject != null) {
+          _disposePages(decodedProject.pages);
+        }
+        rethrow;
       }
     } catch (error) {
       if (!mounted) return;
@@ -858,6 +2802,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ],
         ),
       );
+    } finally {
+      if (mounted) {
+        McpBridgeController.instance.notifyWorkspaceReady(_activeProjectId);
+      }
     }
   }
 
@@ -867,29 +2815,56 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   Future<void> _persistLocalProject({
     bool forceFull = false,
     bool includeManifest = false,
+    bool recordHistory = false,
     bool allowEmpty = false,
   }) async {
+    if (_dragMutated) {
+      _finishEdit();
+    }
     if (_pages.isEmpty && !allowEmpty && !_hadPersistedPages) return;
     final snapshot = _document ?? _captureDocument();
-    final pages = snapshot.toPages();
     final revision = _editRevision;
     final structural = forceFull || _structureDirty;
-    final thumbnail = _projectThumbnailBase64;
+    final writeThumb = _thumbnailDirty && _projectThumbnailBase64 != null;
+    final thumbnail = writeThumb ? _projectThumbnailBase64 : null;
     final projectId = _activeProjectId;
     final projectName = _projectName;
+    final now = DateTime.now();
+    final shouldRecordHistory = recordHistory ||
+        structural ||
+        _lastHistorySnapshotAt == null ||
+        now.difference(_lastHistorySnapshotAt!) >= const Duration(seconds: 30);
     // Capture before awaiting: one write transaction cannot mix two revisions.
     try {
       await _saveQueue.enqueue(revision, () async {
-        if (mounted) setState(() => _saving = true);
+        if (mounted) {
+          _saving = true;
+          _saveStatusRevision.value++;
+        }
         try {
           if (supportsIncrementalProjectStorage) {
             if (structural) {
-              for (final page in pages) {
-                await saveLocalProjectImage(projectId, page.pageId, page.bytes);
-                for (final image in page.placedImages) {
-                  await saveLocalProjectAsset(projectId, image.id, image.bytes);
+              for (final page in snapshot.pages) {
+                var wroteForPage = false;
+                final pageBytes = page.bytes;
+                final pageKey = '${page.id}:${identityHashCode(pageBytes)}';
+                if (forceFull || !_persistedImageKeys.contains(pageKey)) {
+                  await saveLocalProjectImage(projectId, page.id, pageBytes);
+                  _persistedImageKeys.add(pageKey);
+                  wroteForPage = true;
                 }
-                await Future<void>.delayed(Duration.zero);
+                for (final image in page.images) {
+                  final assetBytes = image.bytes;
+                  final assetKey = '${image.id}:${identityHashCode(assetBytes)}';
+                  if (forceFull || !_persistedAssetKeys.contains(assetKey)) {
+                    await saveLocalProjectAsset(projectId, image.id, assetBytes);
+                    _persistedAssetKeys.add(assetKey);
+                    wroteForPage = true;
+                  }
+                }
+                if (wroteForPage && mounted) {
+                  await Future<void>.delayed(Duration.zero);
+                }
               }
             }
             final fontRefs = <String, String>{};
@@ -903,51 +2878,71 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 _storedFontAssets.add(assetId);
               }
             }
-            await saveLocalProjectManifest(
+            if (includeManifest || structural || forceFull) {
+              await saveLocalProjectManifest(
                 projectId,
                 projectName,
-                encodeProjectManifest(pages, snapshot.script,
-                    revision: revision,
-                    fonts: snapshot.fonts,
-                    fontAssetReferences: {..._restoredFontRefs, ...fontRefs}),
+                encodeProjectManifestFromDocument(
+                  snapshot,
+                  revision: revision,
+                  fontAssetReferences: {..._restoredFontRefs, ...fontRefs},
+                ),
                 thumbnailBase64: thumbnail,
-                revision: revision);
+                revision: revision,
+                recordHistory: shouldRecordHistory,
+                preValidated: true,
+              );
+              if (shouldRecordHistory) {
+                _lastHistorySnapshotAt = DateTime.now();
+              }
+            }
           } else {
-            await saveLocalProject(
+            final pages = snapshot.toPages();
+            try {
+              await saveLocalProject(
                 projectId,
                 projectName,
                 encodeProject(pages, snapshot.script,
                     fonts: snapshot.fonts, revision: snapshot.revision),
                 thumbnailBase64: thumbnail,
-                revision: revision);
+                revision: revision,
+              );
+            } finally {
+              _disposePages(pages);
+            }
           }
-          await saveLocalProjectEdits(projectId, projectName,
-              encodeProjectEdits(pages, snapshot.script, revision: revision),
-              thumbnailBase64: thumbnail);
+          await saveLocalProjectEdits(
+            projectId,
+            projectName,
+            encodeProjectEditsFromDocument(snapshot, revision: revision),
+            thumbnailBase64: null,
+            preValidated: true,
+          );
+          if (writeThumb) _thumbnailDirty = false;
         } finally {
-          if (mounted) setState(() => _saving = false);
+          if (mounted) {
+            _saving = false;
+            _saveStatusRevision.value++;
+          }
         }
       });
       if (mounted && revision == _editRevision) {
-        setState(() {
-          _dirty = false;
-          _autoSaveFailed = false;
-          if (structural) _structureDirty = false;
-        });
+        _dirty = false;
+        _autoSaveFailed = false;
+        if (structural) {
+          _structureDirty = false;
+          _pruneDocumentAssets();
+        }
+        _saveStatusRevision.value++;
         _recordSavedCheckpoint();
       }
     } catch (_) {
       if (mounted) {
-        setState(() {
-          _dirty = true;
-          _autoSaveFailed = true;
-        });
+        _dirty = true;
+        _autoSaveFailed = true;
+        _saveStatusRevision.value++;
       }
       rethrow;
-    } finally {
-      // The queue may replace this pending write, but its immutable pages still
-      // belong to this call and must be released after the await completes.
-      _disposePages(pages);
     }
   }
 
@@ -1039,10 +3034,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   Future<void> _refreshProjectThumbnail() async {
     if (_pages.isEmpty) {
       _projectThumbnailBase64 = null;
+      _thumbnailDirty = false;
       return;
     }
     try {
       _projectThumbnailBase64 = await encodeThumbnailBase64(_pages.first.image);
+      _thumbnailDirty = _projectThumbnailBase64 != null;
     } catch (_) {
       // Keep the previous thumbnail if re-encoding fails transiently.
     }
@@ -1095,7 +3092,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
     setState(() => _processing = false);
     pages.sort((a, b) => compareNaturalNames(a.name, b.name));
-    final orderedPages = await _confirmImageOrder(pages);
+    final List<ImagePage>? orderedPages =
+        pages.length == 1 ? pages : await _confirmImageOrder(pages);
     if (orderedPages == null || !mounted) {
       _disposePages(pages);
       return;
@@ -1104,6 +3102,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final selectedPageId = orderedPages.first.pageId;
     final replacedPages =
         replace ? List<ImagePage>.of(_pages) : const <ImagePage>[];
+    final prevFirstId = _pages.isEmpty ? null : _pages.first.pageId;
     _clearActiveSourceImage();
     _finishEdit();
     _remember(label: replace ? '替换图片' : '添加图片');
@@ -1112,6 +3111,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _pages
         ..clear()
         ..addAll(merged);
+      if (replace) _pruneMultiSelected();
       _selectedPage = _pages.indexWhere(
         (page) => page.pageId == selectedPageId,
       );
@@ -1121,15 +3121,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _selectionVisible = false;
       _processing = false;
       _hadPersistedPages = true;
-      _markDirty();
       _structureDirty = true;
       _isDemoProject = false;
+      _markDirty();
     });
     unawaited(_loadSelectedPageSource());
     _disposePagesSafely(replacedPages);
-    _script.text = buildBcsScript(_pages);
-    await _refreshProjectThumbnail();
-    await _persistLocalProject(forceFull: true);
+    if (replace || prevFirstId == null || _pages.first.pageId != prevFirstId) {
+      await _refreshProjectThumbnail();
+    }
+    await _persistLocalProject(includeManifest: true, recordHistory: true);
     if (mounted) {
       final messages = <String>[
         '${replace ? '已导入' : '已添加'} ${pages.length} 张图片，项目共 ${_pages.length} 张。',
@@ -1203,11 +3204,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _markDirty();
     });
     unawaited(_loadSelectedPageSource());
-    _script.text = buildBcsScript(_pages);
     if (safeInsertAt == 0 || _projectThumbnailBase64 == null) {
       await _refreshProjectThumbnail();
     }
-    await _persistLocalProject(forceFull: true);
+    await _persistLocalProject(includeManifest: true, recordHistory: true);
     if (mounted) {
       final startPos = safeInsertAt + 1;
       final endPos = safeInsertAt + orderedPages.length;
@@ -1256,6 +3256,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       return;
     }
     final target = _pages[index];
+    final targetPageId = target.pageId;
     var keepAnnotations = true;
     final hasAnnotations =
         target.placements.isNotEmpty || target.placedImages.isNotEmpty;
@@ -1308,11 +3309,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       }
       keepAnnotations = choice;
     }
-    if (index < 0 || index >= _pages.length) {
+    final liveIndex = _pages.indexWhere((p) => p.pageId == targetPageId);
+    if (liveIndex < 0) {
       replacement.dispose();
       return;
     }
-    final oldPage = _pages[index];
+    final oldPage = _pages[liveIndex];
     final removedBubbleIds = keepAnnotations
         ? const <String>{}
         : oldPage.placements.map((b) => b.caption.bubbleId).toSet();
@@ -1322,7 +3324,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     setState(() {
       final updated = replaceImagePageAt(
         _pages,
-        index,
+        liveIndex,
         replacement,
         keepAnnotations: keepAnnotations,
       );
@@ -1332,7 +3334,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       if (removedBubbleIds.isNotEmpty) {
         _multiSelected.removeAll(removedBubbleIds);
       }
-      _selectedPage = index.clamp(0, _pages.length - 1);
+      _selectedPage = liveIndex.clamp(0, _pages.length - 1);
       _selectedBubble = 0;
       _selectedImage = 0;
       _canvasSelection = _CanvasSelection.none;
@@ -1344,15 +3346,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     });
     _disposePagesSafely([oldPage]);
     unawaited(_loadSelectedPageSource());
-    _script.text = buildBcsScript(_pages);
-    if (index == 0) {
+    if (liveIndex == 0) {
       await _refreshProjectThumbnail();
     }
-    await _persistLocalProject(forceFull: true);
+    await _persistLocalProject(includeManifest: true, recordHistory: true);
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: LText('已替换第 ${index + 1} 张图片；可撤销'),
+          content: LText('已替换第 ${liveIndex + 1} 张图片；可撤销'),
           action: SnackBarAction(
             label: tr('撤销'),
             onPressed: _undo,
@@ -1367,6 +3368,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       return;
     }
     final target = _pages[index];
+    final targetPageId = target.pageId;
     final hasAnnotations =
         target.placements.isNotEmpty || target.placedImages.isNotEmpty;
     if (hasAnnotations) {
@@ -1392,18 +3394,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       );
       if (confirmed != true || !mounted) return;
     }
-    if (index < 0 || index >= _pages.length) return;
-    final removedPage = _pages[index];
+    final liveIndex = _pages.indexWhere((p) => p.pageId == targetPageId);
+    if (liveIndex < 0) return;
+    final removedPage = _pages[liveIndex];
     final removedBubbleIds =
         removedPage.placements.map((b) => b.caption.bubbleId).toSet();
-    final removal = removeImagePageAt(
-      _pages,
-      index,
-      selectedPage: _selectedPage,
-    );
     _clearActiveSourceImage();
     _finishEdit();
     _remember(label: '删除图片');
+    final removal = removeImagePageAt(
+      _pages,
+      liveIndex,
+      selectedPage: _selectedPage,
+    );
     setState(() {
       _pages
         ..clear()
@@ -1416,21 +3419,25 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _selectedImage = 0;
       _canvasSelection = _CanvasSelection.none;
       _selectionVisible = false;
+      _tailEditMode = false;
       _structureDirty = true;
       _markDirty();
     });
     _disposePagesSafely([removedPage]);
     unawaited(_loadSelectedPageSource());
-    _script.text = buildBcsScript(_pages);
-    if (index == 0 || _pages.isEmpty) {
+    if (liveIndex == 0 || _pages.isEmpty) {
       await _refreshProjectThumbnail();
     }
-    await _persistLocalProject(forceFull: true, allowEmpty: _hadPersistedPages);
+    await _persistLocalProject(
+      includeManifest: true,
+      recordHistory: true,
+      allowEmpty: _hadPersistedPages,
+    );
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: LText(
-            '已删除第 ${index + 1} 张图片“${removedPage.name}”，剩余 ${_pages.length} 张；可撤销',
+            '已删除第 ${liveIndex + 1} 张图片“${removedPage.name}”，剩余 ${_pages.length} 张；可撤销',
           ),
           action: SnackBarAction(
             label: tr('撤销'),
@@ -1609,7 +3616,23 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       {ScriptImportOptions options = const ScriptImportOptions(),
       String? baselineSource}) {
     final parsed = parseCaptionScript(_script.text);
-    final blocking = validateScriptForPages(parsed, _pages);
+    final blocking = [
+      ...validateScriptForPages(parsed, _pages),
+      ..._settings.aiBubblePolicy.validateBubbles(
+        [
+          for (var p = 0; p < parsed.sections.length; p++)
+            for (var b = 0; b < parsed.sections[p].captions.length; b++)
+              (
+                shape: parsed.sections[p].captions[b].layout?.shape ??
+                    BubbleShape.ellipse,
+                customStyleId:
+                    parsed.sections[p].captions[b].layout?.customBubbleStyleId,
+                label: '第 ${p + 1} 页气泡 ${b + 1}',
+              ),
+        ],
+        CustomBubbleLibrary.instance.styles,
+      ),
+    ];
     if (blocking.isNotEmpty) {
       showDialog<void>(
         context: context,
@@ -1722,9 +3745,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         ..addAll(candidates);
       _selectedBubble = 0;
       _selectionVisible = false;
+      _canvasSelection = _CanvasSelection.none;
+      _tailEditMode = false;
       _markDirty();
     });
-    _disposePages(oldPages);
+    _disposePagesSafely(oldPages);
     if (migratedLegacy) _script.text = buildBcsScript(_pages);
     if (mounted && (parsed.warnings.isNotEmpty || migratedLegacy)) {
       final messages = <String>[
@@ -1853,7 +3878,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _remember({bool currentPageOnly = false, String? label}) {
-    _pendingBefore = _captureDocument();
+    if (currentPageOnly &&
+        _document != null &&
+        !_dragMutated &&
+        _document!.pages.length == _pages.length) {
+      _pendingBefore = _document!.withSelection(
+        selectedPage: _selectedPage,
+        selectedBubble: _selectedBubble,
+      );
+    } else {
+      _pendingBefore = _captureDocument(
+        dirtyPageIndex: currentPageOnly ? _selectedPage : null,
+      );
+    }
     if (label != null) _commandLabel = label;
   }
 
@@ -1863,6 +3900,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final document = _history.undo();
     if (document == null) return;
     _restoreDocument(document);
+    McpBridgeController.instance.notifyHistoryChanged();
     ScaffoldMessenger.of(context).showSnackBar(_quickFeedback('已撤销：$label'));
   }
 
@@ -1872,6 +3910,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final document = _history.redo();
     if (document == null) return;
     _restoreDocument(document);
+    McpBridgeController.instance.notifyHistoryChanged();
     ScaffoldMessenger.of(context).showSnackBar(_quickFeedback('已重做：$label'));
   }
 
@@ -1880,12 +3919,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     _finishEdit();
     if (record) _remember(label: label);
     final oldPages = List<ImagePage>.of(_pages);
-    _clearActiveSourceImage();
+    final oldFirstKey =
+        oldPages.isEmpty ? null : _pageBytesCacheKey(oldPages.first);
+    final oldSelectedKey =
+        _page == null ? null : _pageBytesCacheKey(_page!);
     _restoringDocument = !record;
     setState(() {
       _pages
         ..clear()
         ..addAll(document.toPages());
+      _pruneMultiSelected();
       _fontBytes
         ..clear()
         ..addAll(document.fonts);
@@ -1900,16 +3943,31 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           : document.selectedBubble.clamp(0, _page!.placements.length - 1);
       _selectionVisible = false;
       _canvasSelection = _CanvasSelection.none;
-      _structureDirty = true;
+      final hasUnpersistedAsset = _pages.any((p) =>
+          !_persistedImageKeys.contains(_pageBytesCacheKey(p)) ||
+          p.placedImages.any((img) => !_persistedAssetKeys
+              .contains('${img.id}:${identityHashCode(img.bytes)}')));
+      if (hasUnpersistedAsset) {
+        _structureDirty = true;
+      }
       _markDirty();
     });
     _restoringDocument = false;
+    final newFirstKey =
+        _pages.isEmpty ? null : _pageBytesCacheKey(_pages.first);
+    final newSelectedKey =
+        _page == null ? null : _pageBytesCacheKey(_page!);
+    if (newSelectedKey != oldSelectedKey) {
+      _clearActiveSourceImage();
+      unawaited(_loadSelectedPageSource());
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _commandFocus.requestFocus();
     });
     _disposePagesSafely(oldPages);
-    unawaited(_refreshProjectThumbnail());
-    unawaited(_loadSelectedPageSource());
+    if (newFirstKey != oldFirstKey) {
+      unawaited(_refreshProjectThumbnail());
+    }
   }
 
   ProjectDocument? get _rollbackCheckpoint =>
@@ -1955,7 +4013,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       : '修改对象属性';
     }
     if (remember) _remember(currentPageOnly: true);
-    setState(() {
+    var tailExited = false;
+    void applyMutation() {
       page.placements[_selectedBubble] = bubble;
       page.captions[_selectedBubble] = bubble.caption;
       if (bubble.styleId != null &&
@@ -1973,22 +4032,62 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         }
       }
       page.approved = false;
-      if (deferCommit) {
-        _dragMutated = true;
-        _dirty = true;
-        _autoSaveFailed = false;
-        _saveError = null;
-      } else {
-        _markDirty();
+      if (_tailEditMode && !_bubbleHasVisibleTail(bubble)) {
+        _tailEditMode = false;
+        tailExited = true;
       }
+    }
+
+    if (deferCommit) {
+      // Zero root setState() and zero full-inspector rebuild during continuous
+      // slider drag / rapid typing: repaint only the active canvas layer!
+      final wasDirty = _dirty;
+      final hadSaveFailure = _autoSaveFailed || _saveError != null;
+      final textLayoutChanged = previous.caption.text != bubble.caption.text ||
+          previous.width != bubble.width ||
+          previous.height != bubble.height ||
+          previous.fontSize != bubble.fontSize ||
+          previous.lineHeight != bubble.lineHeight ||
+          previous.letterSpacing != bubble.letterSpacing ||
+          previous.textSizeMode != bubble.textSizeMode ||
+          previous.textStrokeWidth != bubble.textStrokeWidth ||
+          previous.textAlign != bubble.textAlign ||
+          previous.fontFamily != bubble.fontFamily ||
+          previous.fontAssetId != bubble.fontAssetId ||
+          previous.shape != bubble.shape ||
+          previous.customBubbleStyleId != bubble.customBubbleStyleId;
+      applyMutation();
+      _dragMutated = true;
+      _dirty = true;
+      _autoSaveFailed = false;
+      _saveError = null;
+      _canvasRevision.value++;
+      if (textLayoutChanged) _textLayoutRevision.value++;
+      if (!wasDirty || hadSaveFailure) _saveStatusRevision.value++;
+      if (tailExited && mounted) {
+        _inspectorUiRevision.value++;
+        setState(() {});
+      }
+      return;
+    }
+
+    setState(() {
+      applyMutation();
+      _markDirty(
+        dirtyPageIndex: bubble.styleId != null ? null : _selectedPage,
+      );
     });
-    _canvasRevision.value++;
+    _inspectorUiRevision.value++;
   }
 
   void _replaceBubbleDuringDrag(BubblePlacement bubble) {
     final page = _page;
     if (page == null || page.placements.isEmpty) return;
     final previous = page.placements[_selectedBubble];
+    final wasDirty = _dirty;
+    final hadSaveFailure = _autoSaveFailed || _saveError != null;
+    final sizeChanged =
+        previous.width != bubble.width || previous.height != bubble.height;
     page.placements[_selectedBubble] = bubble;
     page.captions[_selectedBubble] = bubble.caption;
     final scaleX = previous.width == 0 ? 1 : bubble.width / previous.width;
@@ -2009,6 +4108,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     _autoSaveFailed = false;
     _saveError = null;
     _canvasRevision.value++;
+    if (sizeChanged) _textLayoutRevision.value++;
+    if (!wasDirty || hadSaveFailure) _saveStatusRevision.value++;
   }
 
   Future<void> _applySelectedStyleToAll(BubblePlacement source) async {
@@ -2043,6 +4144,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _BubbleStyleProperty.textStrokeColor: '文字描边颜色',
       _BubbleStyleProperty.shape: '气泡样式',
       _BubbleStyleProperty.tailDirection: '尾部方向',
+      _BubbleStyleProperty.tailStyle: '尾巴样式',
+      _BubbleStyleProperty.tailLength: '尾巴长度',
       _BubbleStyleProperty.fillOpacity: '白底透明度',
     };
     final confirmed = await showDialog<bool>(
@@ -2288,6 +4391,51 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             target.textSizeMode == TextSizeMode.fit) {
           nextFontSize = visibleFontSize(target);
         }
+        final applyTailDir =
+            selected.contains(_BubbleStyleProperty.tailDirection);
+        final applyTailLen =
+            selected.contains(_BubbleStyleProperty.tailLength);
+        double? nextTailTipX = target.tailTipOffsetX;
+        double? nextTailTipY = target.tailTipOffsetY;
+        double? nextTailBaseAngle = target.tailBaseAngle;
+        if (applyTailDir) {
+          nextTailTipX = null;
+          nextTailTipY = null;
+          nextTailBaseAngle = null;
+        } else if (applyTailLen && target.hasCustomTailTip) {
+          final rect = Rect.fromLTWH(
+            target.x,
+            target.y,
+            target.width,
+            target.height,
+          );
+          final ctrl = bubbleTailControlGeometry(rect, target);
+          final shortest = math.max(1.0, rect.shortestSide);
+          final nominalReach = math.max(18.0, shortest * 0.25);
+          final vec = ctrl.tip - ctrl.baseEdgePoint;
+          var dir = vec.distance > 4.0
+              ? vec / vec.distance
+              : ctrl.outwardNormal;
+          if (dir.dx * ctrl.outwardNormal.dx +
+                  dir.dy * ctrl.outwardNormal.dy <
+              -0.15) {
+            dir = ctrl.outwardNormal;
+          }
+          final scaledTip =
+              ctrl.baseEdgePoint + dir * (nominalReach * source.tailLength);
+          nextTailTipX =
+              ((scaledTip.dx - rect.center.dx) / math.max(1.0, rect.width))
+                  .clamp(
+            -TextStyleLimits.maxTailTipOffset,
+            TextStyleLimits.maxTailTipOffset,
+          );
+          nextTailTipY =
+              ((scaledTip.dy - rect.center.dy) / math.max(1.0, rect.height))
+                  .clamp(
+            -TextStyleLimits.maxTailTipOffset,
+            TextStyleLimits.maxTailTipOffset,
+          );
+        }
         final next = target.copyWith(
           fontFamily: selected.contains(_BubbleStyleProperty.fontFamily)
               ? source.fontFamily
@@ -2311,8 +4459,27 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           shape: selected.contains(_BubbleStyleProperty.shape)
               ? source.shape
               : null,
-          tailDirection: selected.contains(_BubbleStyleProperty.tailDirection)
-              ? source.tailDirection
+          customBubbleStyleId: selected.contains(_BubbleStyleProperty.shape)
+              ? source.customBubbleStyleId
+              : target.customBubbleStyleId,
+          tailDirection: applyTailDir ? source.tailDirection : null,
+          tailStyle: selected.contains(_BubbleStyleProperty.tailStyle)
+              ? source.tailStyle
+              : null,
+          customTailStyleId: selected.contains(_BubbleStyleProperty.tailStyle)
+              ? source.customTailStyleId
+              : target.customTailStyleId,
+          tailLength: applyTailLen ? source.tailLength : null,
+          tailTipOffsetX: nextTailTipX,
+          tailTipOffsetY: nextTailTipY,
+          tailBaseAngle: nextTailBaseAngle,
+          tailBend: selected.contains(_BubbleStyleProperty.tailStyle) ||
+                  applyTailLen
+              ? source.tailBend
+              : null,
+          tailWidth: selected.contains(_BubbleStyleProperty.tailStyle) ||
+                  applyTailLen
+              ? source.tailWidth
               : null,
           textSizeMode: applyMode ? selectedTextSizeMode : null,
           letterSpacing: selected.contains(_BubbleStyleProperty.letterSpacing)
@@ -2341,7 +4508,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             target.lineHeight == next.lineHeight &&
             target.strokeWidth == next.strokeWidth &&
             target.shape == next.shape &&
+            target.customBubbleStyleId == next.customBubbleStyleId &&
             target.tailDirection == next.tailDirection &&
+            target.tailStyle == next.tailStyle &&
+            target.customTailStyleId == next.customTailStyleId &&
+            target.tailLength == next.tailLength &&
+            target.tailTipOffsetX == next.tailTipOffsetX &&
+            target.tailTipOffsetY == next.tailTipOffsetY &&
+            target.tailBaseAngle == next.tailBaseAngle &&
+            target.tailBend == next.tailBend &&
+            target.tailWidth == next.tailWidth &&
             target.textSizeMode == next.textSizeMode &&
             target.letterSpacing == next.letterSpacing &&
             target.textAlign == next.textAlign &&
@@ -2365,7 +4541,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       change.page.placements[change.index] = change.bubble;
       change.page.approved = false;
     }
-    setState(_markDirty);
+    setState(() {
+      if (_tailEditMode && !_bubbleHasVisibleTail(_bubble)) {
+        _tailEditMode = false;
+      }
+      _markDirty();
+    });
     ScaffoldMessenger.of(context).showSnackBar(
       _quickFeedback(trArgs('已将 {properties} 项属性应用到 {objects} 个对象', {
         'properties': selected.length,
@@ -2403,7 +4584,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       child: const Text('应用'))
                 ]));
     if (selected != null && mounted) {
-      _replaceBubble(bubble.copyWith(textStrokeColorValue: selected.value),
+      final current = _bubble;
+      if (current == null ||
+          current.caption.bubbleId != bubble.caption.bubbleId) {
+        return;
+      }
+      _replaceBubble(current.copyWith(textStrokeColorValue: selected.value),
           remember: true);
     }
   }
@@ -2427,10 +4613,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           styleId: styleId);
 
   Widget _textMetricsLabel(BubblePlacement bubble) {
-    final result = const TextLayoutService().layout(bubble);
+    final result = const TextLayoutService().measureMetrics(bubble);
     final effective = result.effectiveFontSize;
     final overflow = result.overflow;
-    result.dispose();
     final automatic = bubble.textSizeMode == TextSizeMode.fit;
     return Text(
         overflow
@@ -2528,8 +4713,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             label: const Text('保存关联样式')),
         if (bubble.styleId != null)
           TextButton(
-              onPressed: () => _replaceBubble(bubble.copyWith(styleId: null),
-                  remember: true),
+              onPressed: () {
+                final current = _bubble;
+                if (current != null) {
+                  _replaceBubble(current.copyWith(styleId: null),
+                      remember: true);
+                }
+              },
               child: const Text('解除关联')),
       ]),
       if (styles.isNotEmpty)
@@ -2540,8 +4730,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 .map((id) => DropdownMenuItem(value: id, child: Text(id)))
                 .toList(),
             onChanged: (id) {
-              if (id != null) {
-                _replaceBubble(_copyTextStyle(bubble, styles[id]!, id),
+              final current = _bubble;
+              if (id != null && current != null && styles.containsKey(id)) {
+                _replaceBubble(_copyTextStyle(current, styles[id]!, id),
                     remember: true);
               }
             }),
@@ -2553,31 +4744,52 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         context: context,
         isScrollControlled: true,
         useSafeArea: true,
-        builder: (c) => ValueListenableBuilder<int>(
+        builder: (sheetContext) => ValueListenableBuilder<int>(
             valueListenable: _canvasRevision,
-            builder: (context, _, child) => _chapterTextDock()));
+            builder: (context, _, child) => _chapterTextDock(
+                  inModal: true,
+                  onClose: () => Navigator.pop(sheetContext),
+                )));
   }
 
-  Widget _chapterTextDock() {
-    if (!_showChapterText) return const SizedBox.shrink();
+  Widget _chapterTextDock({
+    bool inModal = false,
+    VoidCallback? onClose,
+  }) {
+    if (!inModal && !_showChapterText) return const SizedBox.shrink();
     final items = [
       for (var p = 0; p < _pages.length; p++)
         for (var b = 0; b < _pages[p].placements.length; b++) (p, b)
     ];
-    return SizedBox(
-        height: 220,
+    return StatefulBuilder(
+      builder: (context, setDockState) => SizedBox(
+        height: inModal ? 320 : 220,
         child: Material(
             color: AppColors.panel,
             child: Column(children: [
               Row(children: [
                 const SizedBox(width: 12),
-                Text('章节文字 · ${_multiSelected.length} 个已选对象'),
-                const Spacer(),
+                Expanded(
+                  child: Text(
+                    '章节文字 · ${_multiSelected.length} 个已选对象',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
                 TextButton(
-                    onPressed: _showScriptEditor,
+                    onPressed: () {
+                      onClose?.call();
+                      _showScriptEditor();
+                    },
                     child: const Text('当前 BCS / 导入草稿')),
                 IconButton(
-                    onPressed: () => setState(() => _showChapterText = false),
+                    onPressed: () {
+                      if (onClose != null) {
+                        onClose();
+                      } else {
+                        setState(() => _showChapterText = false);
+                      }
+                    },
                     icon: const Icon(Icons.close))
               ]),
               Expanded(
@@ -2592,15 +4804,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                             controlAffinity: ListTileControlAffinity.leading,
                             value: _multiSelected
                                 .contains(bubble.caption.bubbleId),
-                            onChanged: (value) => setState(() {
-                                  if (value == true) {
-                                    _multiSelected.add(bubble.caption.bubbleId);
-                                  } else {
-                                    _multiSelected
-                                        .remove(bubble.caption.bubbleId);
-                                  }
-                                  _canvasRevision.value++;
-                                }),
+                            onChanged: (value) {
+                              setDockState(() {
+                                if (value == true) {
+                                  _multiSelected.add(bubble.caption.bubbleId);
+                                } else {
+                                  _multiSelected
+                                      .remove(bubble.caption.bubbleId);
+                                }
+                              });
+                            },
                             title: Text(
                                 '${pageIndex + 1} · ${bubble.caption.text}',
                                 maxLines: 1,
@@ -2616,9 +4829,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                     _selectionVisible = true;
                                     _inspectorVisible = true;
                                   });
+                                  onClose?.call();
                                 }));
                       })),
-            ])));
+            ])),
+      ),
+    );
   }
 
   void _duplicateSelection() {
@@ -2683,6 +4899,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _selectedBubble = page.placements.length - 1;
       _canvasSelection = _CanvasSelection.bubble;
       _selectionVisible = true;
+      _tailEditMode = false;
       _showRendered = true;
       _inspectorVisible = true;
       page.approved = false;
@@ -2882,7 +5099,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           createdAt: now,
         ),
     ];
-    setState(() => _stickers = [...additions, ..._stickers]);
+    _stickers = [...additions, ..._stickers];
     await saveStickerLibrary(_stickers);
   }
 
@@ -2928,12 +5145,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
             Future<void> useAsset(StickerAsset asset, bool insideBubble) async {
               final used = asset.copyWith(lastUsedAt: DateTime.now().toUtc());
-              setState(() {
-                _stickers = [
-                  for (final item in _stickers)
-                    item.id == asset.id ? used : item,
-                ];
-              });
+              _stickers = [
+                for (final item in _stickers)
+                  item.id == asset.id ? used : item,
+              ];
               await persist();
               if (!dialogContext.mounted || !mounted) return;
               Navigator.pop(dialogContext);
@@ -3102,17 +5317,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                                     ? '取消收藏'
                                                     : '收藏'),
                                                 onPressed: () async {
-                                                  setState(() {
-                                                    _stickers = [
-                                                      for (final item
-                                                          in _stickers)
-                                                        item.id == asset.id
-                                                            ? item.copyWith(
-                                                                favorite: !item
-                                                                    .favorite)
-                                                            : item,
-                                                    ];
-                                                  });
+                                                  _stickers = [
+                                                    for (final item
+                                                        in _stickers)
+                                                      item.id == asset.id
+                                                          ? item.copyWith(
+                                                              favorite: !item
+                                                                  .favorite)
+                                                          : item,
+                                                  ];
                                                   await persist();
                                                   if (dialogContext.mounted) {
                                                     setDialogState(() {});
@@ -3128,6 +5341,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                                 ),
                                               ),
                                               PopupMenuButton<String>(
+                                                position:
+                                                    PopupMenuPosition.under,
+                                                offset: const Offset(0, 4),
                                                 tooltip: tr('更多操作'),
                                                 onSelected: (value) async {
                                                   if (value == 'bubble') {
@@ -3143,16 +5359,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                                     );
                                                     if (name != null &&
                                                         name.isNotEmpty) {
-                                                      setState(() {
-                                                        _stickers = [
-                                                          for (final item
-                                                              in _stickers)
-                                                            item.id == asset.id
-                                                                ? item.copyWith(
-                                                                    name: name)
-                                                                : item,
-                                                        ];
-                                                      });
+                                                      _stickers = [
+                                                        for (final item
+                                                            in _stickers)
+                                                          item.id == asset.id
+                                                              ? item.copyWith(
+                                                                  name: name)
+                                                              : item,
+                                                      ];
                                                     }
                                                   } else if (value ==
                                                       'category') {
@@ -3165,29 +5379,25 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                                     );
                                                     if (value != null &&
                                                         value.isNotEmpty) {
-                                                      setState(() {
-                                                        _stickers = [
-                                                          for (final item
-                                                              in _stickers)
-                                                            item.id == asset.id
-                                                                ? item.copyWith(
-                                                                    category:
-                                                                        value)
-                                                                : item,
-                                                        ];
-                                                      });
-                                                    }
-                                                  } else if (value ==
-                                                      'delete') {
-                                                    setState(() {
                                                       _stickers = [
                                                         for (final item
                                                             in _stickers)
-                                                          if (item.id !=
-                                                              asset.id)
-                                                            item,
+                                                          item.id == asset.id
+                                                              ? item.copyWith(
+                                                                  category:
+                                                                      value)
+                                                              : item,
                                                       ];
-                                                    });
+                                                    }
+                                                  } else if (value ==
+                                                      'delete') {
+                                                    _stickers = [
+                                                      for (final item
+                                                          in _stickers)
+                                                        if (item.id !=
+                                                            asset.id)
+                                                          item,
+                                                    ];
                                                   }
                                                   await persist();
                                                   if (dialogContext.mounted) {
@@ -3262,24 +5472,32 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _finishEdit();
       _remember(currentPageOnly: true);
     }
+    if (deferCommit) {
+      final wasDirty = _dirty;
+      final hadSaveFailure = _autoSaveFailed || _saveError != null;
+      page.placedImages[_selectedImage] = image;
+      page.approved = false;
+      _dragMutated = true;
+      _dirty = true;
+      _autoSaveFailed = false;
+      _saveError = null;
+      _canvasRevision.value++;
+      if (!wasDirty || hadSaveFailure) _saveStatusRevision.value++;
+      return;
+    }
     setState(() {
       page.placedImages[_selectedImage] = image;
       page.approved = false;
-      if (deferCommit) {
-        _dragMutated = true;
-        _dirty = true;
-        _autoSaveFailed = false;
-        _saveError = null;
-      } else {
-        _markDirty();
-      }
+      _markDirty(dirtyPageIndex: _selectedPage);
     });
-    _canvasRevision.value++;
+    _inspectorUiRevision.value++;
   }
 
   void _replacePlacedImageDuringDrag(PlacedImage image) {
     final page = _page;
     if (page == null || page.placedImages.isEmpty) return;
+    final wasDirty = _dirty;
+    final hadSaveFailure = _autoSaveFailed || _saveError != null;
     page.placedImages[_selectedImage] = image;
     page.approved = false;
     _dragMutated = true;
@@ -3287,6 +5505,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     _autoSaveFailed = false;
     _saveError = null;
     _canvasRevision.value++;
+    if (!wasDirty || hadSaveFailure) _saveStatusRevision.value++;
   }
 
   void _deletePlacedImage() {
@@ -3327,6 +5546,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _duplicateBubble() {
+    _finishEdit();
     final page = _page;
     final source = _bubble;
     if (page == null || source == null) return;
@@ -3360,10 +5580,131 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _selectedBubble = page.placements.length - 1;
       _selectionVisible = true;
       _canvasSelection = _CanvasSelection.bubble;
+      _tailEditMode = false;
       _inspectorVisible = true;
       page.approved = false;
       _markDirty();
     });
+  }
+
+  bool _bubbleHasVisibleTail(BubblePlacement? bubble) {
+    if (bubble == null || bubble.shape == BubbleShape.plainText) return false;
+    final customStyle = bubble.shape == BubbleShape.custom
+        ? CustomBubbleLibrary.instance.styleFor(bubble.customBubbleStyleId)
+        : null;
+    return effectiveTailStyle(
+          bubble.shape,
+          bubble.tailStyle,
+          customStyle: customStyle,
+        ) !=
+        TailStyle.none;
+  }
+
+  bool get _isTailEditActive =>
+      _tailEditMode &&
+      _showRendered &&
+      _selectionVisible &&
+      _canvasSelection == _CanvasSelection.bubble &&
+      _bubbleHasVisibleTail(_bubble);
+
+  void _setTailEditMode(bool enabled) {
+    final next = enabled &&
+        _showRendered &&
+        _selectionVisible &&
+        _canvasSelection == _CanvasSelection.bubble &&
+        _bubbleHasVisibleTail(_bubble);
+    if (_tailEditMode == next) return;
+    if (next && _isTextInputFocused()) {
+      _commandFocus.requestFocus();
+    }
+    setState(() {
+      _tailEditMode = next;
+      if (next) _secTailOpen = true;
+      _dragMode = null;
+      _hoverMode = null;
+    });
+    _canvasCursor.value = SystemMouseCursors.basic;
+    _canvasRevision.value++;
+    _inspectorUiRevision.value++;
+  }
+
+  Widget _tailEditModeToolbarChip({
+    bool compact = false,
+    bool iconOnly = false,
+  }) {
+    final active = _isTailEditActive;
+    const sky = Color(0xff0284c7);
+    final tip = tr(
+      active
+          ? '当前处于画布调尾巴模式（框体已锁定防误触），点击切回调框模式或按 Esc 退出'
+          : '进入画布调尾巴模式（仅显示尾巴控制点，避免与缩放框误触）',
+    );
+    if (iconOnly) {
+      return IconButton(
+        key: const ValueKey('canvas-toggle-tail-edit-mode'),
+        tooltip: tip,
+        padding: EdgeInsets.zero,
+        constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+        style: IconButton.styleFrom(
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          backgroundColor: active ? sky : const Color(0xfff0f9ff),
+          foregroundColor: active ? Colors.white : sky,
+        ),
+        onPressed: () => _setTailEditMode(!active),
+        icon: Icon(
+          active ? Icons.check_circle_outline : Icons.near_me_outlined,
+          size: 17,
+        ),
+      );
+    }
+    return Padding(
+      padding: EdgeInsets.only(right: compact ? 2 : 6),
+      child: Tooltip(
+        message: tip,
+        child: Material(
+          key: const ValueKey('canvas-toggle-tail-edit-mode'),
+          color: active ? sky : const Color(0xfff0f9ff),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: BorderSide(
+              color: active ? sky : const Color(0xff7dd3fc),
+              width: active ? 1.4 : 1.1,
+            ),
+          ),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(16),
+            onTap: () => _setTailEditMode(!active),
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 8 : 10,
+                vertical: compact ? 4 : 5,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    active ? Icons.check_circle_outline : Icons.near_me_outlined,
+                    size: 14,
+                    color: active ? Colors.white : sky,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    active
+                        ? (compact ? '完成调尾' : '调尾巴中 · 切回调框')
+                        : '调尾巴',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w800,
+                      color: active ? Colors.white : const Color(0xff0369a1),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   void _deleteBubble() {
@@ -3375,6 +5716,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     setState(() {
       page.placements.removeAt(_selectedBubble);
       page.captions.removeAt(_selectedBubble);
+      _multiSelected.remove(removedBubbleId);
       page.placedImages = [
         for (final image in page.placedImages)
           image.bubbleId == removedBubbleId
@@ -3385,6 +5727,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ? 0
           : _selectedBubble.clamp(0, page.placements.length - 1);
       _selectionVisible = false;
+      _tailEditMode = false;
       _canvasSelection = _CanvasSelection.none;
       page.approved = false;
       _markDirty();
@@ -3414,12 +5757,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   void _selectPage(int index) {
     _finishEdit();
+    _canvasTransformController.value = Matrix4.identity();
     setState(() {
       _selectedPage = index;
       _selectedBubble = 0;
       _selectedImage = 0;
       _canvasSelection = _CanvasSelection.none;
       _selectionVisible = false;
+      _tailEditMode = false;
       // Keep project undo/redo history while navigating pages.
     });
     unawaited(_loadSelectedPageSource());
@@ -3427,6 +5772,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   Future<void> _exportAll({List<int>? retryIndexes}) async {
     if (_pages.isEmpty || _exporting) return;
+    _finishEdit();
     final selectedIndexes = retryIndexes ?? await _chooseExportPages();
     if (selectedIndexes == null || selectedIndexes.isEmpty || !mounted) return;
     if (!await _confirmLargeExport(selectedIndexes) || !mounted) return;
@@ -3498,6 +5844,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _cancelExport = false;
       _exportDone = 0;
       _exportTotal = selectedIndexes.length;
+      final exportGen = ++_exportGeneration;
       setState(() => _exporting = true);
       dialogVisible = true;
       unawaited(showDialog<void>(
@@ -3575,9 +5922,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       if (dialogVisible && progressContext?.mounted == true) {
         Navigator.pop(progressContext!);
       }
+      List<int>? retryToRun;
       if (mounted) {
-        setState(() => _exporting = false);
-        await showDialog<void>(
+        if (exportGen == _exportGeneration) {
+          setState(() => _exporting = false);
+        }
+        retryToRun = await showDialog<List<int>?>(
             context: context,
             builder: (c) => AlertDialog(
                     title: Text(_cancelExport
@@ -3601,14 +5951,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                         TextButton(
                             onPressed: () {
                               final retry = List<int>.of(_failedExportIndexes);
-                              Navigator.pop(c);
-                              _exportAll(retryIndexes: retry);
+                              Navigator.pop(c, retry);
                             },
                             child: const Text('重试失败图片')),
                       FilledButton(
                           onPressed: () => Navigator.pop(c),
                           child: const Text('关闭'))
                     ]));
+      }
+      if (retryToRun != null && retryToRun.isNotEmpty && mounted) {
+        unawaited(_exportAll(retryIndexes: retryToRun));
       }
     } catch (error) {
       if (mounted) {
@@ -3620,7 +5972,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       }
     } finally {
       _disposePages(pages);
-      if (mounted) setState(() => _exporting = false);
+      if (mounted && _exporting) setState(() => _exporting = false);
     }
   }
 
@@ -3735,7 +6087,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             height: math.min(520, MediaQuery.sizeOf(context).height * .68),
             child: Column(
               children: [
-                Row(
+                Wrap(
+                  spacing: 4,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     TextButton(
                       onPressed: () => setDialogState(() {
@@ -3757,7 +6112,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       }),
                       child: LText('仅当前图片'),
                     ),
-                    const Spacer(),
                     LText('已选 ${selected.length} / ${_pages.length}'),
                   ],
                 ),
@@ -3871,6 +6225,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     try {
       await _persistLocalProject(
         includeManifest: true,
+        recordHistory: true,
         allowEmpty: _hadPersistedPages,
       );
       await _saveQueue.flush();
@@ -3950,7 +6305,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _restoredFontRefs.addAll(project.fontAssetReferences);
       _restoreDocument(document, record: true);
       _disposePages(project.pages);
-      await _persistLocalProject(forceFull: true);
+      await _persistLocalProject(includeManifest: true, recordHistory: true);
       if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(_quickFeedback('已恢复该保存版本；可撤销'));
@@ -3965,6 +6320,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   Future<void> _exportProjectCopy() async {
     if (_pages.isEmpty) return;
+    _finishEdit();
     final snapshot = _document ?? _captureDocument();
     final pages = snapshot.toPages();
     try {
@@ -4022,7 +6378,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _storedFontAssets.clear();
       _fontStorageReferences.clear();
       _restoredFontRefs.clear();
-      _clearActiveSourceImage();
+      _persistedImageKeys.clear();
+      _persistedAssetKeys.clear();
+      _multiSelected.clear();
+      _lastHistorySnapshotAt = null;
+      CustomBubbleLibrary.instance.clearEmbeddedStyles();
+      CustomTailLibrary.instance.clearEmbedded();
+      _clearActiveSourceImage(clearCache: true);
       setState(() {
         _activeProjectId = newProject.id;
         _projectName = newProject.name;
@@ -4038,19 +6400,26 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ..addAll(project.pages);
         _script.text = buildBcsScript(project.pages);
         _projectThumbnailBase64 = thumbnail;
+        _thumbnailDirty = thumbnail != null;
         _selectedPage = 0;
         _selectedBubble = 0;
         _selectionVisible = false;
-        _markDirty();
+        _tailEditMode = false;
+        _hadPersistedPages = _pages.isNotEmpty;
         _structureDirty = true;
         _isDemoProject = false;
         _processing = false;
+        _markDirty();
         _history.clear();
       });
       unawaited(_loadSelectedPageSource());
       _disposePagesSafely(replacedPages);
       decodedProject = null;
-      await _persistLocalProject(forceFull: true);
+      await _persistLocalProject(
+        forceFull: true,
+        includeManifest: true,
+        recordHistory: true,
+      );
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
@@ -4168,16 +6537,46 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       if (!_autoArrange(
           options: ScriptImportOptions(
               text: applyText, style: applyStyle, geometry: applyGeometry),
-          baselineSource: baselineScript)) return;
+          baselineSource: baselineScript)) {
+        _script.text = baselineScript;
+        _finishEdit();
+        return;
+      }
       try {
-        // Applying a subtitle script is an explicit project milestone. Save a
-        // fresh manifest as well as the lightweight edit layer before showing
-        // success, so a normal app close cannot leave the next launch with
-        // only the older empty manifest.
         setState(() => _processing = true);
         await _resolveDocumentFonts();
-        if (mounted) setState(() => _processing = false);
-        if (mounted) setState(_markDirty);
+        final customIds = <String>{
+          for (final p in _pages)
+            for (final b in p.placements)
+              if (b.customBubbleStyleId?.isNotEmpty == true)
+                b.customBubbleStyleId!,
+        };
+        if (customIds.isNotEmpty) {
+          await CustomBubbleLibrary.instance.ensureDecodedIds(customIds);
+        }
+        final customTailIds = <String>{
+          for (final p in _pages)
+            for (final b in p.placements) ...[
+              if (b.customTailStyleId?.isNotEmpty == true)
+                b.customTailStyleId!,
+              if (b.shape == BubbleShape.custom &&
+                  b.customBubbleStyleId?.isNotEmpty == true)
+                if (CustomBubbleLibrary.instance
+                        .styleFor(b.customBubbleStyleId)
+                        ?.defaultCustomTailStyleId
+                    case final tid?)
+                  if (tid.isNotEmpty) tid,
+            ],
+        };
+        if (customTailIds.isNotEmpty) {
+          await CustomTailLibrary.instance.ensureDecodedIds(customTailIds);
+        }
+        if (mounted) {
+          setState(() {
+            _processing = false;
+            _markDirty();
+          });
+        }
         _finishEdit();
         await _persistLocalProject(includeManifest: true);
         if (mounted) {
@@ -4197,6 +6596,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             SnackBar(content: LText('字幕已应用，但本地保存失败：$error')),
           );
         }
+      } finally {
+        if (mounted && _processing) setState(() => _processing = false);
       }
     } finally {
       // Controller ownership ends when the route transition completes.
@@ -4433,8 +6834,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ),
         )
         .join('\n');
+    final policySection = _settings.aiBubblePolicy
+        .buildPromptSection(CustomBubbleLibrary.instance.styles);
+    final policyBlock = policySection.isEmpty ? '' : '$policySection\n\n';
     return '# ${tr('当前项目的精确输入', languageCode: language)}\n\n'
         '${tr('下面的数据由软件直接生成。图片顺序和尺寸是强制约束，不允许 AI 修改或重新排序。', languageCode: language)}\n\n'
+        '$policyBlock'
         '## ${tr('图片顺序与原图尺寸', languageCode: language)}\n\n$images\n\n'
         '## ${tr('当前项目完整模板', languageCode: language)}\n\n'
         '```text\n${buildBcsScript(_pages)}\n```\n\n'
@@ -4452,55 +6857,83 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     };
     final exactGuide = await rootBundle.loadString(guideAsset);
     if (!mounted) return;
-    final prompt = '$exactGuide\n\n---\n\n${_currentProjectContext()}';
     showDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: LText('完整 AI 字幕脚本生成指南'),
-        content: workspaceDialogContent(
-          context,
-          maxWidth: 760,
-          maxHeight: 520,
-          child: SingleChildScrollView(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+      builder: (context) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          final prompt = '$exactGuide\n\n---\n\n${_currentProjectContext()}';
+          final installedCustom = CustomBubbleLibrary.instance.styles;
+          final allowedCount = _settings.aiBubblePolicy
+                  .resolvedAllowedBuiltins()
+                  .length +
+              _settings.aiBubblePolicy
+                  .resolvedAllowedCustomStyles(installedCustom)
+                  .length;
+          return AlertDialog(
+            title: Row(
               children: [
-                LText(
-                  '以下内容使用当前界面的 AI 指南语言，并在末尾附加当前项目的真实顺序、原图尺寸和完整模板。',
-                  style: TextStyle(
-                    color: AppColors.pink,
-                    fontWeight: FontWeight.w700,
-                    height: 1.45,
-                  ),
-                ),
-                const SizedBox(height: 14),
-                SelectableText(
-                  prompt,
-                  style: const TextStyle(fontFamily: 'monospace', height: 1.5),
-                  contextMenuBuilder: buildAppTextContextMenu,
+                Expanded(child: LText('完整 AI 字幕脚本生成指南')),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final updated =
+                        await showAiBubblePolicyDialog(dialogContext, _settings);
+                    if (updated != null && mounted) {
+                      setState(() => _settings = updated);
+                      setDialogState(() {});
+                    }
+                  },
+                  icon: const Icon(Icons.checklist_rtl, size: 16),
+                  label: Text('AI 可选气泡 ($allowedCount)'),
                 ),
               ],
             ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: LText('关闭'),
-          ),
-          FilledButton.icon(
-            onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: prompt));
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  _quickFeedback('完整规范、图片顺序、原图尺寸和当前模板已复制'),
-                );
-              }
-            },
-            icon: const Icon(Icons.copy_all_outlined),
-            label: LText('复制精确规范 + 当前模板'),
-          ),
-        ],
+            content: workspaceDialogContent(
+              dialogContext,
+              maxWidth: 760,
+              maxHeight: 520,
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    LText(
+                      '以下内容使用当前界面的 AI 指南语言，并在末尾附加当前项目的真实顺序、原图尺寸、AI 允许使用的气泡清单及完整模板。',
+                      style: TextStyle(
+                        color: AppColors.pink,
+                        fontWeight: FontWeight.w700,
+                        height: 1.45,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    SelectableText(
+                      prompt,
+                      style: const TextStyle(
+                          fontFamily: 'monospace', height: 1.5),
+                      contextMenuBuilder: buildAppTextContextMenu,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: LText('关闭'),
+              ),
+              FilledButton.icon(
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: prompt));
+                  if (dialogContext.mounted) {
+                    ScaffoldMessenger.of(dialogContext).showSnackBar(
+                      _quickFeedback('完整规范、气泡白名单、图片顺序和当前模板已复制'),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.copy_all_outlined),
+                label: LText('复制精确规范 + 当前模板'),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -4557,6 +6990,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         },
         const SingleActivator(LogicalKeyboardKey.delete): () {
           if (!_isTextInputFocused()) _deleteSelection();
+        },
+        const SingleActivator(LogicalKeyboardKey.escape): () {
+          if (_tailEditMode && !_isTextInputFocused()) {
+            _setTailEditMode(false);
+          }
         },
         const SingleActivator(LogicalKeyboardKey.keyZ, meta: true): _undo,
         const SingleActivator(LogicalKeyboardKey.keyZ,
@@ -4626,37 +7064,44 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       fontWeight: FontWeight.w800,
                     ),
                   ),
-                  Row(
-                    children: [
-                      Icon(
-                        _saveStatusIcon,
-                        size: 10,
-                        color: _saveStatusColor,
-                      ),
-                      const SizedBox(width: 4),
-                      LText(
-                        _saveStatusText,
-                        style: const TextStyle(
-                          fontSize: 10,
-                          color: AppColors.muted,
+                  ValueListenableBuilder<int>(
+                    valueListenable: _saveStatusRevision,
+                    builder: (context, _, __) => Row(
+                      children: [
+                        Icon(
+                          _saveStatusIcon,
+                          size: 10,
+                          color: _saveStatusColor,
                         ),
-                      ),
-                    ],
+                        const SizedBox(width: 4),
+                        LText(
+                          _saveStatusText,
+                          style: const TextStyle(
+                            fontSize: 10,
+                            color: AppColors.muted,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),
             ),
-            IconButton(
-              onPressed: (_saving || _autoSaving) ? null : _saveProject,
-              tooltip:
-                  _saveError == null ? tr('保存工程') : '保存失败：$_saveError · 点击重试',
-              icon: (_saving || _autoSaving)
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.save_outlined),
+            ValueListenableBuilder<int>(
+              valueListenable: _saveStatusRevision,
+              builder: (context, _, __) => IconButton(
+                onPressed: (_saving || _autoSaving) ? null : _saveProject,
+                tooltip: _saveError == null
+                    ? tr('保存工程')
+                    : '保存失败：$_saveError · 点击重试',
+                icon: (_saving || _autoSaving)
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.save_outlined),
+              ),
             ),
             IconButton(
               onPressed: _exporting ? null : _exportAll,
@@ -4670,11 +7115,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   : const Icon(Icons.file_download_outlined),
             ),
             PopupMenuButton<String>(
+              position: PopupMenuPosition.under,
+              offset: const Offset(0, 4),
               tooltip: tr('更多操作'),
               onSelected: (value) {
                 switch (value) {
+                  case 'adjustLayout':
+                    _runLayoutStep();
                   case 'exportBcs':
                     _exportCurrentBcsScript();
+                  case 'bubbleEditor':
+                    unawaited(showCustomBubbleManagerDialog(context));
+                  case 'aiBubblePolicy':
+                    unawaited(_openAiBubblePolicy());
                   case 'backup':
                     _exportProjectCopy();
                   case 'versions':
@@ -4683,16 +7136,53 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     _openProject();
                   case 'help':
                     _showHelp();
+                  case 'aiLog':
+                    showAgentActivityDialog(
+                      context,
+                      onUndo: _undoStack.isEmpty ? null : _undo,
+                      onOpenSettings: _showSettings,
+                    );
                   case 'settings':
                     _showSettings();
                 }
               },
               itemBuilder: (context) => [
+                if (!portrait)
+                  PopupMenuItem(
+                    value: 'adjustLayout',
+                    enabled: _pages.isNotEmpty,
+                    child: ListTile(
+                      leading: const Icon(Icons.auto_fix_high_outlined),
+                      title: LText('调整排版'),
+                    ),
+                  ),
+                PopupMenuItem(
+                  value: 'bubbleEditor',
+                  child: ListTile(
+                    leading: const Icon(Icons.draw_outlined),
+                    title: LText('气泡框编辑器 / 自定义气泡库'),
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'aiBubblePolicy',
+                  child: ListTile(
+                    leading: const Icon(Icons.checklist_rtl),
+                    title: LText('AI 允许生成的气泡范围'),
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'aiLog',
+                  child: ListTile(
+                    leading: const Icon(Icons.smart_toy_outlined),
+                    title: LText('AI / MCP 操作记录'),
+                  ),
+                ),
                 PopupMenuItem(
                   value: 'exportBcs',
                   enabled: _pages.isNotEmpty,
                   child: LText('导出完整 BCS 字幕'),
                 ),
+                PopupMenuItem(value: 'versions', child: LText('保存版本历史')),
                 PopupMenuItem(value: 'backup', child: LText('备份工程')),
                 PopupMenuItem(value: 'open', child: LText('打开工程')),
                 PopupMenuItem(value: 'help', child: LText('使用指南')),
@@ -4704,35 +7194,54 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       );
 
   Widget _header(bool wide) => Container(
-        height: 76,
+        constraints: const BoxConstraints(minHeight: 72),
         color: AppColors.panel,
-        padding: EdgeInsets.symmetric(horizontal: wide ? 22 : 12),
+        padding: EdgeInsets.symmetric(
+          horizontal: wide ? 18 : 12,
+          vertical: 6,
+        ),
         child: Row(
           children: [
             ClipOval(
               child: Image.asset(
                 'assets/mascot.png',
-                width: wide ? 62 : 46,
-                height: wide ? 62 : 46,
+                width: wide ? 56 : 46,
+                height: wide ? 56 : 46,
                 fit: BoxFit.cover,
               ),
             ),
             const SizedBox(width: 12),
             if (wide)
-              Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  LText(
-                    '浪白漫画字幕工坊',
-                    style: TextStyle(fontSize: 23, fontWeight: FontWeight.w900),
-                  ),
-                  Text(
-                    '${_dirty ? '● ' : ''}$_projectName',
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: AppColors.pink, fontSize: 12),
-                  ),
-                ],
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 215),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    LText(
+                      '浪白漫画字幕工坊',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 21,
+                        fontWeight: FontWeight.w900,
+                      ),
+                    ),
+                    ValueListenableBuilder<int>(
+                      valueListenable: _saveStatusRevision,
+                      builder: (context, _, __) => Text(
+                        '${_dirty ? '● ' : ''}$_projectName',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: AppColors.pink,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               )
             else
               Expanded(
@@ -4745,48 +7254,68 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 ),
               ),
             if (wide) ...[
-              const SizedBox(width: 28),
+              const SizedBox(width: 16),
               Expanded(
-                  child: Wrap(spacing: 8, children: [
-                TextButton.icon(
-                    onPressed: _pickImages,
-                    icon: const Icon(Icons.add_photo_alternate_outlined),
-                    label: LText('导入图片')),
-                TextButton.icon(
-                    onPressed: _showScriptEditor,
-                    icon: const Icon(Icons.subtitles_outlined),
-                    label: LText('字幕脚本')),
-                TextButton.icon(
-                    onPressed: _runLayoutStep,
-                    icon: const Icon(Icons.auto_fix_high_outlined),
-                    label: LText('调整排版')),
-                IconButton(
-                    onPressed: () =>
-                        setState(() => _showChapterText = !_showChapterText),
-                    tooltip: '章节文本 / 多选对象',
-                    icon: const Icon(Icons.view_list_outlined)),
-              ])),
+                  child: Wrap(
+                spacing: 4,
+                runSpacing: 2,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  TextButton.icon(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      onPressed: _pickImages,
+                      icon: const Icon(Icons.add_photo_alternate_outlined),
+                      label: LText('导入图片')),
+                  TextButton.icon(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      onPressed: _showScriptEditor,
+                      icon: const Icon(Icons.subtitles_outlined),
+                      label: LText('字幕脚本')),
+                  TextButton.icon(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      onPressed: _runLayoutStep,
+                      icon: const Icon(Icons.auto_fix_high_outlined),
+                      label: LText('调整排版')),
+                  IconButton(
+                      onPressed: () =>
+                          setState(() => _showChapterText = !_showChapterText),
+                      tooltip: '章节文本 / 多选对象',
+                      icon: const Icon(Icons.view_list_outlined)),
+                ],
+              )),
             ],
             const SizedBox(width: 12),
             if (wide)
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    _saveStatusIcon,
-                    color: _saveStatusColor,
-                    size: 16,
-                  ),
-                  const SizedBox(width: 5),
-                  LText(
-                    _saveStatusText,
-                    style: const TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      color: AppColors.muted,
+              ValueListenableBuilder<int>(
+                valueListenable: _saveStatusRevision,
+                builder: (context, _, __) => Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      _saveStatusIcon,
+                      color: _saveStatusColor,
+                      size: 16,
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 5),
+                    LText(
+                      _saveStatusText,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.muted,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             IconButton(
               onPressed: _returnToProjects,
@@ -4799,19 +7328,30 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 tooltip: tr('打开工程'),
                 icon: const Icon(Icons.folder_open_outlined),
               ),
-            IconButton(
-              onPressed: (_saving || _autoSaving) ? null : _saveProject,
-              tooltip:
-                  _saveError == null ? tr('保存工程') : '保存失败：$_saveError · 点击重试',
-              icon: (_saving || _autoSaving)
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.save_outlined),
+            ValueListenableBuilder<int>(
+              valueListenable: _saveStatusRevision,
+              builder: (context, _, __) => IconButton(
+                onPressed: (_saving || _autoSaving) ? null : _saveProject,
+                tooltip: _saveError == null
+                    ? tr('保存工程')
+                    : '保存失败：$_saveError · 点击重试',
+                icon: (_saving || _autoSaving)
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.save_outlined),
+              ),
             ),
             if (wide) ...[
+              AgentActivityButton(
+                onPressed: () => showAgentActivityDialog(
+                  context,
+                  onUndo: _undoStack.isEmpty ? null : _undo,
+                  onOpenSettings: _showSettings,
+                ),
+              ),
               IconButton(
                 onPressed: _showHelp,
                 tooltip: tr('使用指南'),
@@ -4842,11 +7382,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 icon: const Icon(Icons.file_download_outlined),
               ),
             PopupMenuButton<String>(
+              position: PopupMenuPosition.under,
+              offset: const Offset(0, 4),
               tooltip: tr('更多操作'),
               onSelected: (value) {
                 switch (value) {
+                  case 'adjustLayout':
+                    _runLayoutStep();
                   case 'exportBcs':
                     _exportCurrentBcsScript();
+                  case 'bubbleEditor':
+                    unawaited(showCustomBubbleManagerDialog(context));
+                  case 'aiBubblePolicy':
+                    unawaited(_openAiBubblePolicy());
                   case 'backup':
                     _exportProjectCopy();
                   case 'versions':
@@ -4855,11 +7403,31 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     _openProject();
                   case 'help':
                     _showHelp();
+                  case 'aiLog':
+                    showAgentActivityDialog(
+                      context,
+                      onUndo: _undoStack.isEmpty ? null : _undo,
+                      onOpenSettings: _showSettings,
+                    );
                   case 'settings':
                     _showSettings();
                 }
               },
               itemBuilder: (context) => [
+                PopupMenuItem(
+                  value: 'bubbleEditor',
+                  child: ListTile(
+                    leading: const Icon(Icons.draw_outlined),
+                    title: LText('气泡框编辑器 / 自定义气泡库'),
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'aiBubblePolicy',
+                  child: ListTile(
+                    leading: const Icon(Icons.checklist_rtl),
+                    title: LText('AI 允许生成的气泡范围'),
+                  ),
+                ),
                 PopupMenuItem(
                   value: 'exportBcs',
                   enabled: _pages.isNotEmpty,
@@ -4898,6 +7466,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   ),
                 if (!wide)
                   PopupMenuItem(
+                    value: 'aiLog',
+                    child: ListTile(
+                      leading: const Icon(Icons.smart_toy_outlined),
+                      title: LText('AI 操作记录'),
+                    ),
+                  ),
+                if (!wide)
+                  PopupMenuItem(
                     value: 'settings',
                     child: ListTile(
                       leading: const Icon(Icons.settings_outlined),
@@ -4912,7 +7488,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   Widget _desktopBody() => Row(
         children: [
-          SizedBox(width: 300, child: _pageRail()),
+          RepaintBoundary(
+            child: SizedBox(width: 300, child: _pageRail()),
+          ),
           const VerticalDivider(width: 1),
           Expanded(
               child: Column(children: [
@@ -4920,25 +7498,24 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             _chapterTextDock()
           ])),
           if (_inspectorVisible) ...[
-            Container(
-              width: 348,
-              margin: const EdgeInsets.fromLTRB(8, 8, 8, 8),
-              clipBehavior: Clip.antiAlias,
-              decoration: BoxDecoration(
-                color: AppColors.panel,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: AppColors.line),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Color(0x16000000),
-                    blurRadius: 14,
-                    offset: Offset(0, 4),
-                  ),
-                ],
+            RepaintBoundary(
+              child: Container(
+                width: 348,
+                margin: const EdgeInsets.fromLTRB(8, 8, 8, 8),
+                clipBehavior: Clip.hardEdge,
+                decoration: BoxDecoration(
+                  color: AppColors.panel,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppColors.line),
+                ),
+                child: ValueListenableBuilder<int>(
+                  valueListenable: _inspectorUiRevision,
+                  builder: (context, _, __) =>
+                      _canvasSelection == _CanvasSelection.image
+                          ? _imageInspector()
+                          : _inspector(),
+                ),
               ),
-              child: _canvasSelection == _CanvasSelection.image
-                  ? _imageInspector()
-                  : _inspector(),
             ),
           ],
         ],
@@ -4949,22 +7526,30 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   Widget _mobileLandscapeBody() => LayoutBuilder(
         builder: (context, constraints) {
           final narrow = constraints.maxWidth < 760;
-          final pagesWidth = narrow ? 108.0 : 136.0;
-          final inspectorWidth = narrow ? 188.0 : 224.0;
+          final pagesWidth = narrow ? 132.0 : 148.0;
+          final inspectorWidth = narrow ? 208.0 : 236.0;
           return Row(
             children: [
-              SizedBox(
-                width: pagesWidth,
-                child: _mobilePagePanel(compact: true),
+              RepaintBoundary(
+                child: SizedBox(
+                  width: pagesWidth,
+                  child: _mobilePagePanel(compact: true),
+                ),
               ),
               const VerticalDivider(width: 1),
               Expanded(child: _workspace(compact: true)),
               const VerticalDivider(width: 1),
-              SizedBox(
-                width: inspectorWidth,
-                child: _canvasSelection == _CanvasSelection.image
-                    ? _imageInspector(compact: true, allowClose: false)
-                    : _inspector(compact: true, allowClose: false),
+              RepaintBoundary(
+                child: SizedBox(
+                  width: inspectorWidth,
+                  child: ValueListenableBuilder<int>(
+                    valueListenable: _inspectorUiRevision,
+                    builder: (context, _, __) =>
+                        _canvasSelection == _CanvasSelection.image
+                            ? _imageInspector(compact: true, allowClose: false)
+                            : _inspector(compact: true, allowClose: false),
+                  ),
+                ),
               ),
             ],
           );
@@ -5061,9 +7646,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         minChildSize: .34,
         maxChildSize: .96,
         expand: false,
-        builder: (context, controller) => ValueListenableBuilder<int>(
-            valueListenable: _canvasRevision,
-            builder: (context, revision, child) => _mobileSheet(
+        builder: (context, controller) => ListenableBuilder(
+            listenable: Listenable.merge([
+              _canvasRevision,
+              _inspectorUiRevision,
+            ]),
+            builder: (context, child) => _mobileSheet(
                   child: _canvasSelection == _CanvasSelection.image
                       ? _imageInspector(
                           compact: true,
@@ -5236,6 +7824,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                   height: 28,
                                   child: PopupMenuButton<String>(
                                     key: ValueKey('compact-page-menu-$index'),
+                                    position: PopupMenuPosition.under,
+                                    offset: const Offset(0, 2),
                                     tooltip: tr('管理此图片'),
                                     padding: EdgeInsets.zero,
                                     iconSize: 17,
@@ -5258,35 +7848,75 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(8, 6, 8, 10),
-            child: Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () => _pickImages(),
-                    style: OutlinedButton.styleFrom(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: compact ? 6 : 12,
+            child: compact
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: () => _pickImages(),
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 6,
+                          ),
+                        ),
+                        icon: const Icon(
+                          Icons.add_photo_alternate_outlined,
+                          size: 16,
+                        ),
+                        label: LText(
+                          '添加图片',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
                       ),
-                    ),
-                    icon: const Icon(Icons.add_photo_alternate_outlined),
-                    label: LText('添加'),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: FilledButton.tonalIcon(
-                    onPressed: _showScriptEditor,
-                    style: FilledButton.styleFrom(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: compact ? 6 : 12,
+                      const SizedBox(height: 6),
+                      FilledButton.tonalIcon(
+                        onPressed: _showScriptEditor,
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 6,
+                          ),
+                        ),
+                        icon: const Icon(Icons.link, size: 16),
+                        label: LText(
+                          '匹配字幕',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
                       ),
-                    ),
-                    icon: const Icon(Icons.link),
-                    label: LText('匹配字幕'),
+                    ],
+                  )
+                : Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () => _pickImages(),
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                          ),
+                          icon: const Icon(Icons.add_photo_alternate_outlined),
+                          label: LText('添加'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: FilledButton.tonalIcon(
+                          onPressed: _showScriptEditor,
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                          ),
+                          icon: const Icon(Icons.link),
+                          label: LText('匹配字幕'),
+                        ),
+                      ),
+                    ],
                   ),
-                ),
-              ],
-            ),
           ),
         ],
       ),
@@ -5425,6 +8055,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                       height: 24,
                                       child: PopupMenuButton<String>(
                                         key: ValueKey('page-menu-$index'),
+                                        position: PopupMenuPosition.under,
+                                        offset: const Offset(0, 2),
                                         tooltip: tr('管理此图片'),
                                         padding: EdgeInsets.zero,
                                         iconSize: 16,
@@ -5519,6 +8151,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   ),
                 ),
                 PopupMenuButton<String>(
+                  position: PopupMenuPosition.under,
+                  offset: const Offset(0, 4),
                   tooltip: tr('更多图片选项'),
                   onSelected: (value) {
                     if (value == 'replace_all') {
@@ -5596,111 +8230,197 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         ),
       );
 
-  Widget _compactCanvasToolbar(ImagePage page) => Container(
-        height: 44,
-        padding: const EdgeInsets.only(left: 10, right: 2),
-        color: AppColors.panel,
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(
-                '${_selectedPage + 1}. ${page.name}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
+  Widget _compactCanvasToolbar(
+    ImagePage page, {
+    bool isDesktopLayout = false,
+  }) =>
+      LayoutBuilder(
+        builder: (context, constraints) {
+          final ultraNarrow = constraints.maxWidth < 460;
+          final compactBtnConstraints = ultraNarrow
+              ? const BoxConstraints(minWidth: 32, minHeight: 32)
+              : null;
+          final compactBtnStyle = ultraNarrow
+              ? IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  padding: EdgeInsets.zero,
+                  minimumSize: const Size(32, 32),
+                )
+              : null;
+          final compactBtnPadding = ultraNarrow ? EdgeInsets.zero : null;
+          return Container(
+            height: 44,
+            padding: const EdgeInsets.only(left: 10, right: 2),
+            color: AppColors.panel,
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '${_selectedPage + 1}. ${page.name}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
                 ),
-              ),
-            ),
-            IconButton(
-              onPressed: () => setState(() => _showRendered = !_showRendered),
-              tooltip: tr(_showRendered ? '查看原图' : '查看渲染'),
-              icon: Icon(
-                _showRendered ? Icons.visibility : Icons.visibility_off,
-                size: 19,
-              ),
-            ),
-            IconButton(
-              onPressed: _undoStack.isEmpty ? null : _undo,
-              tooltip:
-                  _undoStack.isEmpty ? tr('撤销') : '撤销 ${_undoStack.last.label}',
-              icon: const Icon(Icons.undo, size: 19),
-            ),
-            IconButton(
-              onPressed: _redoStack.isEmpty ? null : _redo,
-              tooltip:
-                  _redoStack.isEmpty ? tr('重做') : '重做 ${_redoStack.last.label}',
-              icon: const Icon(Icons.redo, size: 19),
-            ),
-            PopupMenuButton<String>(
-              onSelected: (value) =>
-                  value == 'text' ? _addPlainText() : _addBubble(),
-              tooltip: tr('添加气泡或文字'),
-              icon: const Icon(Icons.add_comment_outlined, size: 19),
-              iconColor: AppColors.pink,
-              itemBuilder: (_) => [
-                PopupMenuItem(value: 'bubble', child: LText('添加气泡')),
-                PopupMenuItem(value: 'text', child: LText('添加文字')),
+                if (_showRendered &&
+                    _selectionVisible &&
+                    _canvasSelection == _CanvasSelection.bubble &&
+                    _bubbleHasVisibleTail(_bubble))
+                  _tailEditModeToolbarChip(
+                    compact: true,
+                    iconOnly: ultraNarrow,
+                  ),
+                IconButton(
+                  style: compactBtnStyle,
+                  padding: compactBtnPadding,
+                  constraints: compactBtnConstraints,
+                  onPressed: () => setState(() {
+                    _showRendered = !_showRendered;
+                    if (!_showRendered) _tailEditMode = false;
+                  }),
+                  tooltip: tr(_showRendered ? '查看原图' : '查看渲染'),
+                  icon: Icon(
+                    _showRendered ? Icons.visibility : Icons.visibility_off,
+                    size: 19,
+                  ),
+                ),
+                ValueListenableBuilder<int>(
+                  valueListenable: _saveStatusRevision,
+                  builder: (context, _, __) => Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        style: compactBtnStyle,
+                        padding: compactBtnPadding,
+                        constraints: compactBtnConstraints,
+                        onPressed:
+                            (_undoStack.isEmpty && !_dragMutated) ? null : _undo,
+                        tooltip: _undoStack.isEmpty
+                            ? tr('撤销')
+                            : '撤销 ${_undoStack.last.label}',
+                        icon: const Icon(Icons.undo, size: 19),
+                      ),
+                      IconButton(
+                        style: compactBtnStyle,
+                        padding: compactBtnPadding,
+                        constraints: compactBtnConstraints,
+                        onPressed: _redoStack.isEmpty ? null : _redo,
+                        tooltip: _redoStack.isEmpty
+                            ? tr('重做')
+                            : '重做 ${_redoStack.last.label}',
+                        icon: const Icon(Icons.redo, size: 19),
+                      ),
+                    ],
+                  ),
+                ),
+                PopupMenuButton<String>(
+                  position: PopupMenuPosition.under,
+                  offset: const Offset(0, 4),
+                  style: compactBtnStyle,
+                  padding: compactBtnPadding ?? const EdgeInsets.all(8),
+                  onSelected: (value) =>
+                      value == 'text' ? _addPlainText() : _addBubble(),
+                  tooltip: tr('添加气泡或文字'),
+                  icon: const Icon(Icons.add_comment_outlined, size: 19),
+                  iconColor: AppColors.pink,
+                  itemBuilder: (_) => [
+                    PopupMenuItem(value: 'bubble', child: LText('添加气泡')),
+                    PopupMenuItem(value: 'text', child: LText('添加文字')),
+                  ],
+                ),
+                PopupMenuButton<String>(
+                  position: PopupMenuPosition.under,
+                  offset: const Offset(0, 4),
+                  style: compactBtnStyle,
+                  padding: compactBtnPadding ?? const EdgeInsets.all(8),
+                  tooltip: '对象操作',
+                  icon: const Icon(Icons.more_vert, size: 19),
+                  onSelected: (value) {
+                    switch (value) {
+                      case 'delete':
+                        _deleteSelection();
+                      case 'duplicate':
+                        _duplicateSelection();
+                      case 'textList':
+                        if (isDesktopLayout) {
+                          setState(() => _showChapterText = !_showChapterText);
+                        } else {
+                          _showMobileTextList();
+                        }
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    const PopupMenuItem(
+                        value: 'duplicate', child: Text('复制当前对象')),
+                    const PopupMenuItem(value: 'delete', child: Text('删除当前对象')),
+                    const PopupMenuItem(
+                        value: 'textList', child: Text('章节文本 / 多选'))
+                  ],
+                ),
+                PopupMenuButton<String>(
+                  position: PopupMenuPosition.under,
+                  offset: const Offset(0, 4),
+                  style: compactBtnStyle,
+                  padding: compactBtnPadding ?? const EdgeInsets.all(8),
+                  tooltip: tr('添加图片元素'),
+                  icon: const Icon(Icons.add_photo_alternate_outlined, size: 19),
+                  onSelected: (value) {
+                    switch (value) {
+                      case 'free':
+                        _addImageElement();
+                      case 'bubble':
+                        _addImageElement(insideBubble: true);
+                      case 'library':
+                        _showStickerLibrary();
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    PopupMenuItem(value: 'free', child: LText('添加独立图片')),
+                    PopupMenuItem(
+                      value: 'bubble',
+                      enabled: _bubble != null,
+                      child: LText('图片放进气泡'),
+                    ),
+                    PopupMenuItem(value: 'library', child: LText('打开表情包库')),
+                  ],
+                ),
+                if (isDesktopLayout)
+                  IconButton(
+                    key: const ValueKey('desktop-toggle-inspector'),
+                    style: compactBtnStyle,
+                    padding: compactBtnPadding,
+                    constraints: compactBtnConstraints,
+                    onPressed: () =>
+                        setState(() => _inspectorVisible = !_inspectorVisible),
+                    tooltip: tr(_inspectorVisible ? '收起右侧属性面板' : '展开右侧属性面板'),
+                    icon: Icon(
+                      Icons.tune,
+                      size: 19,
+                      color:
+                          _inspectorVisible ? AppColors.pink : AppColors.muted,
+                    ),
+                  )
+                else
+                  IconButton(
+                    style: compactBtnStyle,
+                    padding: compactBtnPadding,
+                    constraints: compactBtnConstraints,
+                    onPressed: (_canvasSelection == _CanvasSelection.bubble &&
+                                _bubble != null) ||
+                            (_canvasSelection == _CanvasSelection.image &&
+                                _placedImage != null)
+                        ? _showMobileInspectorSheet
+                        : null,
+                    tooltip: tr('元素属性'),
+                    icon: const Icon(Icons.tune, size: 19),
+                  ),
               ],
             ),
-            PopupMenuButton<String>(
-                tooltip: '对象操作',
-                icon: const Icon(Icons.more_vert),
-                onSelected: (value) {
-                  switch (value) {
-                    case 'delete':
-                      _deleteSelection();
-                    case 'duplicate':
-                      _duplicateSelection();
-                    case 'textList':
-                      _showChapterText = true;
-                      _showMobileTextList();
-                  }
-                },
-                itemBuilder: (_) => [
-                      const PopupMenuItem(
-                          value: 'duplicate', child: Text('复制当前对象')),
-                      const PopupMenuItem(
-                          value: 'delete', child: Text('删除当前对象')),
-                      const PopupMenuItem(
-                          value: 'textList', child: Text('章节文本 / 多选'))
-                    ]),
-            PopupMenuButton<String>(
-              tooltip: tr('添加图片元素'),
-              icon: const Icon(Icons.add_photo_alternate_outlined, size: 19),
-              onSelected: (value) {
-                switch (value) {
-                  case 'free':
-                    _addImageElement();
-                  case 'bubble':
-                    _addImageElement(insideBubble: true);
-                  case 'library':
-                    _showStickerLibrary();
-                }
-              },
-              itemBuilder: (_) => [
-                PopupMenuItem(value: 'free', child: LText('添加独立图片')),
-                PopupMenuItem(
-                  value: 'bubble',
-                  enabled: _bubble != null,
-                  child: LText('图片放进气泡'),
-                ),
-                PopupMenuItem(value: 'library', child: LText('打开表情包库')),
-              ],
-            ),
-            IconButton(
-              onPressed: (_canvasSelection == _CanvasSelection.bubble &&
-                          _bubble != null) ||
-                      (_canvasSelection == _CanvasSelection.image &&
-                          _placedImage != null)
-                  ? _showMobileInspectorSheet
-                  : null,
-              tooltip: tr('元素属性'),
-              icon: const Icon(Icons.tune, size: 19),
-            ),
-          ],
-        ),
+          );
+        },
       );
 
   Widget _workspace({bool compact = false}) {
@@ -5720,8 +8440,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         children: [
           if (!compact)
             LayoutBuilder(
-              builder: (_, toolbarBox) => toolbarBox.maxWidth < 800
-                  ? _compactCanvasToolbar(page)
+              builder: (_, toolbarBox) => toolbarBox.maxWidth < 920
+                  ? _compactCanvasToolbar(page, isDesktopLayout: true)
                   : Container(
                       height: 48,
                       padding: const EdgeInsets.symmetric(horizontal: 14),
@@ -5739,14 +8459,21 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                               ),
                             ),
                           ),
+                          if (_showRendered &&
+                              _selectionVisible &&
+                              _canvasSelection == _CanvasSelection.bubble &&
+                              _bubbleHasVisibleTail(_bubble))
+                            _tailEditModeToolbarChip(),
                           LText(
                             '对比：',
                             style:
                                 TextStyle(fontSize: 11, color: AppColors.muted),
                           ),
                           TextButton(
-                            onPressed: () =>
-                                setState(() => _showRendered = false),
+                            onPressed: () => setState(() {
+                              _showRendered = false;
+                              _tailEditMode = false;
+                            }),
                             style: TextButton.styleFrom(
                               foregroundColor: !_showRendered
                                   ? AppColors.pink
@@ -5759,8 +8486,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           ),
                           Switch(
                             value: _showRendered,
-                            onChanged: (value) =>
-                                setState(() => _showRendered = value),
+                            onChanged: (value) => setState(() {
+                              _showRendered = value;
+                              if (!value) _tailEditMode = false;
+                            }),
                           ),
                           TextButton(
                             onPressed: () =>
@@ -5776,26 +8505,36 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                             child: LText('渲染'),
                           ),
                           const VerticalDivider(indent: 11, endIndent: 11),
-                          IconButton(
-                            onPressed: _undoStack.isEmpty ? null : _undo,
-                            tooltip: _undoStack.isEmpty
-                                ? tr('撤销')
-                                : '撤销 ${_undoStack.last.label}',
-                            icon: const Icon(Icons.undo, size: 20),
-                          ),
-                          IconButton(
-                            onPressed: _redoStack.isEmpty ? null : _redo,
-                            tooltip: _redoStack.isEmpty
-                                ? tr('重做')
-                                : '重做 ${_redoStack.last.label}',
-                            icon: const Icon(Icons.redo, size: 20),
-                          ),
-                          IconButton(
-                            onPressed: _canRollbackToLastSave
-                                ? _rollbackToLastSave
-                                : null,
-                            tooltip: tr('回退到最近保存'),
-                            icon: const Icon(Icons.restore, size: 20),
+                          ValueListenableBuilder<int>(
+                            valueListenable: _saveStatusRevision,
+                            builder: (context, _, __) => Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                IconButton(
+                                  onPressed: (_undoStack.isEmpty && !_dragMutated)
+                                      ? null
+                                      : _undo,
+                                  tooltip: _undoStack.isEmpty
+                                      ? tr('撤销')
+                                      : '撤销 ${_undoStack.last.label}',
+                                  icon: const Icon(Icons.undo, size: 20),
+                                ),
+                                IconButton(
+                                  onPressed: _redoStack.isEmpty ? null : _redo,
+                                  tooltip: _redoStack.isEmpty
+                                      ? tr('重做')
+                                      : '重做 ${_redoStack.last.label}',
+                                  icon: const Icon(Icons.redo, size: 20),
+                                ),
+                                IconButton(
+                                  onPressed: _canRollbackToLastSave
+                                      ? _rollbackToLastSave
+                                      : null,
+                                  tooltip: tr('回退到最近保存'),
+                                  icon: const Icon(Icons.restore, size: 20),
+                                ),
+                              ],
+                            ),
                           ),
                           const SizedBox(width: 4),
                           FilledButton.icon(
@@ -5817,6 +8556,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           ),
                           const SizedBox(width: 4),
                           PopupMenuButton<String>(
+                            position: PopupMenuPosition.under,
+                            offset: const Offset(0, 4),
                             tooltip: tr('添加图片元素'),
                             icon: const Icon(Icons.add_photo_alternate_outlined,
                                 size: 21),
@@ -5861,6 +8602,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                             ],
                           ),
                           PopupMenuButton<String>(
+                            position: PopupMenuPosition.under,
+                            offset: const Offset(0, 4),
                             tooltip: tr('气泡编辑命令'),
                             icon: const Icon(Icons.edit_note, size: 21),
                             onSelected: (value) {
@@ -5992,12 +8735,41 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   return hitTestBubble(page.placements, point);
                 }
 
-                int hitTestImage(Offset local) {
+                int hitTestImageInLayer(
+                  Offset local,
+                  PlacedImageLayer layer,
+                ) {
                   final point = Offset(local.dx / sx, local.dy / sy);
-                  return hitTestPlacedImage(page.placedImages, point);
+                  for (var idx = page.placedImages.length - 1; idx >= 0; idx--) {
+                    final img = page.placedImages[idx];
+                    if (img.bubbleId != null || img.layer != layer) continue;
+                    if (placedImageContainsPoint(img, point)) return idx;
+                  }
+                  return -1;
                 }
 
-                _DragMode? hitHandle(Offset local, BubblePlacement bubble) {
+                int hitTestBoundImageForBubble(
+                  Offset local,
+                  String bubbleId,
+                ) {
+                  if (bubbleId.isEmpty) return -1;
+                  final point = Offset(local.dx / sx, local.dy / sy);
+                  for (var idx = page.placedImages.length - 1; idx >= 0; idx--) {
+                    final img = page.placedImages[idx];
+                    if (img.bubbleId != bubbleId ||
+                        img.layer != PlacedImageLayer.aboveBubbles) {
+                      continue;
+                    }
+                    if (placedImageContainsPoint(img, point)) return idx;
+                  }
+                  return -1;
+                }
+
+                _DragMode? hitHandle(
+                  Offset local,
+                  BubblePlacement bubble, {
+                  required bool tailOnly,
+                }) {
                   final point = Offset(local.dx / sx, local.dy / sy);
                   final rect = Rect.fromLTWH(
                     bubble.x,
@@ -6005,8 +8777,58 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     bubble.width,
                     bubble.height,
                   );
+                  if (tailOnly) {
+                    if (bubble.shape == BubbleShape.plainText) return null;
+                    final customStyle = bubble.shape == BubbleShape.custom
+                        ? CustomBubbleLibrary.instance
+                            .styleFor(bubble.customBubbleStyleId)
+                        : null;
+                    final resolvedTail = effectiveTailStyle(
+                      bubble.shape,
+                      bubble.tailStyle,
+                      customStyle: customStyle,
+                    );
+                    if (resolvedTail == TailStyle.none) return null;
+                    final ctrl = bubbleTailControlGeometry(
+                      rect,
+                      bubble,
+                      resolvedTail: resolvedTail,
+                    );
+                    final tipScreen =
+                        Offset(ctrl.tip.dx * sx, ctrl.tip.dy * sy);
+                    final baseScreen = Offset(
+                      ctrl.baseEdgePoint.dx * sx,
+                      ctrl.baseEdgePoint.dy * sy,
+                    );
+                    final bendScreen = Offset(
+                      ctrl.bendHandle.dx * sx,
+                      ctrl.bendHandle.dy * sy,
+                    );
+                    final resolvedCustomTailId = effectiveCustomTailStyleId(
+                      bubble,
+                      customStyle: customStyle,
+                    );
+                    final isImageTail = resolvedTail == TailStyle.custom &&
+                        CustomTailLibrary.instance
+                                .styleFor(resolvedCustomTailId)
+                                ?.kind ==
+                            CustomTailKind.image;
+                    final candidates = <(_DragMode, double)>[
+                      if ((local - tipScreen).distance <= 17.0)
+                        (_DragMode.tailTip, (local - tipScreen).distance),
+                      if (!isImageTail &&
+                          (tipScreen - baseScreen).distance >= 26.0 &&
+                          (local - bendScreen).distance <= 14.0)
+                        (_DragMode.tailBend, (local - bendScreen).distance),
+                      if ((local - baseScreen).distance <= 13.0)
+                        (_DragMode.tailBase, (local - baseScreen).distance),
+                    ];
+                    if (candidates.isEmpty) return null;
+                    candidates.sort((a, b) => a.$2.compareTo(b.$2));
+                    return candidates.first.$1;
+                  }
                   final scale = (sx + sy) / 2;
-                  final radius = 22 / scale;
+                  final radius = 13.0 / scale;
                   final handles = bubbleResizeHandles(rect);
                   const modes = [
                     _DragMode.topLeft,
@@ -6018,12 +8840,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     _DragMode.bottomLeft,
                     _DragMode.left,
                   ];
+                  _DragMode? bestMode;
+                  var bestDist = radius;
                   for (var i = 0; i < handles.length; i++) {
-                    if ((point - handles[i]).distance <= radius) {
-                      return modes[i];
+                    final d = (point - handles[i]).distance;
+                    if (d <= bestDist) {
+                      bestDist = d;
+                      bestMode = modes[i];
                     }
                   }
-                  return null;
+                  return bestMode;
                 }
 
                 _DragMode? hitImageHandle(Offset local, PlacedImage image) {
@@ -6072,6 +8898,23 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   return null;
                 }
 
+                bool isTailModeBodyShield(Offset local) {
+                  if (!_isTailEditActive ||
+                      page.placements.isEmpty ||
+                      _selectedBubble >= page.placements.length) {
+                    return false;
+                  }
+                  if (hitHandle(
+                        local,
+                        page.placements[_selectedBubble],
+                        tailOnly: true,
+                      ) !=
+                      null) {
+                    return false;
+                  }
+                  return hitTest(local) == _selectedBubble;
+                }
+
                 (_CanvasSelection, int, _DragMode)? interactionAt(
                     Offset local) {
                   if (!_showRendered) return null;
@@ -6095,9 +8938,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       _canvasSelection == _CanvasSelection.bubble &&
                       page.placements.isNotEmpty &&
                       _selectedBubble < page.placements.length) {
+                    final tailMode = _isTailEditActive;
                     final selectedMode = hitHandle(
                       local,
                       page.placements[_selectedBubble],
+                      tailOnly: tailMode,
                     );
                     if (selectedMode != null) {
                       return (
@@ -6106,23 +8951,75 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                         selectedMode,
                       );
                     }
+                    // In Tail Edit Mode, clicking/hovering inside the selected
+                    // bubble body locks box movement to prevent accidental drags.
+                    if (tailMode && hitTest(local) == _selectedBubble) {
+                      return null;
+                    }
                   }
-                  final imageIndex = hitTestImage(local);
-                  if (imageIndex >= 0) {
+                  // Match exact visual z-order (top to bottom):
+                  // 1. Unbound stickers above bubbles
+                  final aboveImageIndex = hitTestImageInLayer(
+                    local,
+                    PlacedImageLayer.aboveBubbles,
+                  );
+                  if (aboveImageIndex >= 0) {
                     return (
                       _CanvasSelection.image,
-                      imageIndex,
-                      hitImageHandle(local, page.placedImages[imageIndex]) ??
+                      aboveImageIndex,
+                      hitImageHandle(local, page.placedImages[aboveImageIndex]) ??
                           _DragMode.move,
                     );
                   }
+                  // 2. Bubbles (plus any aboveBubbles sticker clipped inside the hit bubble)
                   final index = hitTest(local);
-                  if (index < 0) return null;
-                  return (
-                    _CanvasSelection.bubble,
-                    index,
-                    hitHandle(local, page.placements[index]) ?? _DragMode.move,
+                  if (index >= 0) {
+                    final hitBubble = page.placements[index];
+                    final boundImgIdx = hitTestBoundImageForBubble(
+                      local,
+                      hitBubble.caption.bubbleId,
+                    );
+                    if (boundImgIdx >= 0) {
+                      return (
+                        _CanvasSelection.image,
+                        boundImgIdx,
+                        hitImageHandle(local, page.placedImages[boundImgIdx]) ??
+                            _DragMode.move,
+                      );
+                    }
+                    final isCurrentSelectedBubble = _selectionVisible &&
+                        _canvasSelection == _CanvasSelection.bubble &&
+                        index == _selectedBubble;
+                    return (
+                      _CanvasSelection.bubble,
+                      index,
+                      isCurrentSelectedBubble
+                          ? (hitHandle(
+                                local,
+                                hitBubble,
+                                tailOnly: false,
+                              ) ??
+                              _DragMode.move)
+                          : _DragMode.move,
+                    );
+                  }
+                  // 3. Unbound stickers behind bubbles
+                  final behindImageIndex = hitTestImageInLayer(
+                    local,
+                    PlacedImageLayer.behindBubbles,
                   );
+                  if (behindImageIndex >= 0) {
+                    return (
+                      _CanvasSelection.image,
+                      behindImageIndex,
+                      hitImageHandle(
+                            local,
+                            page.placedImages[behindImageIndex],
+                          ) ??
+                          _DragMode.move,
+                    );
+                  }
+                  return null;
                 }
 
                 MouseCursor cursorFor(_DragMode? mode) => switch (mode) {
@@ -6139,7 +9036,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       _DragMode.right =>
                         SystemMouseCursors.resizeLeftRight,
                       _DragMode.move => SystemMouseCursors.move,
-                      _DragMode.rotate => SystemMouseCursors.grab,
+                      _DragMode.rotate ||
+                      _DragMode.tailTip ||
+                      _DragMode.tailBend ||
+                      _DragMode.tailBase =>
+                        SystemMouseCursors.grab,
                       null => SystemMouseCursors.basic,
                     };
 
@@ -6159,6 +9060,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   }
                   if (interaction == null) {
                     if (!_selectionVisible &&
+                        !_tailEditMode &&
                         _canvasSelection == _CanvasSelection.none &&
                         _dragMode == null) {
                       _hoverMode = null;
@@ -6167,6 +9069,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     }
                     setState(() {
                       _selectionVisible = false;
+                      _tailEditMode = false;
                       _canvasSelection = _CanvasSelection.none;
                       _dragMode = null;
                       _hoverMode = null;
@@ -6175,7 +9078,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     return;
                   }
                   final alreadySelected = _selectionVisible &&
-                      _inspectorVisible &&
                       _canvasSelection == interaction.$1 &&
                       (interaction.$1 == _CanvasSelection.bubble
                           ? _selectedBubble == interaction.$2
@@ -6196,6 +9098,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       _selectedImage = interaction.$2;
                     }
                     _selectionVisible = true;
+                    _tailEditMode = false;
                     _inspectorVisible = true;
                     if (beginDrag) {
                       _dragMode = interaction.$3;
@@ -6205,14 +9108,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   updateCanvasCursor();
                 }
 
-                final activeBackgroundRaster =
-                    _activeSourcePageId == page.pageId &&
-                            _activeSourceImage != null
-                        ? _activeSourceImage!
-                        : page.image;
-
                 return InteractiveViewer(
-                  panEnabled: _canvasSelection == _CanvasSelection.none,
+                  transformationController: _canvasTransformController,
+                  panEnabled: true,
                   scaleEnabled: true,
                   child: Center(
                     child: ValueListenableBuilder<MouseCursor>(
@@ -6221,6 +9119,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                         cursor: cursor,
                         onHover: (event) {
                           if (_dragMode != null) return;
+                          final nowMicros = DateTime.now().microsecondsSinceEpoch;
+                          if (nowMicros - _lastHoverMicros < 16000) return;
+                          _lastHoverMicros = nowMicros;
                           final mode = interactionAt(event.localPosition)?.$3;
                           if (mode != _hoverMode) {
                             _hoverMode = mode;
@@ -6235,22 +9136,80 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                         },
                         child: child,
                       ),
-                      child: Listener(
-                        behavior: HitTestBehavior.opaque,
-                        onPointerDown: (event) {
-                          applyPointerSelection(
-                            interactionAt(event.localPosition),
-                          );
-                        },
-                        child: GestureDetector(
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          DecoratedBox(
+                            decoration: BoxDecoration(
+                              border:
+                                  Border.all(color: AppColors.ink, width: 2),
+                              color: Colors.white,
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.all(2),
+                              child: Listener(
+                            behavior: HitTestBehavior.opaque,
+                            onPointerDown: (event) {
+                              _suppressNextTapUp = false;
+                              if (isTailModeBodyShield(event.localPosition)) {
+                                return;
+                              }
+                              final hit = interactionAt(event.localPosition);
+                              if (hit != null &&
+                                  hit.$1 == _CanvasSelection.bubble &&
+                                  hit.$3 == _DragMode.tailTip) {
+                                final now = DateTime.now();
+                                if (_lastTailTipTapAt != null &&
+                                    now.difference(_lastTailTipTapAt!) <
+                                        const Duration(milliseconds: 340)) {
+                                  _lastTailTipTapAt = null;
+                                  _suppressNextTapUp = true;
+                                  final current =
+                                      page.placements[hit.$2];
+                                  _replaceBubble(
+                                    current.copyWith(
+                                      tailTipOffsetX: null,
+                                      tailTipOffsetY: null,
+                                      tailBaseAngle: null,
+                                      tailBend: TextStyleLimits.defaultTailBend,
+                                      tailWidth:
+                                          TextStyleLimits.defaultTailWidth,
+                                      tailLength:
+                                          TextStyleLimits.defaultTailLength,
+                                    ),
+                                    remember: true,
+                                  );
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    _quickFeedback('已双击重置尾巴为默认形态'),
+                                  );
+                                  return;
+                                }
+                                _lastTailTipTapAt = now;
+                              }
+                              _suppressNextTapUp = true;
+                              applyPointerSelection(hit);
+                            },
+                            child: GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           dragStartBehavior: DragStartBehavior.down,
                           onTapUp: (details) {
+                            if (_suppressNextTapUp) {
+                              _suppressNextTapUp = false;
+                              return;
+                            }
+                            if (isTailModeBodyShield(details.localPosition)) {
+                              return;
+                            }
                             applyPointerSelection(
                               interactionAt(details.localPosition),
                             );
                           },
                           onPanStart: (details) {
+                            _suppressNextTapUp = false;
+                            _lastTailTipTapAt = null;
+                            if (isTailModeBodyShield(details.localPosition)) {
+                              return;
+                            }
                             final interaction = interactionAt(
                               details.localPosition,
                             );
@@ -6266,7 +9225,21 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           },
                           onPanUpdate: (details) {
                             final mode = _dragMode;
-                            if (mode == null) return;
+                            if (mode == null) {
+                              final scale = _canvasTransformController.value
+                                  .getMaxScaleOnAxis();
+                              if (scale > 1.001) {
+                                final m = _canvasTransformController.value
+                                    .clone();
+                                m.setTranslationRaw(
+                                  m.storage[12] + details.delta.dx * scale,
+                                  m.storage[13] + details.delta.dy * scale,
+                                  m.storage[14],
+                                );
+                                _canvasTransformController.value = m;
+                              }
+                              return;
+                            }
                             final dx = details.delta.dx / sx;
                             final dy = details.delta.dy / sy;
                             if (_canvasSelection == _CanvasSelection.image) {
@@ -6357,6 +9330,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                   left = _safeClamp(left + dx, 0, right - minimum);
                                 case _DragMode.rotate:
                                   return;
+                                case _DragMode.tailTip:
+                                case _DragMode.tailBend:
+                                case _DragMode.tailBase:
+                                  return;
                               }
                               _replacePlacedImageDuringDrag(
                                 image.copyWith(
@@ -6442,6 +9419,208 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                 left = _safeClamp(left + dx, 0, right - minWidth);
                               case _DragMode.rotate:
                                 return;
+                              case _DragMode.tailTip:
+                                final rect = Rect.fromLTWH(
+                                  b.x,
+                                  b.y,
+                                  b.width,
+                                  b.height,
+                                );
+                                final ctrl =
+                                    bubbleTailControlGeometry(rect, b);
+                                var pt = Offset(
+                                  details.localPosition.dx / sx,
+                                  details.localPosition.dy / sy,
+                                );
+                                final shortest = math.max(1.0, rect.shortestSide);
+                                final minOutward =
+                                    math.max(18.0, shortest * 0.09);
+                                final fromCenter = pt - rect.center;
+                                final rx = math.max(1.0, rect.width * 0.5);
+                                final ry = math.max(1.0, rect.height * 0.5);
+                                final normR = math.sqrt(
+                                  (fromCenter.dx / rx) * (fromCenter.dx / rx) +
+                                      (fromCenter.dy / ry) *
+                                          (fromCenter.dy / ry),
+                                );
+                                // Never let the tail tip collapse inside the bubble body;
+                                // project cleanly outward past the perimeter instead.
+                                if (normR < 1.04) {
+                                  final angle = b.tailBaseAngle ??
+                                      (fromCenter.distance > 2.0
+                                          ? math.atan2(
+                                              fromCenter.dy / ry,
+                                              fromCenter.dx / rx,
+                                            )
+                                          : ctrl.baseAngle);
+                                  final edgePt = Offset(
+                                    rect.center.dx + math.cos(angle) * rx,
+                                    rect.center.dy + math.sin(angle) * ry,
+                                  );
+                                  final outN = Offset(
+                                    math.cos(angle) / rx,
+                                    math.sin(angle) / ry,
+                                  );
+                                  final outDir = outN.distance > 1e-5
+                                      ? outN / outN.distance
+                                      : ctrl.outwardNormal;
+                                  pt = edgePt + outDir * minOutward;
+                                }
+                                if (HardwareKeyboard.instance.isShiftPressed) {
+                                  final vec = pt - ctrl.baseEdgePoint;
+                                  final dist = vec.distance;
+                                  if (dist > 4.0) {
+                                    const step = math.pi / 12; // 15° snap
+                                    final snapped =
+                                        (math.atan2(vec.dy, vec.dx) / step)
+                                                .round() *
+                                            step;
+                                    pt = ctrl.baseEdgePoint +
+                                        Offset(
+                                          math.cos(snapped) * dist,
+                                          math.sin(snapped) * dist,
+                                        );
+                                  }
+                                }
+                                final tipX = ((pt.dx - rect.center.dx) /
+                                        math.max(1.0, rect.width))
+                                    .clamp(
+                                  -TextStyleLimits.maxTailTipOffset,
+                                  TextStyleLimits.maxTailTipOffset,
+                                );
+                                final tipY = ((pt.dy - rect.center.dy) /
+                                        math.max(1.0, rect.height))
+                                    .clamp(
+                                  -TextStyleLimits.maxTailTipOffset,
+                                  TextStyleLimits.maxTailTipOffset,
+                                );
+                                final quadrant = tipX >= 0
+                                    ? (tipY >= 0
+                                        ? TailDirection.downRight
+                                        : TailDirection.upRight)
+                                    : (tipY >= 0
+                                        ? TailDirection.downLeft
+                                        : TailDirection.upLeft);
+                                final nominalReach =
+                                    math.max(18.0, shortest * 0.25);
+                                final syncedLen =
+                                    ((pt - ctrl.baseEdgePoint).distance /
+                                            nominalReach)
+                                        .clamp(
+                                  TextStyleLimits.minTailLength,
+                                  TextStyleLimits.maxTailLength,
+                                );
+                                _replaceBubbleDuringDrag(
+                                  b.copyWith(
+                                    tailTipOffsetX: tipX,
+                                    tailTipOffsetY: tipY,
+                                    tailDirection: quadrant,
+                                    tailLength: syncedLen,
+                                  ),
+                                );
+                                return;
+                              case _DragMode.tailBend:
+                                final rect = Rect.fromLTWH(
+                                  b.x,
+                                  b.y,
+                                  b.width,
+                                  b.height,
+                                );
+                                final ctrl = bubbleTailControlGeometry(rect, b);
+                                final pt = Offset(
+                                  details.localPosition.dx / sx,
+                                  details.localPosition.dy / sy,
+                                );
+                                final tipX = b.hasCustomTailTip
+                                    ? b.tailTipOffsetX!
+                                    : ((ctrl.tip.dx - rect.center.dx) /
+                                            math.max(1.0, rect.width))
+                                        .clamp(
+                                        -TextStyleLimits.maxTailTipOffset,
+                                        TextStyleLimits.maxTailTipOffset,
+                                      );
+                                final tipY = b.hasCustomTailTip
+                                    ? b.tailTipOffsetY!
+                                    : ((ctrl.tip.dy - rect.center.dy) /
+                                            math.max(1.0, rect.height))
+                                        .clamp(
+                                        -TextStyleLimits.maxTailTipOffset,
+                                        TextStyleLimits.maxTailTipOffset,
+                                      );
+                                final vec = ctrl.tip - ctrl.baseEdgePoint;
+                                final spineLen = math.max(12.0, vec.distance);
+                                final unit = vec / spineLen;
+                                final perp = Offset(-unit.dy, unit.dx);
+                                final mid =
+                                    Offset.lerp(ctrl.baseEdgePoint, ctrl.tip, 0.5)!;
+                                final signedDist = (pt - mid).dx * perp.dx +
+                                    (pt - mid).dy * perp.dy;
+                                final bendDamp = (spineLen /
+                                        math.max(
+                                          1.0,
+                                          ctrl.halfBaseWidth * 2.1,
+                                        ))
+                                    .clamp(0.18, 1.0);
+                                var nextBend = (signedDist /
+                                        math.max(
+                                          12.0,
+                                          spineLen * 0.275 * bendDamp,
+                                        ))
+                                    .clamp(
+                                  TextStyleLimits.minTailBend,
+                                  TextStyleLimits.maxTailBend,
+                                );
+                                if (nextBend.abs() < 0.045) nextBend = 0.0;
+                                _replaceBubbleDuringDrag(
+                                  b.copyWith(
+                                    tailTipOffsetX: tipX,
+                                    tailTipOffsetY: tipY,
+                                    tailBend: nextBend,
+                                  ),
+                                );
+                                return;
+                              case _DragMode.tailBase:
+                                final rect = Rect.fromLTWH(
+                                  b.x,
+                                  b.y,
+                                  b.width,
+                                  b.height,
+                                );
+                                final ctrl = bubbleTailControlGeometry(rect, b);
+                                final pt = Offset(
+                                  details.localPosition.dx / sx,
+                                  details.localPosition.dy / sy,
+                                );
+                                final tipX = b.hasCustomTailTip
+                                    ? b.tailTipOffsetX!
+                                    : ((ctrl.tip.dx - rect.center.dx) /
+                                            math.max(1.0, rect.width))
+                                        .clamp(
+                                        -TextStyleLimits.maxTailTipOffset,
+                                        TextStyleLimits.maxTailTipOffset,
+                                      );
+                                final tipY = b.hasCustomTailTip
+                                    ? b.tailTipOffsetY!
+                                    : ((ctrl.tip.dy - rect.center.dy) /
+                                            math.max(1.0, rect.height))
+                                        .clamp(
+                                        -TextStyleLimits.maxTailTipOffset,
+                                        TextStyleLimits.maxTailTipOffset,
+                                      );
+                                final angle = math.atan2(
+                                  (pt.dy - rect.center.dy) /
+                                      math.max(1.0, rect.height / 2),
+                                  (pt.dx - rect.center.dx) /
+                                      math.max(1.0, rect.width / 2),
+                                );
+                                _replaceBubbleDuringDrag(
+                                  b.copyWith(
+                                    tailTipOffsetX: tipX,
+                                    tailTipOffsetY: tipY,
+                                    tailBaseAngle: angle,
+                                  ),
+                                );
+                                return;
                             }
                             _replaceBubbleDuringDrag(
                               b.copyWith(
@@ -6454,30 +9633,35 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           },
                           onPanEnd: (_) {
                             _finishEdit();
-                            setState(() => _dragMode = null);
+                            _dragMode = null;
                             updateCanvasCursor();
                           },
                           onPanCancel: () {
                             _finishEdit();
-                            setState(() => _dragMode = null);
+                            _dragMode = null;
                             updateCanvasCursor();
                           },
-                          child: Container(
+                          child: SizedBox(
                             width: width,
                             height: height,
-                            decoration: BoxDecoration(
-                              border:
-                                  Border.all(color: AppColors.ink, width: 2),
-                              color: Colors.white,
-                            ),
                             child: Stack(
                               fit: StackFit.expand,
                               children: [
                                 RepaintBoundary(
-                                  child: RawImage(
-                                    image: activeBackgroundRaster,
-                                    fit: BoxFit.fill,
-                                    filterQuality: FilterQuality.high,
+                                  child: ValueListenableBuilder<int>(
+                                    valueListenable: _sourceImageRevision,
+                                    builder: (context, _, __) {
+                                      final bgRaster =
+                                          _activeSourcePageId == page.pageId &&
+                                                  _activeSourceImage != null
+                                              ? _activeSourceImage!
+                                              : page.image;
+                                      return RawImage(
+                                        image: bgRaster,
+                                        fit: BoxFit.fill,
+                                        filterQuality: FilterQuality.medium,
+                                      );
+                                    },
                                   ),
                                 ),
                                 RepaintBoundary(
@@ -6486,11 +9670,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                     painter: PagePainter(
                                       page: page,
                                       paintBackground: false,
-                                      sourceImage:
-                                          _activeSourcePageId == page.pageId
-                                              ? _activeSourceImage
-                                              : null,
+                                      sourceImage: null,
                                       showBubbles: _showRendered,
+                                      tailEditMode: _isTailEditActive,
                                       repaint: _canvasRevision,
                                       selectedIndex: !_showRendered ||
                                               !_selectionVisible ||
@@ -6509,49 +9691,64 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                     ),
                                   ),
                                 ),
-                                if (_loadingSourcePageId == page.pageId)
-                                  Positioned(
-                                    top: 10,
-                                    right: 10,
-                                    child: DecoratedBox(
-                                      decoration: BoxDecoration(
-                                        color: Colors.black.withOpacity(.72),
-                                        borderRadius: BorderRadius.circular(6),
-                                      ),
-                                      child: Padding(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 9,
-                                          vertical: 6,
+                                ValueListenableBuilder<int>(
+                                  valueListenable: _sourceImageRevision,
+                                  builder: (context, _, __) {
+                                    if (_loadingSourcePageId != page.pageId) {
+                                      return const SizedBox.shrink();
+                                    }
+                                    return Positioned(
+                                      top: 10,
+                                      right: 10,
+                                      child: DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          color: Colors.black.withOpacity(.72),
+                                          borderRadius:
+                                              BorderRadius.circular(6),
                                         ),
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            const SizedBox(
-                                              width: 13,
-                                              height: 13,
-                                              child: CircularProgressIndicator(
-                                                strokeWidth: 2,
-                                                color: Colors.white,
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 9,
+                                            vertical: 6,
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              const SizedBox(
+                                                width: 13,
+                                                height: 13,
+                                                child: RepaintBoundary(
+                                                  child:
+                                                      CircularProgressIndicator(
+                                                    strokeWidth: 2,
+                                                    color: Colors.white,
+                                                  ),
+                                                ),
                                               ),
-                                            ),
-                                            const SizedBox(width: 7),
-                                            LText(
-                                              '正在加载高清原图',
-                                              style: const TextStyle(
-                                                color: Colors.white,
-                                                fontSize: 11,
-                                                fontWeight: FontWeight.w700,
+                                              const SizedBox(width: 7),
+                                              LText(
+                                                '正在加载高清原图',
+                                                style: const TextStyle(
+                                                  color: Colors.white,
+                                                  fontSize: 11,
+                                                  fontWeight: FontWeight.w700,
+                                                ),
                                               ),
-                                            ),
-                                          ],
+                                            ],
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                  ),
-                              ],
+                                    );
+                                  },
+                                ),
+                                ],
+                              ),
                             ),
                           ),
                         ),
+                      ),
+                    ),
+                        ],
                       ),
                     ),
                   ),
@@ -6582,7 +9779,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 if (!compact) const SizedBox(width: 8),
                 if (!compact)
                   OutlinedButton.icon(
-                    onPressed: () => setState(() => _zoom = 1),
+                    onPressed: () {
+                      _canvasTransformController.value = Matrix4.identity();
+                      setState(() => _zoom = 1);
+                    },
                     icon: const Icon(Icons.fit_screen, size: 17),
                     label: LText('适应画布'),
                   ),
@@ -6618,522 +9818,1571 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     VoidCallback? onClose,
     bool allowClose = true,
   }) {
-    final bubble = _canvasSelection == _CanvasSelection.bubble ? _bubble : null;
-    if (bubble == null) {
-      return ColoredBox(
-        color: AppColors.panel,
-        child: Center(
-          child: SingleChildScrollView(
-            controller: controller,
-            padding: const EdgeInsets.all(24),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 300),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 56,
-                    height: 56,
-                    decoration: BoxDecoration(
-                      color: AppColors.blush,
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: const Icon(
-                      Icons.chat_bubble_outline,
-                      color: AppColors.pink,
-                      size: 28,
-                    ),
+    final selectedBubble =
+        _canvasSelection == _CanvasSelection.bubble ? _bubble : null;
+    final page = _page;
+    final fallbackBubble =
+        page != null && page.placements.isNotEmpty ? _bubble : null;
+    final emptyView = ColoredBox(
+      color: AppColors.panel,
+      child: Center(
+        child: SingleChildScrollView(
+          controller: selectedBubble == null ? controller : null,
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 300),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 56,
+                  height: 56,
+                  decoration: BoxDecoration(
+                    color: AppColors.blush,
+                    borderRadius: BorderRadius.circular(14),
                   ),
-                  const SizedBox(height: 16),
-                  LText(
-                    '点击画布对象开始编辑',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                  child: const Icon(
+                    Icons.chat_bubble_outline,
+                    color: AppColors.pink,
+                    size: 28,
                   ),
-                  const SizedBox(height: 8),
-                  LText(
-                    _page?.name ?? '请先添加图片',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: AppColors.muted,
-                      fontSize: 12,
-                    ),
+                ),
+                const SizedBox(height: 16),
+                LText(
+                  '点击画布对象开始编辑',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                ),
+                const SizedBox(height: 8),
+                LText(
+                  _page?.name ?? '请先添加图片',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AppColors.muted,
+                    fontSize: 12,
                   ),
-                  const SizedBox(height: 10),
-                  LText(
-                    '原图里已经存在的文字属于图片像素，不能直接编辑。你可以匹配字幕，也可以先添加一个空白气泡。',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: AppColors.muted,
-                      fontSize: 12,
-                      height: 1.5,
-                    ),
+                ),
+                const SizedBox(height: 10),
+                LText(
+                  '原图里已经存在的文字属于图片像素，不能直接编辑。你可以匹配字幕，也可以先添加一个空白气泡。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: AppColors.muted,
+                    fontSize: 12,
+                    height: 1.5,
                   ),
-                  const SizedBox(height: 18),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton.icon(
-                      onPressed: _showScriptEditor,
-                      icon: const Icon(Icons.description_outlined),
-                      label: LText('为图片匹配字幕'),
-                    ),
+                ),
+                const SizedBox(height: 18),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: _showScriptEditor,
+                    icon: const Icon(Icons.description_outlined),
+                    label: LText('为图片匹配字幕'),
                   ),
-                  const SizedBox(height: 8),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton.tonalIcon(
-                      onPressed: _page == null ? null : _addBubble,
-                      icon: const Icon(Icons.add_comment_outlined),
-                      label: LText('添加空白气泡'),
-                    ),
+                ),
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.tonalIcon(
+                    onPressed: _page == null ? null : _addBubble,
+                    icon: const Icon(Icons.add_comment_outlined),
+                    label: LText('添加空白气泡'),
                   ),
-                  const SizedBox(height: 8),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      onPressed: _page == null ? null : _addPlainText,
-                      icon: const Icon(Icons.text_fields),
-                      label: LText('添加文字'),
-                    ),
+                ),
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: _page == null ? null : _addPlainText,
+                    icon: const Icon(Icons.text_fields),
+                    label: LText('添加文字'),
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ),
-      );
+      ),
+    );
+    if (fallbackBubble == null || (controller != null && selectedBubble == null)) {
+      return emptyView;
     }
-    final page = _page!;
-    return ColoredBox(
+    final bubble = selectedBubble ?? fallbackBubble;
+    final isPlainText = bubble.shape == BubbleShape.plainText;
+    final allSectionsExpanded = _secBubbleOpen &&
+        _secTypographyOpen &&
+        _secTailOpen &&
+        _secAppearanceOpen;
+
+    void toggleInspectorUi(VoidCallback fn) {
+      fn();
+      _inspectorUiRevision.value++;
+    }
+
+    Widget accordionCard({
+      required Key key,
+      required IconData icon,
+      Color iconColor = AppColors.pink,
+      required String title,
+      String? summary,
+      Widget? summaryTrailing,
+      required bool expanded,
+      required VoidCallback onToggle,
+      required WidgetBuilder childBuilder,
+    }) =>
+        AnimatedAccordionCard(
+          key: key,
+          icon: icon,
+          iconColor: iconColor,
+          title: LText(
+            title,
+            style: const TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          summary: summary,
+          summaryTrailing: summaryTrailing,
+          expanded: expanded,
+          onToggle: onToggle,
+          childBuilder: childBuilder,
+        );
+
+    final customStyle = bubble.shape == BubbleShape.custom
+        ? CustomBubbleLibrary.instance.styleFor(bubble.customBubbleStyleId)
+        : null;
+    final bubbleSummary = bubble.shape == BubbleShape.custom
+        ? (customStyle?.name ?? '自定义气泡')
+        : bcsShapeName(bubble.shape);
+    final fontSummary = bubble.fontDisplayName ??
+        FontLibrary.instance.recordFor(bubble.fontFamily)?.displayName ??
+        bubble.fontFamily;
+    final sizeModeSummary = bubble.textSizeMode == TextSizeMode.fit
+        ? '自动'
+        : '${bubble.fontSize.round()}px';
+    final resolvedTailForSummary = effectiveTailStyle(
+      bubble.shape,
+      bubble.tailStyle,
+      customStyle: customStyle,
+    );
+    final effTailLength = effectiveTailLengthFor(
+      bubble,
+      customStyle: customStyle,
+    );
+    final effTailBend = effectiveTailBendFor(
+      bubble,
+      customStyle: customStyle,
+    );
+    final effTailWidth = effectiveTailWidthFor(
+      bubble,
+      customStyle: customStyle,
+    );
+    final tailSummary = switch (resolvedTailForSummary) {
+      TailStyle.none => '无尾',
+      TailStyle.curved => '弯尾 · ${effTailLength.toStringAsFixed(1)}x',
+      TailStyle.sharp => '尖尾 · ${effTailLength.toStringAsFixed(1)}x',
+      TailStyle.wavy => '波浪 · ${effTailLength.toStringAsFixed(1)}x',
+      TailStyle.electric => '闪电 · ${effTailLength.toStringAsFixed(1)}x',
+      TailStyle.thought => '圆珠 · ${effTailLength.toStringAsFixed(1)}x',
+      TailStyle.custom => () {
+          final ctId = effectiveCustomTailStyleId(
+            bubble,
+            customStyle: customStyle,
+          );
+          final ct = CustomTailLibrary.instance.styleFor(ctId);
+          return '${ct?.name ?? '自定义尾'} · ${effTailLength.toStringAsFixed(1)}x';
+        }(),
+      TailStyle.auto => '默认 · ${effTailLength.toStringAsFixed(1)}x',
+    };
+    final appearanceSummary =
+        '边框 ${bubble.strokeWidth.toStringAsFixed(bubble.strokeWidth % 1 == 0 ? 0 : 1)} · 底色 ${(bubble.fillOpacity * 100).round()}%';
+
+    final bubbleView = ColoredBox(
       color: AppColors.panel,
-      child: SingleChildScrollView(
-        controller: controller,
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 10, 8, 8),
+            child: Row(
               children: [
                 Expanded(
                   child: LText(
-                    bubble.shape == BubbleShape.plainText ? '文字属性' : '气泡属性',
+                    isPlainText ? '文字属性' : '气泡属性',
                     style: const TextStyle(
-                      fontSize: 17,
+                      fontSize: 16,
                       fontWeight: FontWeight.w800,
                     ),
                   ),
                 ),
+                if (!isPlainText)
+                  Tooltip(
+                    message: tr(
+                      allSectionsExpanded ? '折叠全部分区' : '展开全部分区',
+                    ),
+                    child: IconButton(
+                      key: const ValueKey('inspector-toggle-all-sections'),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => toggleInspectorUi(() {
+                        final next = !allSectionsExpanded;
+                        _secBubbleOpen = next;
+                        _secTypographyOpen = next;
+                        _secTailOpen = next;
+                        _secAppearanceOpen = next;
+                      }),
+                      icon: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 180),
+                        transitionBuilder: (child, anim) => ScaleTransition(
+                          scale: anim,
+                          child: FadeTransition(opacity: anim, child: child),
+                        ),
+                        child: Icon(
+                          allSectionsExpanded
+                              ? Icons.unfold_less
+                              : Icons.unfold_more,
+                          key: ValueKey<bool>(allSectionsExpanded),
+                          size: 18,
+                        ),
+                      ),
+                    ),
+                  ),
                 TextButton.icon(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                  ),
                   onPressed: _resetCurrentPageLayout,
-                  icon: const Icon(Icons.refresh, size: 17),
+                  icon: const Icon(Icons.refresh, size: 16),
                   label: LText('重置'),
                 ),
                 if (allowClose)
                   IconButton(
+                    visualDensity: VisualDensity.compact,
                     onPressed: onClose ??
                         () => setState(() => _inspectorVisible = false),
                     tooltip: tr('关闭属性面板'),
-                    icon: const Icon(Icons.close, size: 19),
+                    icon: const Icon(Icons.close, size: 18),
                   ),
               ],
             ),
-            const SizedBox(height: 6),
-            LText(
-                switch (bubble.shape) {
-                  BubbleShape.ellipse => '对话气泡 · 经典椭圆与四向弯尾（日常对白）',
-                  BubbleShape.thought => '心理气泡 · 蓬松云团与弧线圆珠尾（脑内思考/吐槽）',
-                  BubbleShape.softGlow => '柔雾气泡 · 纯净无框羽化柔光（回忆/深情/梦境）',
-                  BubbleShape.whisper => '耳语气泡 · 清晰细虚线与柔和弯尾（悄悄话/虚弱）',
-                  BubbleShape.wavy => '颤抖气泡 · 舒展大波浪轮廓与颤尾（害怕/哭腔/结巴）',
-                  BubbleShape.shout => '惊喊气泡 · 紧绷爆发尖刺与利落尖尾（大喊/怒吼）',
-                  BubbleShape.flash => '闪光气泡 · 高密度日漫海胆放射针（瞬间震惊/顿悟）',
-                  BubbleShape.gloom => '暗黑气泡 · 纯黑反白压迫框与外白描边（杀气/黑化/绝望）',
-                  BubbleShape.electric => '电波气泡 · 切角通讯框与闪电折线尾（电话/广播/系统）',
-                  BubbleShape.rounded => '旁白框 · 纯黑直角框，无尾巴（解说/转场）',
-                  BubbleShape.plainText => '纯文字 · 无底色、无边框、无尾巴（拟声词/贴字）',
-                },
-                style: const TextStyle(color: AppColors.muted, fontSize: 11)),
-            if (!compact) ...[
-              const SizedBox(height: 4),
-              LText(
-                '文本内容',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-              ),
-              const SizedBox(height: 7),
-            ],
-            BubbleTextEditor(
-              key: ValueKey(
-                '${page.pageId}-${bubble.caption.bubbleId}',
-              ),
-              editorId: '${page.pageId}-${bubble.caption.bubbleId}',
-              text: bubble.caption.text,
-              compact: compact,
-              onTap: () {},
-              onUndo: _undo,
-              onRedo: _redo,
-              onCommit: _finishEdit,
-              onChanged: (value) => _editText(_bubble ?? bubble, value),
-            ),
-            const SizedBox(height: 14),
-            Row(
-              children: [
-                Expanded(
-                  child: LText(
-                    '气泡样式',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: SingleChildScrollView(
+              controller: controller,
+              padding: const EdgeInsets.fromLTRB(14, 10, 14, 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  LText(
+                      switch (bubble.shape) {
+                        BubbleShape.ellipse => '对话气泡 · 经典椭圆与四向弯尾（日常对白）',
+                        BubbleShape.thought => '心理气泡 · 蓬松云团与弧线圆珠尾（脑内思考/吐槽）',
+                        BubbleShape.softGlow => '柔雾气泡 · 纯净无框羽化柔光（回忆/深情/梦境）',
+                        BubbleShape.whisper => '耳语气泡 · 清晰细虚线与柔和弯尾（悄悄话/虚弱）',
+                        BubbleShape.wavy => '颤抖气泡 · 舒展大波浪轮廓与颤尾（害怕/哭腔/结巴）',
+                        BubbleShape.shout => '惊喊气泡 · 紧绷爆发尖刺与利落尖尾（大喊/怒吼）',
+                        BubbleShape.flash => '闪光气泡 · 高密度日漫海胆放射针（瞬间震惊/顿悟）',
+                        BubbleShape.gloom => '暗黑气泡 · 纯黑反白压迫框与外白描边（杀气/黑化/绝望）',
+                        BubbleShape.electric => '电波气泡 · 切角通讯框与闪电折线尾（电话/广播/系统）',
+                        BubbleShape.rounded => '旁白框 · 纯黑直角框，无尾巴（解说/转场）',
+                        BubbleShape.plainText => '纯文字 · 无底色、无边框、无尾巴（拟声词/贴字）',
+                        BubbleShape.custom => () {
+                            if (customStyle == null) {
+                              return '自定义气泡 · 请在下方选择或导入自定义样式';
+                            }
+                            final mode = customStyle.scaleMode ==
+                                    CustomBubbleScaleMode.nineSlice
+                                ? '九宫格'
+                                : '拉伸';
+                            final guide = customStyle.effectiveUsageGuide;
+                            return guide.isEmpty
+                                ? '自定义气泡 · ${customStyle.name}（$mode）'
+                                : '自定义气泡 · ${customStyle.name}（$mode）— $guide';
+                          }(),
+                      },
+                      style: const TextStyle(
+                        color: AppColors.muted,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w500,
+                      )),
+                  if (!compact) ...[
+                    const SizedBox(height: 6),
+                    LText(
+                      '文本内容',
+                      style:
+                          TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                     ),
+                    const SizedBox(height: 6),
+                  ],
+                  BubbleTextEditor(
+                    key: const ValueKey('bubble-text-editor'),
+                    editorId: '${page!.pageId}-${bubble.caption.bubbleId}',
+                    text: bubble.caption.text,
+                    compact: compact,
+                    onTap: () {},
+                    onUndo: _undo,
+                    onRedo: _redo,
+                    onCommit: _finishEdit,
+                    onChanged: (value) => _editText(_bubble ?? bubble, value),
                   ),
-                ),
-                if (bubble.shape != BubbleShape.plainText)
-                  InkWell(
-                    onTap: () => _applyMoodPreset(bubble),
-                    borderRadius: BorderRadius.circular(6),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(
-                            Icons.auto_awesome,
-                            size: 13,
-                            color: AppColors.pink,
+                  const SizedBox(height: 10),
+                  accordionCard(
+                    key: const ValueKey('inspector-section-bubble'),
+                    icon: Icons.chat_bubble_outline,
+                    title: '气泡样式',
+                    summary: bubbleSummary,
+                    expanded: _secBubbleOpen,
+                    onToggle: () =>
+                        toggleInspectorUi(() => _secBubbleOpen = !_secBubbleOpen),
+                    childBuilder: (context) => Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (!isPlainText) ...[
+                          Row(
+                            children: [
+                              const Spacer(),
+                              InkWell(
+                                onTap: () => _applyMoodPreset(_bubble ?? bubble),
+                                borderRadius: BorderRadius.circular(6),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(
+                                        Icons.auto_awesome,
+                                        size: 13,
+                                        color: AppColors.pink,
+                                      ),
+                                      const SizedBox(width: 3),
+                                      LText(
+                                        '配推荐字体',
+                                        style: const TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                          color: AppColors.pink,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                          const SizedBox(width: 3),
-                          LText(
-                            '配推荐字体',
-                            style: const TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              color: AppColors.pink,
+                          const SizedBox(height: 6),
+                        ],
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  const orderedShapes = [
+                    BubbleShape.ellipse,
+                    BubbleShape.thought,
+                    BubbleShape.softGlow,
+                    BubbleShape.whisper,
+                    BubbleShape.wavy,
+                    BubbleShape.shout,
+                    BubbleShape.flash,
+                    BubbleShape.gloom,
+                    BubbleShape.electric,
+                    BubbleShape.rounded,
+                    BubbleShape.plainText,
+                  ];
+                  final columns =
+                      compact || constraints.maxWidth < 252 ? 3 : 4;
+                  const gap = 6.0;
+                  final cellWidth = math.max(
+                    44.0,
+                    (constraints.maxWidth - gap * (columns - 1)) / columns,
+                  );
+                  return Wrap(
+                    spacing: gap,
+                    runSpacing: gap,
+                    children: [
+                      for (final shape in orderedShapes)
+                        SizedBox(
+                          width: cellWidth,
+                          child: _shapeButton(shape, bubble, compact: compact),
+                        ),
+                    ],
+                  );
+                },
+              ),
+              const SizedBox(height: 10),
+              ValueListenableBuilder<int>(
+                valueListenable: CustomBubbleLibrary.instance.revision,
+                builder: (context, _, __) {
+                  final customStyles = CustomBubbleLibrary.instance.styles;
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                              child: LText(
+                                customStyles.isEmpty
+                                    ? '气泡组合（框 + 尾巴 / 纯气泡框）'
+                                    : '气泡组合（${customStyles.length} 款）',
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppColors.muted,
+                                ),
+                              ),
+                            ),
+                            if (bubble.shape != BubbleShape.plainText)
+                              TextButton.icon(
+                                key: const ValueKey('save-current-bubble-combo'),
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                  ),
+                                ),
+                                onPressed: () =>
+                                    _saveCurrentBubbleAsCombo(_bubble ?? bubble),
+                                icon: const Icon(
+                                  Icons.bookmark_add_outlined,
+                                  size: 13.5,
+                                ),
+                                label: LText(
+                                  '存为常用组合',
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: FilledButton.tonalIcon(
+                                key: const ValueKey('open-custom-bubble-manager'),
+                                style: FilledButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 8,
+                                  ),
+                                ),
+                                onPressed: () async {
+                                  final picked =
+                                      await showCustomBubbleManagerDialog(
+                                    context,
+                                    activeStyleId: bubble.customBubbleStyleId,
+                                  );
+                                  if (picked == null || !mounted) return;
+                                  await _applyCustomBubbleCombo(picked);
+                                },
+                                icon: const Icon(
+                                  Icons.auto_awesome_mosaic_outlined,
+                                  size: 15,
+                                ),
+                                label: LText(
+                                  '气泡组合工作室',
+                                  style: const TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Tooltip(
+                              message: tr('直接新建气泡组合（框+尾巴 / 纯气泡框）'),
+                              child: OutlinedButton(
+                                key: const ValueKey('open-bubble-frame-editor'),
+                                style: OutlinedButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  minimumSize: const Size(38, 34),
+                                  padding:
+                                      const EdgeInsets.symmetric(horizontal: 8),
+                                ),
+                                onPressed: () async {
+                                  final created =
+                                      await showBubbleFrameEditorDialog(context);
+                                  if (created == null || !mounted) return;
+                                  await _applyCustomBubbleCombo(created);
+                                },
+                                child: const Icon(Icons.draw_outlined, size: 15),
+                              ),
+                            ),
+                          const SizedBox(width: 6),
+                          Tooltip(
+                            message: tr('设置 AI 允许使用的气泡白名单'),
+                            child: OutlinedButton(
+                              key: const ValueKey('open-ai-bubble-policy'),
+                              style: OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                minimumSize: const Size(38, 34),
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 8),
+                              ),
+                              onPressed: _openAiBubblePolicy,
+                              child: const Icon(Icons.checklist_rtl, size: 15),
                             ),
                           ),
                         ],
                       ),
-                    ),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            LayoutBuilder(
-              builder: (context, constraints) {
-                const orderedShapes = [
-                  BubbleShape.ellipse,
-                  BubbleShape.thought,
-                  BubbleShape.softGlow,
-                  BubbleShape.whisper,
-                  BubbleShape.wavy,
-                  BubbleShape.shout,
-                  BubbleShape.flash,
-                  BubbleShape.gloom,
-                  BubbleShape.electric,
-                  BubbleShape.rounded,
-                  BubbleShape.plainText,
-                ];
-                final columns =
-                    compact || constraints.maxWidth < 252 ? 3 : 4;
-                const gap = 6.0;
-                final cellWidth = math.max(
-                  44.0,
-                  (constraints.maxWidth - gap * (columns - 1)) / columns,
-                );
-                return Wrap(
-                  spacing: gap,
-                  runSpacing: gap,
-                  children: [
-                    for (final shape in orderedShapes)
-                      SizedBox(
-                        width: cellWidth,
-                        child: _shapeButton(shape, bubble, compact: compact),
-                      ),
-                  ],
-                );
-              },
-            ),
-            const SizedBox(height: 15),
-            Row(children: [
-              Expanded(
-                  child: OutlinedButton.icon(
-                      onPressed: _importFont,
-                      icon: const Icon(Icons.font_download_outlined),
-                      label: Text(
-                          bubble.fontDisplayName ??
-                              FontLibrary.instance
-                                  .recordFor(bubble.fontFamily)
-                                  ?.displayName ??
-                              bubble.fontFamily,
-                          overflow: TextOverflow.ellipsis))),
-              IconButton(
-                  onPressed: _importFont,
-                  tooltip: '搜索 / 导入 / 收藏字体',
-                  icon: const Icon(Icons.manage_search)),
-            ]),
-            FutureBuilder<FontResolution>(
-                future: FontLibrary.instance.resolve(bubble.fontFamily,
-                    assetId: bubble.fontAssetId, text: bubble.caption.text),
-                builder: (context, result) => result.data?.hasWarning == true
-                    ? Text(
-                        result.data!.missingFont
-                            ? '缺失字体：正在临时使用思源黑体，原字体标识保留'
-                            : '当前字体存在缺字：${result.data!.missingGlyphs.length} 字',
-                        style: const TextStyle(
-                            color: Colors.deepOrange, fontSize: 11))
-                    : const SizedBox.shrink()),
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 2,
-              runSpacing: 7,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                SizedBox(
-                  width: 70,
-                  child: LText(
-                    '字体颜色',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-                for (final color in const [
-                  Color(0xff141518),
-                  Color(0xffffffff),
-                  Color(0xffd52f4f),
-                  Color(0xff356db5),
-                  Color(0xffe94d72),
-                  Color(0xffe7a329),
-                ])
-                  Padding(
-                    padding: const EdgeInsets.only(right: 7),
-                    child: InkWell(
-                      onTap: () => _replaceBubble(
-                        bubble.copyWith(fontColorValue: color.value),
-                        remember: true,
-                      ),
-                      borderRadius: BorderRadius.circular(18),
-                      child: Container(
-                        width: 28,
-                        height: 28,
-                        decoration: BoxDecoration(
-                          color: color,
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: bubble.fontColorValue == color.value
-                                ? AppColors.pink
-                                : AppColors.line,
-                            width: bubble.fontColorValue == color.value ? 3 : 1,
+                      if (customStyles.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final style in customStyles)
+                                _customBubbleChip(style, bubble,
+                                    compact: compact),
+                            ],
                           ),
                         ),
+                    ],
+                  );
+                },
+              ),
+                      ],
+                    ),
+                  ),
+                  if (!isPlainText)
+                    accordionCard(
+                      key: const ValueKey('inspector-section-tail'),
+                      icon: Icons.near_me_outlined,
+                      iconColor: const Color(0xff0284c7),
+                      title: '尾巴设置',
+                      summary: tailSummary,
+                      expanded: _secTailOpen,
+                      onToggle: () =>
+                          toggleInspectorUi(() => _secTailOpen = !_secTailOpen),
+                      childBuilder: (context) {
+                          final resolvedTail = resolvedTailForSummary;
+                          final hasVisibleTail = resolvedTail != TailStyle.none;
+                          final hasTailChanges =
+                              bubble.tailStyle != TailStyle.auto ||
+                                  bubble.customTailStyleId != null ||
+                                  (bubble.tailLength -
+                                              TextStyleLimits.defaultTailLength)
+                                          .abs() >
+                                      0.001 ||
+                                  bubble.hasCustomTailGeometry;
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      customStyle != null
+                                          ? '组合默认：${customStyle.comboSummaryLabel(customTailName: CustomTailLibrary.instance.styleFor(customStyle.defaultCustomTailStyleId)?.name)}'
+                                          : '当前格尾巴样式与指向',
+                                      style: const TextStyle(
+                                        fontSize: 11,
+                                        color: AppColors.muted,
+                                      ),
+                                    ),
+                                  ),
+                                  Tooltip(
+                                    message: tr(
+                                        '连接外部 AI Agent (MCP) 自动导入并微调气泡与尾巴'),
+                                    child: IconButton(
+                                      key: const ValueKey(
+                                        'tail-open-mcp-dialog',
+                                      ),
+                                      visualDensity: VisualDensity.compact,
+                                      padding: EdgeInsets.zero,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 28,
+                                        minHeight: 28,
+                                      ),
+                                      onPressed: () => showAgentActivityDialog(
+                                        context,
+                                        onUndo:
+                                            _undoStack.isEmpty ? null : _undo,
+                                        onOpenSettings: _showSettings,
+                                      ),
+                                      icon: const Icon(
+                                        Icons.smart_toy_outlined,
+                                        size: 16,
+                                        color: AppColors.pink,
+                                      ),
+                                    ),
+                                  ),
+                                  if (hasTailChanges)
+                                    TextButton(
+                                      style: TextButton.styleFrom(
+                                        visualDensity: VisualDensity.compact,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                        ),
+                                      ),
+                                      onPressed: () {
+                                        final current = _bubble ?? bubble;
+                                        _replaceBubble(
+                                          current.copyWith(
+                                            tailStyle: TailStyle.auto,
+                                            customTailStyleId: null,
+                                            tailLength:
+                                                TextStyleLimits.defaultTailLength,
+                                            tailTipOffsetX: null,
+                                            tailTipOffsetY: null,
+                                            tailBaseAngle: null,
+                                            tailBend:
+                                                TextStyleLimits.defaultTailBend,
+                                            tailWidth:
+                                                TextStyleLimits.defaultTailWidth,
+                                          ),
+                                          remember: true,
+                                        );
+                                      },
+                                      child: LText(
+                                        '恢复默认',
+                                        style: const TextStyle(fontSize: 11),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                          if (hasVisibleTail) ...[
+                            const SizedBox(height: 6),
+                            SizedBox(
+                              width: double.infinity,
+                              child: _isTailEditActive
+                                  ? FilledButton.icon(
+                                      key: const ValueKey(
+                                        'toggle-tail-edit-mode',
+                                      ),
+                                      style: FilledButton.styleFrom(
+                                        backgroundColor:
+                                            const Color(0xff0284c7),
+                                        foregroundColor: Colors.white,
+                                        visualDensity: VisualDensity.compact,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 8,
+                                        ),
+                                      ),
+                                      onPressed: () => _setTailEditMode(false),
+                                      icon: const Icon(
+                                        Icons.check_circle_outline,
+                                        size: 16,
+                                      ),
+                                      label: LText(
+                                        '正在画布调尾巴 · 点击切回调框 (Esc)',
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                    )
+                                  : FilledButton.tonalIcon(
+                                      key: const ValueKey(
+                                        'toggle-tail-edit-mode',
+                                      ),
+                                      style: FilledButton.styleFrom(
+                                        backgroundColor:
+                                            const Color(0xffe0f2fe),
+                                        foregroundColor:
+                                            const Color(0xff0369a1),
+                                        visualDensity: VisualDensity.compact,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 8,
+                                        ),
+                                      ),
+                                      onPressed: () => _setTailEditMode(true),
+                                      icon: const Icon(
+                                        Icons.near_me_outlined,
+                                        size: 16,
+                                      ),
+                                      label: LText(
+                                        '开启画布调尾巴（与调框分离防误触）',
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                    ),
+                            ),
+                            SmoothCollapse(
+                              expanded: _isTailEditActive,
+                              child: Padding(
+                                padding: const EdgeInsets.only(top: 5),
+                                child: Container(
+                                  width: double.infinity,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xfff0f9ff),
+                                    borderRadius: BorderRadius.circular(6),
+                                    border: Border.all(
+                                      color: const Color(0xffbae6fd),
+                                    ),
+                                  ),
+                                  child: const Text(
+                                    '已锁定气泡框：青菱形拖尾尖(360°) · 橙点掰弯 · 边点滑根 · 双击尾尖重置',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: Color(0xff0369a1),
+                                      fontWeight: FontWeight.w400,
+                                      fontVariations: [
+                                        FontVariation('wght', 600),
+                                      ],
+                                      height: 1.35,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final item in const [
+                                (TailStyle.auto, '默认'),
+                                (TailStyle.none, '无尾'),
+                                (TailStyle.curved, '弯尾'),
+                                (TailStyle.sharp, '尖尾'),
+                                (TailStyle.wavy, '波浪'),
+                                (TailStyle.electric, '闪电'),
+                                (TailStyle.thought, '圆珠'),
+                              ])
+                                _tailStyleChip(item.$1, item.$2, bubble),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          ValueListenableBuilder<int>(
+                            valueListenable: CustomTailLibrary.instance.revision,
+                            builder: (context, _, __) {
+                              final customTails =
+                                  CustomTailLibrary.instance.styles;
+                              final activeCustomTail =
+                                  bubble.tailStyle == TailStyle.custom
+                                      ? CustomTailLibrary.instance
+                                          .styleFor(bubble.customTailStyleId)
+                                      : null;
+                              return Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: FilledButton.tonalIcon(
+                                          key: const ValueKey(
+                                            'import-tail-image-quick',
+                                          ),
+                                          style: FilledButton.styleFrom(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                              vertical: 6,
+                                            ),
+                                          ),
+                                          onPressed: () async {
+                                            final messenger =
+                                                ScaffoldMessenger.of(context);
+                                            final saved =
+                                                await showImportCustomTailImageFlow(
+                                              context,
+                                            );
+                                            if (saved == null || !mounted) {
+                                              return;
+                                            }
+                                            final current = _bubble;
+                                            if (current == null || !mounted) {
+                                              return;
+                                            }
+                                            _replaceBubble(
+                                              current.copyWith(
+                                                tailStyle: TailStyle.custom,
+                                                customTailStyleId: saved.id,
+                                              ),
+                                              remember: true,
+                                            );
+                                            messenger.showSnackBar(
+                                              _quickFeedback(
+                                                '已导入并应用图片尾巴「${saved.name}」',
+                                              ),
+                                            );
+                                          },
+                                          icon: const Icon(
+                                            Icons.add_photo_alternate_outlined,
+                                            size: 14,
+                                          ),
+                                          label: LText(
+                                            '导入图片尾巴',
+                                            style: const TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: FilledButton.tonalIcon(
+                                          key: const ValueKey(
+                                            'open-tail-editor',
+                                          ),
+                                          style: FilledButton.styleFrom(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                              vertical: 6,
+                                            ),
+                                          ),
+                                          onPressed: () async {
+                                            final saved = activeCustomTail !=
+                                                        null &&
+                                                    activeCustomTail.isImage
+                                                ? await showEditCustomTailImageDialog(
+                                                    context,
+                                                    activeCustomTail,
+                                                  )
+                                                : await showTailEditorDialog(
+                                                    context,
+                                                    existing: activeCustomTail,
+                                                  );
+                                            if (saved == null || !mounted) {
+                                              return;
+                                            }
+                                            await CustomTailLibrary.instance
+                                                .ensureDecoded(saved);
+                                            final current = _bubble;
+                                            if (current == null || !mounted) {
+                                              return;
+                                            }
+                                            _replaceBubble(
+                                              current.copyWith(
+                                                tailStyle: TailStyle.custom,
+                                                customTailStyleId: saved.id,
+                                              ),
+                                              remember: true,
+                                            );
+                                          },
+                                          icon: const Icon(
+                                            Icons.gesture_rounded,
+                                            size: 14,
+                                          ),
+                                          label: LText(
+                                            activeCustomTail == null
+                                                ? '自绘尾巴'
+                                                : '编辑当前尾巴',
+                                            style: const TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: OutlinedButton.icon(
+                                          key: const ValueKey(
+                                            'open-custom-tail-manager',
+                                          ),
+                                          style: OutlinedButton.styleFrom(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                              vertical: 6,
+                                            ),
+                                          ),
+                                          onPressed: () async {
+                                            final picked =
+                                                await showCustomTailManagerDialog(
+                                              context,
+                                              activeTailId:
+                                                  bubble.customTailStyleId,
+                                            );
+                                            if (picked == null || !mounted) {
+                                              return;
+                                            }
+                                            await CustomTailLibrary.instance
+                                                .ensureDecoded(picked);
+                                            final current = _bubble;
+                                            if (current == null || !mounted) {
+                                              return;
+                                            }
+                                            _replaceBubble(
+                                              current.copyWith(
+                                                tailStyle: TailStyle.custom,
+                                                customTailStyleId: picked.id,
+                                              ),
+                                              remember: true,
+                                            );
+                                          },
+                                          icon: const Icon(
+                                            Icons.collections_bookmark_outlined,
+                                            size: 14,
+                                          ),
+                                          label: LText(
+                                            customTails.isEmpty
+                                                ? '尾巴库'
+                                                : '尾巴库(${customTails.length})',
+                                            style: const TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: OutlinedButton.icon(
+                                          key: const ValueKey(
+                                            'import-tail-pack-quick',
+                                          ),
+                                          style: OutlinedButton.styleFrom(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                              vertical: 6,
+                                            ),
+                                          ),
+                                          onPressed: () async {
+                                            final messenger =
+                                                ScaffoldMessenger.of(context);
+                                            try {
+                                              final imported =
+                                                  await showImportCustomTailPackFlow(
+                                                context,
+                                              );
+                                              if (imported == null ||
+                                                  imported.isEmpty ||
+                                                  !mounted) {
+                                                return;
+                                              }
+                                              final first = imported.first;
+                                              await CustomTailLibrary.instance
+                                                  .ensureDecoded(first);
+                                              final current = _bubble;
+                                              if (current != null && mounted) {
+                                                _replaceBubble(
+                                                  current.copyWith(
+                                                    tailStyle: TailStyle.custom,
+                                                    customTailStyleId: first.id,
+                                                  ),
+                                                  remember: true,
+                                                );
+                                              }
+                                              if (mounted) {
+                                                messenger.showSnackBar(
+                                                  _quickFeedback(
+                                                    '已导入 ${imported.length} 款尾巴并应用「${first.name}」',
+                                                  ),
+                                                );
+                                              }
+                                            } catch (error) {
+                                              if (mounted) {
+                                                messenger.showSnackBar(
+                                                  _quickFeedback(
+                                                    '导入尾巴分享包失败：$error',
+                                                  ),
+                                                );
+                                              }
+                                            }
+                                          },
+                                          icon: const Icon(
+                                            Icons.file_upload_outlined,
+                                            size: 14,
+                                          ),
+                                          label: LText(
+                                            '导入尾巴包',
+                                            style: const TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  if (customTails.isNotEmpty)
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 6),
+                                      child: Wrap(
+                                        spacing: 6,
+                                        runSpacing: 6,
+                                        children: [
+                                          for (final ct in customTails)
+                                            _customTailStyleChip(ct, bubble),
+                                        ],
+                                      ),
+                                    ),
+                                ],
+                              );
+                            },
+                          ),
+                          if (hasVisibleTail) ...[
+                            const SizedBox(height: 10),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: LText(
+                                    bubble.hasCustomTailTip
+                                        ? '一键快指（当前为画布自由尾）'
+                                        : '指向方向（快速定位）',
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                for (final item in const [
+                                  (Icons.south_west, TailDirection.downLeft, '左下'),
+                                  (Icons.north_west, TailDirection.upLeft, '左上'),
+                                  (Icons.north_east, TailDirection.upRight, '右上'),
+                                  (Icons.south_east, TailDirection.downRight, '右下'),
+                                ])
+                                  Expanded(
+                                    child: Padding(
+                                      padding: const EdgeInsets.only(right: 5),
+                                      child: IconButton.filledTonal(
+                                        onPressed: () {
+                                          final current = _bubble ?? bubble;
+                                          _replaceBubble(
+                                            current.copyWith(
+                                              tailDirection: item.$2,
+                                              tailTipOffsetX: null,
+                                              tailTipOffsetY: null,
+                                              tailBaseAngle: null,
+                                            ),
+                                            remember: true,
+                                          );
+                                        },
+                                        tooltip: tr(item.$3),
+                                        icon: Icon(item.$1, size: compact ? 16 : 18),
+                                        style: IconButton.styleFrom(
+                                          minimumSize: compact
+                                              ? const Size(34, 34)
+                                              : null,
+                                          padding: compact
+                                              ? EdgeInsets.zero
+                                              : null,
+                                          backgroundColor:
+                                              !bubble.hasCustomTailTip &&
+                                                      bubble.tailDirection ==
+                                                          item.$2
+                                                  ? AppColors.blush
+                                                  : Colors.white,
+                                          side: BorderSide(
+                                            color: !bubble.hasCustomTailTip &&
+                                                    bubble.tailDirection ==
+                                                        item.$2
+                                                ? AppColors.pink
+                                                : AppColors.line,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            _sliderRow(
+                              '尾巴长度',
+                              effTailLength,
+                              TextStyleLimits.minTailLength,
+                              TextStyleLimits.maxTailLength,
+                              (value) {
+                                final current = _bubble;
+                                if (current == null ||
+                                    current.tailLength == value) {
+                                  return;
+                                }
+                                if (current.hasCustomTailTip) {
+                                  final rect = Rect.fromLTWH(
+                                    current.x,
+                                    current.y,
+                                    current.width,
+                                    current.height,
+                                  );
+                                  final ctrl = bubbleTailControlGeometry(
+                                    rect,
+                                    current,
+                                  );
+                                  final shortest =
+                                      math.max(1.0, rect.shortestSide);
+                                  final nominalReach =
+                                      math.max(18.0, shortest * 0.25);
+                                  final vec = ctrl.tip - ctrl.baseEdgePoint;
+                                  var dir = vec.distance > 4.0
+                                      ? vec / vec.distance
+                                      : ctrl.outwardNormal;
+                                  // Guard against a previously inward-collapsed vector
+                                  if (dir.dx * ctrl.outwardNormal.dx +
+                                          dir.dy * ctrl.outwardNormal.dy <
+                                      -0.15) {
+                                    dir = ctrl.outwardNormal;
+                                  }
+                                  final scaledTip = ctrl.baseEdgePoint +
+                                      dir * (nominalReach * value);
+                                  final nextX =
+                                      ((scaledTip.dx - rect.center.dx) /
+                                              math.max(1.0, rect.width))
+                                          .clamp(
+                                    -TextStyleLimits.maxTailTipOffset,
+                                    TextStyleLimits.maxTailTipOffset,
+                                  );
+                                  final nextY =
+                                      ((scaledTip.dy - rect.center.dy) /
+                                              math.max(1.0, rect.height))
+                                          .clamp(
+                                    -TextStyleLimits.maxTailTipOffset,
+                                    TextStyleLimits.maxTailTipOffset,
+                                  );
+                                  _replaceBubble(
+                                    current.copyWith(
+                                      tailLength: value,
+                                      tailTipOffsetX: nextX,
+                                      tailTipOffsetY: nextY,
+                                    ),
+                                    deferCommit: true,
+                                  );
+                                  return;
+                                }
+                                _replaceBubble(
+                                  current.copyWith(tailLength: value),
+                                  deferCommit: true,
+                                );
+                              },
+                              suffix: 'x',
+                            ),
+                            Builder(
+                              builder: (context) {
+                                final advancedTailOpen =
+                                    _showAdvancedTailSliders;
+                                return Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    InkWell(
+                                      borderRadius: BorderRadius.circular(6),
+                                      onTap: () => toggleInspectorUi(
+                                        () => _showAdvancedTailSliders =
+                                            !_showAdvancedTailSliders,
+                                      ),
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          vertical: 4,
+                                          horizontal: 2,
+                                        ),
+                                        child: Row(
+                                          children: [
+                                            SmoothChevron(
+                                              expanded: advancedTailOpen,
+                                              size: 16,
+                                            ),
+                                            const SizedBox(width: 4),
+                                            LText(
+                                              '更多尾巴微调（粗细 / 弯度）',
+                                              style: const TextStyle(
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w600,
+                                                color: AppColors.muted,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                    SmoothCollapse(
+                                      expanded: advancedTailOpen,
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          _sliderRow(
+                                            '尾根粗细',
+                                            effTailWidth,
+                                            TextStyleLimits.minTailWidth,
+                                            TextStyleLimits.maxTailWidth,
+                                            (value) {
+                                              final current = _bubble;
+                                              if (current == null ||
+                                                  current.tailWidth == value) {
+                                                return;
+                                              }
+                                              _replaceBubble(
+                                                current.copyWith(
+                                                  tailWidth: value,
+                                                ),
+                                                deferCommit: true,
+                                              );
+                                            },
+                                            suffix: 'x',
+                                          ),
+                                          _sliderRow(
+                                            '尾巴弯度',
+                                            effTailBend,
+                                            TextStyleLimits.minTailBend,
+                                            TextStyleLimits.maxTailBend,
+                                            (value) {
+                                              final current = _bubble;
+                                              if (current == null) return;
+                                              final snapped = value.abs() < 0.04
+                                                  ? 0.0
+                                                  : value;
+                                              if (current.tailBend == snapped) {
+                                                return;
+                                              }
+                                              _replaceBubble(
+                                                current.copyWith(
+                                                  tailBend: snapped,
+                                                ),
+                                                deferCommit: true,
+                                              );
+                                            },
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                );
+                              },
+                            ),
+                          ],
+                        ],
+                      );
+                    },
+                  ),
+                  accordionCard(
+                    key: const ValueKey('inspector-section-typography'),
+                    icon: Icons.text_fields,
+                    title: '文字排版',
+                    summary: '$fontSummary · $sizeModeSummary',
+                    summaryTrailing: Container(
+                      width: 11,
+                      height: 11,
+                      decoration: BoxDecoration(
+                        color: Color(bubble.fontColorValue),
+                        shape: BoxShape.circle,
+                        border: Border.all(color: AppColors.line),
+                      ),
+                    ),
+                    expanded: isPlainText
+                        ? _secPlainTextTypographyOpen
+                        : _secTypographyOpen,
+                    onToggle: () => toggleInspectorUi(() {
+                      if (isPlainText) {
+                        _secPlainTextTypographyOpen =
+                            !_secPlainTextTypographyOpen;
+                      } else {
+                        _secTypographyOpen = !_secTypographyOpen;
+                      }
+                    }),
+                    childBuilder: (context) => Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+              Row(children: [
+                Expanded(
+                    child: OutlinedButton.icon(
+                        onPressed: _importFont,
+                        icon: const Icon(Icons.font_download_outlined),
+                        label: Text(
+                            bubble.fontDisplayName ??
+                                FontLibrary.instance
+                                    .recordFor(bubble.fontFamily)
+                                    ?.displayName ??
+                                bubble.fontFamily,
+                            overflow: TextOverflow.ellipsis))),
+                IconButton(
+                    onPressed: _importFont,
+                    tooltip: '搜索 / 导入 / 收藏字体',
+                    icon: const Icon(Icons.manage_search)),
+              ]),
+              Builder(builder: (context) {
+                Widget warningWidget(FontResolution? res) =>
+                    res?.hasWarning == true
+                        ? Text(
+                            res!.missingFont
+                                ? '缺失字体：正在临时使用思源黑体，原字体标识保留'
+                                : '当前字体存在缺字：${res.missingGlyphs.length} 字',
+                            style: const TextStyle(
+                                color: Colors.deepOrange, fontSize: 11))
+                        : const SizedBox.shrink();
+                final cachedRes = FontLibrary.instance.resolveCached(
+                  bubble.fontFamily,
+                  assetId: bubble.fontAssetId,
+                  text: bubble.caption.text,
+                );
+                if (cachedRes != null) return warningWidget(cachedRes);
+                final resKey =
+                    '${bubble.fontFamily}|${bubble.fontAssetId ?? ''}|${bubble.caption.text}';
+                if (_cachedFontResKey != resKey ||
+                    _cachedFontResFuture == null) {
+                  _cachedFontResKey = resKey;
+                  _cachedFontResFuture = FontLibrary.instance.resolve(
+                    bubble.fontFamily,
+                    assetId: bubble.fontAssetId,
+                    text: bubble.caption.text,
+                  );
+                }
+                return FutureBuilder<FontResolution>(
+                  future: _cachedFontResFuture,
+                  builder: (context, result) => warningWidget(result.data),
+                );
+              }),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 2,
+                runSpacing: 7,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  SizedBox(
+                    width: 70,
+                    child: LText(
+                      '字体颜色',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
                   ),
-                IconButton.outlined(
-                  onPressed: () => _pickFontColor(bubble),
-                  tooltip: tr('全部颜色 / 输入 HEX'),
-                  icon: const Icon(Icons.colorize, size: 18),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            SegmentedButton<TextSizeMode>(
-                showSelectedIcon: false,
-                style: const ButtonStyle(
-                    visualDensity: VisualDensity.compact,
-                    padding: WidgetStatePropertyAll(
-                        EdgeInsets.symmetric(horizontal: 8))),
-                segments: [
-                  ButtonSegment(value: TextSizeMode.fixed, label: LText('手动挡')),
-                  ButtonSegment(value: TextSizeMode.fit, label: LText('自动挡'))
-                ],
-                selected: {bubble.textSizeMode},
-                onSelectionChanged: (value) => _setTextSizeMode(value.single)),
-            const SizedBox(height: 8),
-            _textMetricsLabel(bubble),
-            if (bubble.textSizeMode == TextSizeMode.fixed)
-              _sliderRow(
-                '字体大小',
-                bubble.fontSize,
-                TextStyleLimits.minFontSize,
-                TextStyleLimits.maxFontSize,
-                (value) {
-                  final current = _bubble;
-                  if (current == null || current.fontSize == value) return;
-                  _replaceBubble(
-                    current.copyWith(fontSize: value),
-                    deferCommit: true,
-                  );
-                },
-              )
-            else
-              Padding(
-                  padding: const EdgeInsets.only(top: 4, bottom: 8),
-                  child: Text(
-                      trArgs('自动挡会在 {min}–{max} 内选取不溢出的最大字号', {
-                        'min': TextStyleLimits.minFontSize.toStringAsFixed(0),
-                        'max': TextStyleLimits.maxFontSize.toStringAsFixed(0),
-                      }),
-                      style: const TextStyle(
-                          fontSize: 11, color: AppColors.muted))),
-            _sliderRow(
-              '行间距',
-              bubble.lineHeight,
-              TextStyleLimits.minLineHeight,
-              TextStyleLimits.maxLineHeight,
-              (value) {
-                final current = _bubble;
-                if (current == null || current.lineHeight == value) return;
-                _replaceBubble(
-                  current.copyWith(lineHeight: value),
-                  deferCommit: true,
-                );
-              },
-            ),
-            _sliderRow(
-              '字距',
-              bubble.letterSpacing,
-              TextStyleLimits.minLetterSpacing,
-              TextStyleLimits.maxLetterSpacing,
-              (value) {
-                final current = _bubble;
-                if (current == null || current.letterSpacing == value) return;
-                _replaceBubble(
-                  current.copyWith(letterSpacing: value),
-                  deferCommit: true,
-                );
-              },
-            ),
-            _sliderRow(
-              '文字描边',
-              bubble.textStrokeWidth,
-              0,
-              20,
-              (value) {
-                final current = _bubble;
-                if (current == null || current.textStrokeWidth == value) return;
-                _replaceBubble(
-                  current.copyWith(textStrokeWidth: value),
-                  deferCommit: true,
-                );
-              },
-            ),
-            TextButton.icon(
-                onPressed: () => _pickTextStrokeColor(bubble),
-                icon: Icon(Icons.color_lens,
-                    color: Color(bubble.textStrokeColorValue)),
-                label: const Text('描边颜色')),
-            Wrap(
-                spacing: 4,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  const Text('文字对齐'),
-                  for (final alignment in [
-                    TextAlign.left,
-                    TextAlign.center,
-                    TextAlign.right
+                  for (final color in const [
+                    Color(0xff141518),
+                    Color(0xffffffff),
+                    Color(0xffd52f4f),
+                    Color(0xff356db5),
+                    Color(0xffe94d72),
+                    Color(0xffe7a329),
                   ])
-                    IconButton(
-                        onPressed: () => _replaceBubble(
-                            bubble.copyWith(textAlign: alignment),
-                            remember: true),
-                        color: bubble.textAlign == alignment
-                            ? AppColors.pink
-                            : AppColors.muted,
-                        tooltip: alignment.name,
-                        icon: Icon(alignment == TextAlign.left
-                            ? Icons.format_align_left
-                            : alignment == TextAlign.right
-                                ? Icons.format_align_right
-                                : Icons.format_align_center))
-                ]),
-            _linkedStyleControls(bubble),
-            if (bubble.shape != BubbleShape.plainText) ...[
-              _sliderRow(
-                '气泡边框',
-                bubble.strokeWidth,
-                TextStyleLimits.minStrokeWidth,
-                TextStyleLimits.maxStrokeWidth,
-                (value) {
-                  final current = _bubble;
-                  if (current == null || current.strokeWidth == value) return;
-                  _replaceBubble(
-                    current.copyWith(strokeWidth: value),
-                    deferCommit: true,
-                  );
-                },
-              ),
-              _sliderRow(
-                '白底透明度',
-                bubble.fillOpacity * 100,
-                0,
-                100,
-                (value) {
-                  final current = _bubble;
-                  final opacity = value / 100;
-                  if (current == null || current.fillOpacity == opacity) return;
-                  _replaceBubble(
-                    current.copyWith(fillOpacity: opacity),
-                    deferCommit: true,
-                  );
-                },
-                percent: true,
-              ),
-            ],
-            if (bubbleHasPointer(bubble.shape)) ...[
-              const SizedBox(height: 8),
-              LText(
-                '指向方向',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  for (final item in const [
-                    (Icons.south_west, TailDirection.downLeft, '左下'),
-                    (Icons.north_west, TailDirection.upLeft, '左上'),
-                    (Icons.north_east, TailDirection.upRight, '右上'),
-                    (Icons.south_east, TailDirection.downRight, '右下'),
-                  ])
-                    Expanded(
-                      child: Padding(
-                        padding: const EdgeInsets.only(right: 5),
-                        child: IconButton.filledTonal(
-                          onPressed: () => _replaceBubble(
-                            bubble.copyWith(tailDirection: item.$2),
+                    Padding(
+                      padding: const EdgeInsets.only(right: 7),
+                      child: InkWell(
+                        onTap: () {
+                          final current = _bubble ?? bubble;
+                          _replaceBubble(
+                            current.copyWith(fontColorValue: color.value),
                             remember: true,
-                          ),
-                          tooltip: tr(item.$3),
-                          icon: Icon(item.$1, size: 19),
-                          style: IconButton.styleFrom(
-                            backgroundColor: bubble.tailDirection == item.$2
-                                ? AppColors.blush
-                                : Colors.white,
-                            side: BorderSide(
-                              color: bubble.tailDirection == item.$2
+                          );
+                        },
+                        borderRadius: BorderRadius.circular(18),
+                        child: Container(
+                          width: 28,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            color: color,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: bubble.fontColorValue == color.value
                                   ? AppColors.pink
                                   : AppColors.line,
+                              width:
+                                  bubble.fontColorValue == color.value ? 3 : 1,
                             ),
                           ),
                         ),
                       ),
                     ),
+                  IconButton.outlined(
+                    onPressed: () => _pickFontColor(_bubble ?? bubble),
+                    tooltip: tr('全部颜色 / 输入 HEX'),
+                    icon: const Icon(Icons.colorize, size: 18),
+                  ),
                 ],
               ),
+              const SizedBox(height: 10),
+              SegmentedButton<TextSizeMode>(
+                  showSelectedIcon: false,
+                  style: const ButtonStyle(
+                      visualDensity: VisualDensity.compact,
+                      padding: WidgetStatePropertyAll(
+                          EdgeInsets.symmetric(horizontal: 8))),
+                  segments: [
+                    ButtonSegment(value: TextSizeMode.fixed, label: LText('手动挡')),
+                    ButtonSegment(value: TextSizeMode.fit, label: LText('自动挡'))
+                  ],
+                  selected: {bubble.textSizeMode},
+                  onSelectionChanged: (value) => _setTextSizeMode(value.single)),
               const SizedBox(height: 8),
-              LText(
-                '尾部位置固定，不可拖动',
-                style: TextStyle(color: AppColors.muted, fontSize: 11),
+              ValueListenableBuilder<int>(
+                valueListenable: _textLayoutRevision,
+                builder: (context, _, __) => _textMetricsLabel(_bubble ?? bubble),
               ),
-            ],
-            const SizedBox(height: 8),
+              if (bubble.textSizeMode == TextSizeMode.fixed)
+                _sliderRow(
+                  '字体大小',
+                  bubble.fontSize,
+                  TextStyleLimits.minFontSize,
+                  TextStyleLimits.maxFontSize,
+                  (value) {
+                    final current = _bubble;
+                    if (current == null || current.fontSize == value) return;
+                    _replaceBubble(
+                      current.copyWith(fontSize: value),
+                      deferCommit: true,
+                    );
+                  },
+                )
+              else
+                Padding(
+                    padding: const EdgeInsets.only(top: 4, bottom: 8),
+                    child: Text(
+                        trArgs('自动挡会在 {min}–{max} 内选取不溢出的最大字号', {
+                          'min': TextStyleLimits.minFontSize.toStringAsFixed(0),
+                          'max': TextStyleLimits.maxFontSize.toStringAsFixed(0),
+                        }),
+                        style: const TextStyle(
+                            fontSize: 11, color: AppColors.muted))),
+              _sliderRow(
+                '行间距',
+                bubble.lineHeight,
+                TextStyleLimits.minLineHeight,
+                TextStyleLimits.maxLineHeight,
+                (value) {
+                  final current = _bubble;
+                  if (current == null || current.lineHeight == value) return;
+                  _replaceBubble(
+                    current.copyWith(lineHeight: value),
+                    deferCommit: true,
+                  );
+                },
+              ),
+              _sliderRow(
+                '字距',
+                bubble.letterSpacing,
+                TextStyleLimits.minLetterSpacing,
+                TextStyleLimits.maxLetterSpacing,
+                (value) {
+                  final current = _bubble;
+                  if (current == null || current.letterSpacing == value) return;
+                  _replaceBubble(
+                    current.copyWith(letterSpacing: value),
+                    deferCommit: true,
+                  );
+                },
+              ),
+              _sliderRow(
+                '文字描边',
+                bubble.textStrokeWidth,
+                0,
+                20,
+                (value) {
+                  final current = _bubble;
+                  if (current == null || current.textStrokeWidth == value) {
+                    return;
+                  }
+                  _replaceBubble(
+                    current.copyWith(textStrokeWidth: value),
+                    deferCommit: true,
+                  );
+                },
+              ),
+              TextButton.icon(
+                  onPressed: () => _pickTextStrokeColor(_bubble ?? bubble),
+                  icon: Icon(Icons.color_lens,
+                      color: Color(bubble.textStrokeColorValue)),
+                  label: const Text('描边颜色')),
+              Wrap(
+                  spacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    const Text('文字对齐'),
+                    for (final alignment in [
+                      TextAlign.left,
+                      TextAlign.center,
+                      TextAlign.right
+                    ])
+                      IconButton(
+                          onPressed: () {
+                            final current = _bubble ?? bubble;
+                            _replaceBubble(
+                                current.copyWith(textAlign: alignment),
+                                remember: true);
+                          },
+                          color: bubble.textAlign == alignment
+                              ? AppColors.pink
+                              : AppColors.muted,
+                          tooltip: alignment.name,
+                          icon: Icon(alignment == TextAlign.left
+                              ? Icons.format_align_left
+                              : alignment == TextAlign.right
+                                  ? Icons.format_align_right
+                                  : Icons.format_align_center))
+                  ]),
+              _linkedStyleControls(bubble),
+                      ],
+                    ),
+                  ),
+                  if (!isPlainText)
+                    accordionCard(
+                      key: const ValueKey('inspector-section-appearance'),
+                      icon: Icons.border_style,
+                      title: '边框与底色',
+                      summary: appearanceSummary,
+                      expanded: _secAppearanceOpen,
+                      onToggle: () => toggleInspectorUi(
+                        () => _secAppearanceOpen = !_secAppearanceOpen,
+                      ),
+                      childBuilder: (context) => Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _sliderRow(
+                            '气泡边框',
+                            bubble.strokeWidth,
+                            TextStyleLimits.minStrokeWidth,
+                            TextStyleLimits.maxStrokeWidth,
+                            (value) {
+                              final current = _bubble;
+                              if (current == null ||
+                                  current.strokeWidth == value) {
+                                return;
+                              }
+                              _replaceBubble(
+                                current.copyWith(strokeWidth: value),
+                                deferCommit: true,
+                              );
+                            },
+                          ),
+                          _sliderRow(
+                            '白底透明度',
+                            bubble.fillOpacity * 100,
+                            0,
+                            100,
+                            (value) {
+                              final current = _bubble;
+                              final opacity = value / 100;
+                              if (current == null ||
+                                  current.fillOpacity == opacity) {
+                                return;
+                              }
+                              _replaceBubble(
+                                current.copyWith(fillOpacity: opacity),
+                                deferCommit: true,
+                              );
+                            },
+                            percent: true,
+                          ),
+                        ],
+                      ),
+                    ),
+            const SizedBox(height: 6),
             SizedBox(
               width: double.infinity,
               child: FilledButton.icon(
-                onPressed: () => _applySelectedStyleToAll(bubble),
+                onPressed: () => _applySelectedStyleToAll(_bubble ?? bubble),
                 icon: const Icon(Icons.copy_all_outlined),
                 label: LText('选择属性并应用到全部'),
               ),
@@ -7156,6 +11405,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ],
         ),
       ),
+          ),
+        ],
+      ),
+    );
+    if (controller != null) return bubbleView;
+    return IndexedStack(
+      index: selectedBubble == null ? 0 : 1,
+      children: [emptyView, bubbleView],
     );
   }
 
@@ -7185,39 +11442,69 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       ValueChanged<double> changed, {
       String Function(double)? formatter,
     }) =>
-        Row(
-          children: [
-            SizedBox(
-              width: 76,
-              child: LText(
-                label,
-                style:
-                    const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+        _LiveSliderRow(
+          label: label,
+          value: value,
+          min: min,
+          max: max,
+          percent: false,
+          suffix: null,
+          formatter: formatter,
+          onChangeStart: (_) {
+            _finishEdit();
+            _commandGroup = 'slider:$label:${_placedImage?.id ?? image.id}';
+            _remember(currentPageOnly: true, label: '修改$label');
+          },
+          onChanged: changed,
+          onChangeEnd: (_) {
+            _finishEdit();
+            _inspectorUiRevision.value++;
+          },
+          onTapValue: (currentVal) async {
+            final ctrl = TextEditingController(
+              text: currentVal.toStringAsFixed(2),
+            );
+            final changedVal = await _showTextDialog<double>(
+              ctrl,
+              context: context,
+              builder: (c) => AlertDialog(
+                title: Text(label),
+                content: TextField(
+                  controller: ctrl,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                    signed: true,
+                  ),
+                  decoration: InputDecoration(
+                    helperText:
+                        '${min.toStringAsFixed(2)} – ${max.toStringAsFixed(2)}',
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(c),
+                    child: const Text('取消'),
+                  ),
+                  FilledButton(
+                    onPressed: () {
+                      final n = double.tryParse(ctrl.text);
+                      if (n != null && n.isFinite && n >= min && n <= max) {
+                        Navigator.pop(c, n);
+                      }
+                    },
+                    child: const Text('应用'),
+                  ),
+                ],
               ),
-            ),
-            Expanded(
-              child: Slider(
-                value: value.clamp(min, max),
-                min: min,
-                max: max,
-                onChangeStart: (_) {
-                  _finishEdit();
-                  _commandGroup = 'slider:$label:${image.id}';
-                  _remember(currentPageOnly: true, label: '修改$label');
-                },
-                onChangeEnd: (_) => _finishEdit(),
-                onChanged: changed,
-              ),
-            ),
-            SizedBox(
-              width: 48,
-              child: Text(
-                formatter?.call(value) ?? value.toStringAsFixed(0),
-                textAlign: TextAlign.right,
-                style: const TextStyle(fontSize: 11),
-              ),
-            ),
-          ],
+            );
+            if (changedVal == null || !mounted) return null;
+            _finishEdit();
+            _remember(currentPageOnly: true, label: '修改$label');
+            changed(changedVal);
+            _finishEdit();
+            _inspectorUiRevision.value++;
+            return changedVal;
+          },
         );
     return ColoredBox(
       color: AppColors.panel,
@@ -7274,26 +11561,38 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
             const SizedBox(height: 8),
             SegmentedButton<PlacedImageFit>(
-              segments: const [
+              showSelectedIcon: false,
+              style: ButtonStyle(
+                visualDensity: VisualDensity.compact,
+                padding: WidgetStatePropertyAll(
+                  EdgeInsets.symmetric(horizontal: compact ? 6 : 10),
+                ),
+              ),
+              segments: [
                 ButtonSegment(
                   value: PlacedImageFit.contain,
-                  icon: Icon(Icons.fit_screen),
-                  label: Text('完整显示'),
+                  icon: compact ? null : const Icon(Icons.fit_screen, size: 16),
+                  label: const Text('完整显示'),
                 ),
                 ButtonSegment(
                   value: PlacedImageFit.cover,
-                  icon: Icon(Icons.crop),
-                  label: Text('铺满裁剪'),
+                  icon: compact ? null : const Icon(Icons.crop, size: 16),
+                  label: const Text('铺满裁剪'),
                 ),
               ],
               selected: {image.fit},
-              onSelectionChanged: (value) => _replacePlacedImage(
-                  image.copyWith(fit: value.first),
-                  remember: true),
+              onSelectionChanged: (value) {
+                final current = _placedImage ?? image;
+                _replacePlacedImage(
+                  current.copyWith(fit: value.first),
+                  remember: true,
+                );
+              },
             ),
             const SizedBox(height: 12),
             DropdownButtonFormField<String?>(
               value: binding,
+              isExpanded: true,
               decoration: InputDecoration(labelText: tr('放置方式')),
               items: [
                 DropdownMenuItem<String?>(
@@ -7304,13 +11603,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     child: LText('放入气泡 ${i + 1}'),
                   ),
               ],
-              onChanged: (value) => _replacePlacedImage(
-                  image.copyWith(bubbleId: value),
-                  remember: true),
+              onChanged: (value) {
+                final current = _placedImage ?? image;
+                _replacePlacedImage(
+                  current.copyWith(bubbleId: value),
+                  remember: true,
+                );
+              },
             ),
             const SizedBox(height: 12),
             DropdownButtonFormField<PlacedImageLayer>(
               value: image.layer,
+              isExpanded: true,
               decoration: InputDecoration(labelText: tr('图片层级')),
               items: const [
                 DropdownMenuItem(
@@ -7323,9 +11627,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 ),
               ],
               onChanged: (value) {
+                final current = _placedImage ?? image;
                 if (value != null) {
-                  _replacePlacedImage(image.copyWith(layer: value),
-                      remember: true);
+                  _replacePlacedImage(
+                    current.copyWith(layer: value),
+                    remember: true,
+                  );
                 }
               },
             ),
@@ -7448,6 +11755,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           stroke: bubble.strokeWidth,
           opacity: bubble.fillOpacity,
         ),
+      BubbleShape.custom => () {
+          final style = CustomBubbleLibrary.instance
+              .styleFor(bubble.customBubbleStyleId);
+          return (
+            font: style?.recommendedFont ?? 'Noto Sans SC',
+            stroke: bubble.strokeWidth,
+            opacity: bubble.fillOpacity,
+          );
+        }(),
     };
     final record = FontLibrary.instance.recordFor(preset.font);
     _replaceBubble(
@@ -7481,12 +11797,429 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       BubbleShape.flash => '闪光',
       BubbleShape.gloom => '暗黑',
       BubbleShape.electric => '电波',
+      BubbleShape.custom => '自定义',
     };
     final previewWidth = compact ? 34.0 : 44.0;
     final previewHeight = compact ? 23.0 : 29.0;
     return Tooltip(
       message: tr(fullLabel),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: selected ? AppColors.blush : Colors.white,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: selected ? AppColors.pink : AppColors.line,
+            width: selected ? 1.5 : 1,
+          ),
+        ),
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            onTap: () {
+              final current = _bubble ?? bubble;
+              final leavingCustom = current.shape == BubbleShape.custom &&
+                  shape != BubbleShape.custom;
+              _replaceBubble(
+                current.copyWith(
+                  shape: shape,
+                  customBubbleStyleId: shape == BubbleShape.custom
+                      ? current.customBubbleStyleId
+                      : null,
+                  tailStyle: leavingCustom ? TailStyle.auto : null,
+                  customTailStyleId:
+                      leavingCustom ? null : current.customTailStyleId,
+                  tailLength: leavingCustom
+                      ? TextStyleLimits.defaultTailLength
+                      : null,
+                  tailBend:
+                      leavingCustom ? TextStyleLimits.defaultTailBend : null,
+                  tailWidth:
+                      leavingCustom ? TextStyleLimits.defaultTailWidth : null,
+                ),
+                remember: true,
+              );
+            },
+            borderRadius: BorderRadius.circular(8),
+            child: SizedBox(
+              height: compact ? 50 : 56,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  RepaintBoundary(
+                    child: SizedBox(
+                      width: previewWidth,
+                      height: previewHeight,
+                      child: CustomPaint(
+                        painter: BubbleShapePreviewPainter(
+                          shape: shape,
+                          strokeColor: selected ? AppColors.pink : AppColors.ink,
+                          fillColor: selected ? AppColors.blush : Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  LText(
+                    shortLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      color: selected ? AppColors.pink : AppColors.ink,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _applyCustomBubbleCombo(CustomBubbleStyle combo) async {
+    await CustomBubbleLibrary.instance.ensureDecoded(combo);
+    if (combo.supportsTail &&
+        combo.resolvedDefaultTailStyle == TailStyle.custom &&
+        combo.defaultCustomTailStyleId != null) {
+      await CustomTailLibrary.instance
+          .ensureDecodedById(combo.defaultCustomTailStyleId);
+    }
+    final current = _bubble;
+    if (current == null || !mounted) return;
+    _replaceBubble(
+      current.copyWith(
+        shape: BubbleShape.custom,
+        customBubbleStyleId: combo.id,
+        tailStyle: TailStyle.auto,
+        customTailStyleId: null,
+        tailLength: combo.supportsTail
+            ? combo.defaultTailLength
+            : TextStyleLimits.defaultTailLength,
+        tailBend: combo.supportsTail
+            ? combo.defaultTailBend
+            : TextStyleLimits.defaultTailBend,
+        tailWidth: combo.supportsTail
+            ? combo.defaultTailWidth
+            : TextStyleLimits.defaultTailWidth,
+        tailTipOffsetX: null,
+        tailTipOffsetY: null,
+        tailBaseAngle: null,
+      ),
+      remember: true,
+    );
+  }
+
+  BubbleFrameRecipe _recipeForBuiltInShape(BubblePlacement bubble) {
+    final strokeW = (bubble.strokeWidth * 2.0).clamp(0.0, 18.0);
+    return switch (bubble.shape) {
+      BubbleShape.thought => BubbleFrameRecipe(
+          baseShape: BubbleFrameBaseShape.cloud,
+          strokeWidth: math.max(5.5, strokeW),
+          fillOpacity: bubble.fillOpacity,
+        ),
+      BubbleShape.shout => BubbleFrameRecipe(
+          baseShape: BubbleFrameBaseShape.burst,
+          strokeWidth: math.max(6.5, strokeW),
+          fillOpacity: bubble.fillOpacity,
+          detailCount: 20,
+          detailAmplitude: 0.13,
+        ),
+      BubbleShape.wavy => BubbleFrameRecipe(
+          baseShape: BubbleFrameBaseShape.wavy,
+          strokeWidth: math.max(5.5, strokeW),
+          fillOpacity: bubble.fillOpacity,
+        ),
+      BubbleShape.whisper => BubbleFrameRecipe(
+          baseShape: BubbleFrameBaseShape.oval,
+          strokeWidth: math.max(5.0, strokeW),
+          strokeStyle: BubbleFrameStrokeStyle.dashed,
+          fillOpacity: bubble.fillOpacity,
+        ),
+      BubbleShape.softGlow => BubbleFrameRecipe(
+          baseShape: BubbleFrameBaseShape.softGlow,
+          strokeWidth: 0,
+          fillOpacity: math.max(0.75, bubble.fillOpacity),
+          sparkleAccents: true,
+        ),
+      BubbleShape.gloom => BubbleFrameRecipe(
+          baseShape: BubbleFrameBaseShape.wavy,
+          fillColorValue: 0xff17181b,
+          strokeColorValue: 0xffffffff,
+          strokeWidth: math.max(5.5, strokeW),
+          fillOpacity: bubble.fillOpacity,
+          shadowBlur: 10,
+        ),
+      BubbleShape.electric => BubbleFrameRecipe(
+          baseShape: BubbleFrameBaseShape.chamfer,
+          strokeWidth: math.max(5.5, strokeW),
+          fillOpacity: bubble.fillOpacity,
+        ),
+      BubbleShape.rounded => BubbleFrameRecipe(
+          baseShape: BubbleFrameBaseShape.roundedRect,
+          cornerRadius: 0.04,
+          strokeWidth: math.max(5.0, strokeW),
+          fillOpacity: bubble.fillOpacity,
+        ),
+      _ => BubbleFrameRecipe(
+          baseShape: BubbleFrameBaseShape.oval,
+          strokeWidth: math.max(5.5, strokeW),
+          fillOpacity: bubble.fillOpacity,
+        ),
+    };
+  }
+
+  Future<void> _saveCurrentBubbleAsCombo(BubblePlacement bubble) async {
+    if (bubble.shape == BubbleShape.plainText) return;
+    final existingCustom = bubble.shape == BubbleShape.custom
+        ? CustomBubbleLibrary.instance.styleFor(bubble.customBubbleStyleId)
+        : null;
+    final resolvedTail = effectiveTailStyle(
+      bubble.shape,
+      bubble.tailStyle,
+      customStyle: existingCustom,
+    );
+    final resolvedCustomTailId = effectiveCustomTailStyleId(
+      bubble,
+      customStyle: existingCustom,
+    );
+    final supportsTail = resolvedTail != TailStyle.none;
+    final tailName = resolvedCustomTailId != null
+        ? CustomTailLibrary.instance.styleFor(resolvedCustomTailId)?.name
+        : null;
+    final defaultLabel = existingCustom?.name ?? bcsShapeName(bubble.shape);
+    final suggestedName = supportsTail
+        ? '$defaultLabel·${tailName ?? switch (resolvedTail) {
+            TailStyle.curved => '弯尾',
+            TailStyle.sharp => '尖尾',
+            TailStyle.wavy => '波浪尾',
+            TailStyle.electric => '闪电尾',
+            TailStyle.thought => '圆珠尾',
+            _ => '自定义尾',
+          }}'
+        : '$defaultLabel·纯框';
+    final nameCtrl = TextEditingController(text: suggestedName);
+    final usageCtrl = TextEditingController(
+      text: existingCustom?.effectiveUsageGuide ?? '',
+    );
+    var allowAiUse = existingCustom?.allowAiUse ?? true;
+    final badgeText = supportsTail
+        ? '气泡框 + ${tailName ?? switch (resolvedTail) {
+            TailStyle.curved => '弯尾',
+            TailStyle.sharp => '尖尾',
+            TailStyle.wavy => '波浪尾',
+            TailStyle.electric => '闪电尾',
+            TailStyle.thought => '圆珠尾',
+            _ => '自定义尾',
+          }}'
+        : '纯气泡框（无尾巴）';
+
+    final route = DialogRoute<({String name, String usage, bool allowAiUse})>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: Row(
+            children: [
+              const Icon(Icons.bookmark_add_outlined, color: AppColors.pink),
+              const SizedBox(width: 8),
+              Expanded(child: LText('保存当前气泡为复用组合')),
+            ],
+          ),
+          content: SizedBox(
+            width: 400,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: AppColors.blush,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          supportsTail
+                              ? Icons.chat_bubble_outline
+                              : Icons.crop_square_outlined,
+                          size: 14,
+                          color: AppColors.pink,
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            '当前组合：$badgeText',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                              color: AppColors.pink,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    key: const ValueKey('save-combo-name'),
+                    controller: nameCtrl,
+                    autofocus: true,
+                    contextMenuBuilder: buildAppTextContextMenu,
+                    decoration: InputDecoration(
+                      isDense: true,
+                      labelText: tr('组合名称 *'),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    key: const ValueKey('save-combo-usage'),
+                    controller: usageCtrl,
+                    maxLines: 2,
+                    contextMenuBuilder: buildAppTextContextMenu,
+                    decoration: InputDecoration(
+                      isDense: true,
+                      labelText: tr('什么情况下使用（会同步给 AI）'),
+                      hintText: tr('例如：傲娇吐槽或内心吐槽专用组合'),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: LText('允许 AI 生成字幕时选用此组合'),
+                    value: allowAiUse,
+                    onChanged: (v) => setDialogState(() => allowAiUse = v),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: LText('取消'),
+            ),
+            FilledButton(
+              key: const ValueKey('save-combo-confirm'),
+              onPressed: () => Navigator.pop(
+                dialogContext,
+                (
+                  name: nameCtrl.text.trim(),
+                  usage: usageCtrl.text.trim(),
+                  allowAiUse: allowAiUse,
+                ),
+              ),
+              child: LText('保存为复用组合'),
+            ),
+          ],
+        ),
+      ),
+    );
+    unawaited(route.completed.then((_) {
+      nameCtrl.dispose();
+      usageCtrl.dispose();
+    }));
+    final savedInput = await Navigator.of(context, rootNavigator: true)
+        .push<({String name, String usage, bool allowAiUse})>(route);
+    if (savedInput == null || savedInput.name.isEmpty || !mounted) return;
+    final name = savedInput.name;
+    final usage = savedInput.usage;
+    allowAiUse = savedInput.allowAiUse;
+
+    final effLen = effectiveTailLengthFor(bubble, customStyle: existingCustom);
+    final effBend = effectiveTailBendFor(bubble, customStyle: existingCustom);
+    final effWidth = effectiveTailWidthFor(bubble, customStyle: existingCustom);
+
+    late final CustomBubbleStyle savedCombo;
+    if (existingCustom != null) {
+      savedCombo = await CustomBubbleLibrary.instance.upsert(
+        existingCustom.copyWith(
+          id: newCustomBubbleStyleId(name),
+          name: name,
+          description: usage,
+          usageGuide: usage,
+          allowAiUse: allowAiUse,
+          supportsTail: supportsTail,
+          defaultTailStyle: supportsTail ? resolvedTail : TailStyle.curved,
+          defaultCustomTailStyleId:
+              supportsTail && resolvedTail == TailStyle.custom
+                  ? resolvedCustomTailId
+                  : null,
+          clearDefaultCustomTailStyleId:
+              !supportsTail || resolvedTail != TailStyle.custom,
+          defaultTailLength: effLen,
+          defaultTailBend: effBend,
+          defaultTailWidth: effWidth,
+          createdAt: DateTime.now().toUtc(),
+        ),
+      );
+    } else {
+      final recipe = _recipeForBuiltInShape(bubble);
+      final pngBytes = await renderBubbleFrameRecipeToPng(recipe);
+      final organic = recipe.baseShape == BubbleFrameBaseShape.cloud ||
+          recipe.baseShape == BubbleFrameBaseShape.burst ||
+          recipe.baseShape == BubbleFrameBaseShape.wavy ||
+          recipe.baseShape == BubbleFrameBaseShape.oval ||
+          recipe.baseShape == BubbleFrameBaseShape.softGlow;
+      savedCombo = await CustomBubbleLibrary.instance.createFromImageBytes(
+        name: name,
+        bytes: pngBytes,
+        usageGuide: usage,
+        description: usage,
+        allowAiUse: allowAiUse,
+        editorRecipe: recipe.toJson(),
+        scaleMode: organic
+            ? CustomBubbleScaleMode.stretch
+            : CustomBubbleScaleMode.nineSlice,
+        supportsTail: supportsTail,
+        defaultTailStyle: supportsTail ? resolvedTail : TailStyle.curved,
+        defaultCustomTailStyleId:
+            supportsTail && resolvedTail == TailStyle.custom
+                ? resolvedCustomTailId
+                : null,
+        defaultTailLength: effLen,
+        defaultTailBend: effBend,
+        defaultTailWidth: effWidth,
+        recommendedFont: bubble.fontDisplayName ?? bubble.fontFamily,
+        recommendedTextColorValue: bubble.fontColorValue,
+      );
+    }
+    if (!mounted) return;
+    await _applyCustomBubbleCombo(savedCombo);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      _quickFeedback('已保存复用组合「${savedCombo.name}」（$badgeText）'),
+    );
+  }
+
+  Widget _customBubbleChip(
+    CustomBubbleStyle style,
+    BubblePlacement bubble, {
+    bool compact = false,
+  }) {
+    final selected = bubble.shape == BubbleShape.custom &&
+        bubble.customBubbleStyleId == style.id;
+    final boundTailName = style.defaultCustomTailStyleId != null
+        ? CustomTailLibrary.instance
+            .styleFor(style.defaultCustomTailStyleId)
+            ?.name
+        : null;
+    final comboLabel = style.comboSummaryLabel(customTailName: boundTailName);
+    final tooltipParts = <String>[
+      '${style.name}（$comboLabel）',
+      if (style.effectiveUsageGuide.isNotEmpty) style.effectiveUsageGuide,
+    ];
+    return Tooltip(
+      message: tooltipParts.join('\n'),
       child: Material(
+        key: ValueKey('custom-bubble-chip-${style.id}'),
         color: selected ? AppColors.blush : Colors.white,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(8),
@@ -7496,36 +12229,192 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ),
         ),
         child: InkWell(
-          onTap: () =>
-              _replaceBubble(bubble.copyWith(shape: shape), remember: true),
           borderRadius: BorderRadius.circular(8),
+          onTap: () => _applyCustomBubbleCombo(style),
           child: SizedBox(
-            height: compact ? 50 : 56,
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
+            width: compact ? 70 : 76,
+            height: compact ? 54 : 60,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Expanded(
+                    child: RepaintBoundary(
+                      child: ValueListenableBuilder<int>(
+                        valueListenable: CustomTailLibrary.instance.revision,
+                        builder: (context, _, __) => CustomPaint(
+                          painter: BubbleShapePreviewPainter(
+                            shape: BubbleShape.custom,
+                            customBubbleStyleId: style.id,
+                            strokeColor: AppColors.ink,
+                            fillColor: Colors.white,
+                          ),
+                          child: const SizedBox.expand(),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    style.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      color: selected ? AppColors.pink : AppColors.ink,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _tailStyleChip(
+    TailStyle style,
+    String label,
+    BubblePlacement bubble,
+  ) {
+    final selected = bubble.tailStyle == style;
+    return Tooltip(
+      message: tr('尾巴样式：$label'),
+      child: DecoratedBox(
+        key: ValueKey('tail-style-${style.name}'),
+        decoration: BoxDecoration(
+          color: selected ? AppColors.blush : Colors.white,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: selected ? AppColors.pink : AppColors.line,
+            width: selected ? 1.5 : 1,
+          ),
+        ),
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: () {
+              final current = _bubble ?? bubble;
+              if (style == TailStyle.none && _tailEditMode) {
+                _setTailEditMode(false);
+              }
+              _replaceBubble(
+                current.copyWith(
+                  tailStyle: style,
+                  customTailStyleId: style == TailStyle.custom
+                      ? current.customTailStyleId
+                      : null,
+                ),
+                remember: true,
+              );
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (style != TailStyle.auto && style != TailStyle.none) ...[
+                    SizedBox(
+                      width: 22,
+                      height: 18,
+                      child: RepaintBoundary(
+                        child: CustomPaint(
+                          painter: TailStylePreviewPainter(
+                            tailStyle: style,
+                            strokeColor:
+                                selected ? AppColors.pink : AppColors.ink,
+                            fillColor: selected ? AppColors.blush : Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                  ],
+                  LText(
+                    label,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: selected ? AppColors.pink : AppColors.ink,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _customTailStyleChip(
+    CustomTailStyle style,
+    BubblePlacement bubble,
+  ) {
+    final selected = bubble.tailStyle == TailStyle.custom &&
+        bubble.customTailStyleId == style.id;
+    final tooltipText = style.usageGuide.isNotEmpty
+        ? '${style.name}\n适用：${style.usageGuide}'
+        : '自定义尾巴：${style.name}';
+    return Tooltip(
+      message: tooltipText,
+      child: Material(
+        key: ValueKey('custom-tail-chip-${style.id}'),
+        color: selected ? AppColors.blush : Colors.white,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8),
+          side: BorderSide(
+            color: selected ? AppColors.pink : AppColors.line,
+            width: selected ? 1.5 : 1,
+          ),
+        ),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: () async {
+            await CustomTailLibrary.instance.ensureDecoded(style);
+            final current = _bubble;
+            if (current == null || !mounted) return;
+            _replaceBubble(
+              current.copyWith(
+                tailStyle: TailStyle.custom,
+                customTailStyleId: style.id,
+              ),
+              remember: true,
+            );
+          },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                RepaintBoundary(
-                  child: SizedBox(
-                    width: previewWidth,
-                    height: previewHeight,
+                SizedBox(
+                  width: 24,
+                  height: 18,
+                  child: RepaintBoundary(
                     child: CustomPaint(
-                      painter: BubbleShapePreviewPainter(
-                        shape: shape,
+                      painter: CustomTailPreviewPainter(
+                        tailStyle: style,
                         strokeColor: selected ? AppColors.pink : AppColors.ink,
                         fillColor: selected ? AppColors.blush : Colors.white,
                       ),
                     ),
                   ),
                 ),
-                const SizedBox(height: 2),
-                LText(
-                  shortLabel,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w700,
-                    color: selected ? AppColors.pink : AppColors.ink,
+                const SizedBox(width: 4),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 74),
+                  child: Text(
+                    style.name,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: selected ? AppColors.pink : AppColors.ink,
+                    ),
                   ),
                 ),
               ],
@@ -7543,84 +12432,179 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     double max,
     ValueChanged<double> onChanged, {
     bool percent = false,
+    String? suffix,
   }) =>
-      Padding(
-        padding: const EdgeInsets.only(bottom: 7),
-        child: Row(
-          children: [
-            SizedBox(
-              width: 70,
-              child: LText(
-                label,
-                style:
-                    const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+      _LiveSliderRow(
+        label: label,
+        value: value,
+        min: min,
+        max: max,
+        percent: percent,
+        suffix: suffix,
+        onChangeStart: (_) {
+          _finishEdit();
+          _commandGroup = 'slider:$label:${_bubble?.caption.bubbleId}';
+          _remember(currentPageOnly: true, label: '修改$label');
+        },
+        onChanged: onChanged,
+        onChangeEnd: (_) {
+          _finishEdit();
+          _inspectorUiRevision.value++;
+        },
+        onTapValue: (currentVal) async {
+          final controller =
+              TextEditingController(text: currentVal.toStringAsFixed(2));
+          final changed = await _showTextDialog<double>(
+            controller,
+            context: context,
+            builder: (c) => AlertDialog(
+              title: Text(label),
+              content: TextField(
+                controller: controller,
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                  signed: true,
+                ),
+                decoration: InputDecoration(helperText: '$min – $max'),
               ),
-            ),
-            Expanded(
-              child: Slider(
-                value: value.clamp(min, max),
-                min: min,
-                max: max,
-                onChangeStart: (_) {
-                  _finishEdit();
-                  _commandGroup = 'slider:$label:${_bubble?.caption.bubbleId}';
-                  _remember(currentPageOnly: true, label: '修改$label');
-                },
-                onChangeEnd: (_) => _finishEdit(),
-                onChanged: onChanged,
-              ),
-            ),
-            SizedBox(
-              width: 42,
-              child: InkWell(
-                  onTap: () async {
-                    final controller =
-                        TextEditingController(text: value.toStringAsFixed(2));
-                    final changed = await _showTextDialog<double>(controller,
-                        context: context,
-                        builder: (c) => AlertDialog(
-                                title: Text(label),
-                                content: TextField(
-                                    controller: controller,
-                                    keyboardType:
-                                        const TextInputType.numberWithOptions(
-                                            decimal: true, signed: true),
-                                    decoration: InputDecoration(
-                                        helperText: '$min – $max')),
-                                actions: [
-                                  TextButton(
-                                      onPressed: () => Navigator.pop(c),
-                                      child: const Text('取消')),
-                                  FilledButton(
-                                      onPressed: () {
-                                        final n =
-                                            double.tryParse(controller.text);
-                                        if (n != null &&
-                                            n.isFinite &&
-                                            n >= min &&
-                                            n <= max) Navigator.pop(c, n);
-                                      },
-                                      child: const Text('应用'))
-                                ]));
-                    // Controller ownership ends when the route transition completes.
-                    if (changed == null || !mounted) return;
-                    _finishEdit();
-                    _remember(label: '修改$label');
-                    onChanged(changed);
-                    _finishEdit();
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(c),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: () {
+                    final n = double.tryParse(controller.text);
+                    if (n != null && n.isFinite && n >= min && n <= max) {
+                      Navigator.pop(c, n);
+                    }
                   },
-                  child: Text(
-                      percent
-                          ? '${value.round()}%'
-                          : value.toStringAsFixed(
-                              label == '行间距' || label == '字距' ? 1 : 0),
-                      textAlign: TextAlign.right,
-                      style: const TextStyle(
-                          fontSize: 12, fontWeight: FontWeight.w700))),
+                  child: const Text('应用'),
+                ),
+              ],
             ),
-          ],
-        ),
+          );
+          if (changed == null || !mounted) return null;
+          _finishEdit();
+          _remember(label: '修改$label');
+          onChanged(changed);
+          _finishEdit();
+          _inspectorUiRevision.value++;
+          return changed;
+        },
       );
+}
+
+class _LiveSliderRow extends StatefulWidget {
+  const _LiveSliderRow({
+    required this.label,
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.percent,
+    required this.suffix,
+    this.formatter,
+    required this.onChangeStart,
+    required this.onChanged,
+    required this.onChangeEnd,
+    required this.onTapValue,
+  });
+
+  final String label;
+  final double value;
+  final double min;
+  final double max;
+  final bool percent;
+  final String? suffix;
+  final String Function(double)? formatter;
+  final ValueChanged<double> onChangeStart;
+  final ValueChanged<double> onChanged;
+  final ValueChanged<double> onChangeEnd;
+  final Future<double?> Function(double current) onTapValue;
+
+  @override
+  State<_LiveSliderRow> createState() => _LiveSliderRowState();
+}
+
+class _LiveSliderRowState extends State<_LiveSliderRow> {
+  late double _value = widget.value.clamp(widget.min, widget.max);
+
+  @override
+  void didUpdateWidget(covariant _LiveSliderRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final next = widget.value.clamp(widget.min, widget.max);
+    if (next != _value) {
+      _value = next;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final clamped = _value.clamp(widget.min, widget.max);
+    final labelText = widget.formatter != null
+        ? widget.formatter!(clamped)
+        : widget.percent
+            ? '${clamped.round()}%'
+            : widget.suffix != null
+                ? '${clamped.toStringAsFixed(2)}${widget.suffix}'
+                : clamped.toStringAsFixed(
+                    widget.label == '行间距' || widget.label == '字距' ? 1 : 0,
+                  );
+    final compactRow = MediaQuery.sizeOf(context).width < 920;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 7),
+      child: Row(
+        children: [
+          SizedBox(
+            width: compactRow ? 56 : 70,
+            child: LText(
+              widget.label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: compactRow ? 11.5 : 12,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          Expanded(
+            child: Slider(
+              value: clamped,
+              min: widget.min,
+              max: widget.max,
+              onChangeStart: widget.onChangeStart,
+              onChangeEnd: widget.onChangeEnd,
+              onChanged: (v) {
+                if (v != _value) {
+                  setState(() => _value = v);
+                }
+                widget.onChanged(v);
+              },
+            ),
+          ),
+          SizedBox(
+            width: compactRow ? 36 : 42,
+            child: InkWell(
+              onTap: () async {
+                final updated = await widget.onTapValue(clamped);
+                if (updated != null && mounted) {
+                  setState(() => _value = updated.clamp(widget.min, widget.max));
+                }
+              },
+              child: Text(
+                labelText,
+                textAlign: TextAlign.right,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _PageInsertDivider extends StatefulWidget {

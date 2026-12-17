@@ -13,13 +13,20 @@ class ScriptImportOptions {
 List<BubblePlacement> mergeScriptPlacements(List<BubblePlacement> current,
     List<BubblePlacement> generated, List<CaptionLine> baseline,
     {ScriptImportOptions options = const ScriptImportOptions()}) {
-  final byId = {for (final b in current) b.caption.bubbleId: b};
-  final originals = {for (final c in baseline) c.bubbleId: c};
+  final byId = {
+    for (final b in current)
+      if (b.caption.bubbleId.isNotEmpty) b.caption.bubbleId: b
+  };
+  final originals = {
+    for (final c in baseline)
+      if (c.bubbleId.isNotEmpty) c.bubbleId: c
+  };
   final result = <BubblePlacement>[];
   T pick<T>(T old, T incoming, T? original, bool enabled) =>
       enabled && incoming != original ? incoming : old;
   for (final incoming in generated) {
-    final old = byId[incoming.caption.bubbleId];
+    final old =
+        incoming.caption.bubbleId.isEmpty ? null : byId[incoming.caption.bubbleId];
     if (old == null) {
       if (options.text) result.add(incoming);
       continue;
@@ -33,12 +40,16 @@ List<BubblePlacement> mergeScriptPlacements(List<BubblePlacement> current,
     final assetChanged = options.style &&
         spec?.fontAssetId != null &&
         spec?.fontAssetId != initial?.fontAssetId;
-    final nextWidth = spec?.width == null && spec?.widthPercent == null
-        ? old.width
-        : pick(old.width, incoming.width, initial?.width, options.geometry);
-    final nextHeight = spec?.height == null && spec?.heightPercent == null
-        ? old.height
-        : pick(old.height, incoming.height, initial?.height, options.geometry);
+    final widthChanged = options.geometry &&
+        ((spec?.width != null && spec?.width != initial?.width) ||
+            (spec?.widthPercent != null &&
+                spec?.widthPercent != initial?.widthPercent));
+    final heightChanged = options.geometry &&
+        ((spec?.height != null && spec?.height != initial?.height) ||
+            (spec?.heightPercent != null &&
+                spec?.heightPercent != initial?.heightPercent));
+    final nextWidth = widthChanged ? incoming.width : old.width;
+    final nextHeight = heightChanged ? incoming.height : old.height;
     var incomingX = incoming.x;
     var incomingY = incoming.y;
     final preset = spec?.positionPreset;
@@ -58,16 +69,22 @@ List<BubblePlacement> mergeScriptPlacements(List<BubblePlacement> current,
         }
       }
     }
+    final xChanged = options.geometry &&
+        ((spec?.x != null && spec?.x != initial?.x) ||
+            (spec?.xPercent != null && spec?.xPercent != initial?.xPercent) ||
+            (preset != null && preset != initial?.positionPreset));
+    final yChanged = options.geometry &&
+        ((spec?.y != null && spec?.y != initial?.y) ||
+            (spec?.yPercent != null && spec?.yPercent != initial?.yPercent) ||
+            (preset != null && preset != initial?.positionPreset));
     result.add(old.copyWith(
       caption: old.caption.copyWith(
+          speaker: pick(old.caption.speaker, incoming.caption.speaker,
+              before?.speaker, options.text),
           text: pick(old.caption.text, incoming.caption.text, before?.text,
               options.text)),
-      x: spec?.x == null && spec?.xPercent == null && preset == null
-          ? old.x
-          : pick(old.x, incomingX, initial?.x, options.geometry),
-      y: spec?.y == null && spec?.yPercent == null && preset == null
-          ? old.y
-          : pick(old.y, incomingY, initial?.y, options.geometry),
+      x: xChanged ? incomingX : old.x,
+      y: yChanged ? incomingY : old.y,
       width: nextWidth,
       height: nextHeight,
       shape: spec?.shape == null
@@ -77,7 +94,70 @@ List<BubblePlacement> mergeScriptPlacements(List<BubblePlacement> current,
           ? old.tailDirection
           : pick(old.tailDirection, incoming.tailDirection,
               initial?.tailDirection, options.style),
-      fontFamily: fontChanged ? incoming.fontFamily : old.fontFamily,
+      tailStyle: spec?.tailStyle == null
+          ? (options.style && initial?.tailStyle != null
+              ? TailStyle.auto
+              : old.tailStyle)
+          : pick(old.tailStyle, incoming.tailStyle, initial?.tailStyle,
+              options.style),
+      customTailStyleId: spec?.customTailStyleId == null
+          ? (options.style &&
+                  (initial?.customTailStyleId != null ||
+                      (spec?.tailStyle != null &&
+                          spec!.tailStyle != TailStyle.custom &&
+                          spec.tailStyle != initial?.tailStyle))
+              ? null
+              : old.customTailStyleId)
+          : pick(old.customTailStyleId, incoming.customTailStyleId,
+              initial?.customTailStyleId, options.style),
+      tailLength: spec?.tailLength == null
+          ? (options.style && initial?.tailLength != null
+              ? TextStyleLimits.defaultTailLength
+              : old.tailLength)
+          : pick(old.tailLength, incoming.tailLength, initial?.tailLength,
+              options.style),
+      tailTipOffsetX: spec?.tailTipOffsetX == null
+          ? (options.geometry && initial?.tailTipOffsetX != null
+              ? null
+              : old.tailTipOffsetX)
+          : pick(old.tailTipOffsetX, incoming.tailTipOffsetX,
+              initial?.tailTipOffsetX, options.geometry),
+      tailTipOffsetY: spec?.tailTipOffsetY == null
+          ? (options.geometry && initial?.tailTipOffsetY != null
+              ? null
+              : old.tailTipOffsetY)
+          : pick(old.tailTipOffsetY, incoming.tailTipOffsetY,
+              initial?.tailTipOffsetY, options.geometry),
+      tailBaseAngle: spec?.tailBaseAngle == null
+          ? (options.geometry && initial?.tailBaseAngle != null
+              ? null
+              : old.tailBaseAngle)
+          : pick(old.tailBaseAngle, incoming.tailBaseAngle,
+              initial?.tailBaseAngle, options.geometry),
+      tailBend: spec?.tailBend == null
+          ? (options.style && initial?.tailBend != null
+              ? TextStyleLimits.defaultTailBend
+              : old.tailBend)
+          : pick(old.tailBend, incoming.tailBend, initial?.tailBend,
+              options.style),
+      tailWidth: spec?.tailWidth == null
+          ? (options.style && initial?.tailWidth != null
+              ? TextStyleLimits.defaultTailWidth
+              : old.tailWidth)
+          : pick(old.tailWidth, incoming.tailWidth, initial?.tailWidth,
+              options.style),
+      customBubbleStyleId: spec?.customBubbleStyleId == null
+          ? (options.style &&
+                  (initial?.customBubbleStyleId != null ||
+                      (spec?.shape != null &&
+                          spec!.shape != BubbleShape.custom &&
+                          spec.shape != initial?.shape))
+              ? null
+              : old.customBubbleStyleId)
+          : pick(old.customBubbleStyleId, incoming.customBubbleStyleId,
+              initial?.customBubbleStyleId, options.style),
+      fontFamily:
+          (fontChanged || assetChanged) ? incoming.fontFamily : old.fontFamily,
       fontAssetId: fontChanged && !assetChanged
           ? null
           : (spec?.fontAssetId == null
@@ -128,7 +208,7 @@ List<BubblePlacement> mergeScriptPlacements(List<BubblePlacement> current,
           : pick(old.textAlign, incoming.textAlign, initial?.textAlign,
               options.style),
       styleId: spec?.styleId == null
-          ? old.styleId
+          ? (options.style && initial?.styleId != null ? null : old.styleId)
           : pick(
               old.styleId, incoming.styleId, initial?.styleId, options.style),
     ));
@@ -162,7 +242,10 @@ List<BubblePlacement> mergeLinkedStyleChanges(
     List<BubblePlacement> before, List<BubblePlacement> after,
     {bool applyStyle = true}) {
   if (!applyStyle) return List.of(after);
-  final originals = {for (final b in before) b.caption.bubbleId: b};
+  final originals = {
+    for (final b in before)
+      if (b.caption.bubbleId.isNotEmpty) b.caption.bubbleId: b
+  };
   final groups = <String, List<BubblePlacement>>{};
   for (final b in after) {
     if (b.styleId?.isNotEmpty == true) {

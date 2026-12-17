@@ -50,10 +50,20 @@ class SfntFontMetadata {
       final starts = ends + count * 2 + 2;
       final deltas = starts + count * 2;
       final ranges = deltas + count * 2;
-      for (var i = 0; i < count; i++) {
-        final first = _bytes.getUint16(starts + i * 2);
+      var low = 0;
+      var high = count - 1;
+      while (low <= high) {
+        final i = (low + high) >> 1;
         final last = _bytes.getUint16(ends + i * 2);
-        if (rune < first || rune > last) continue;
+        if (rune > last) {
+          low = i + 1;
+          continue;
+        }
+        final first = _bytes.getUint16(starts + i * 2);
+        if (rune < first) {
+          high = i - 1;
+          continue;
+        }
         final delta = _bytes.getInt16(deltas + i * 2);
         final rangeOffset = _bytes.getUint16(ranges + i * 2);
         if (rangeOffset == 0) return (rune + delta) & 0xffff;
@@ -237,9 +247,22 @@ SfntFontMetadata inspectFont(Uint8List bytes) {
         format == 12 && 16 + data.getUint32(start + 12) * 12 > length) {
       throw const FormatException('字体字符映射数据不完整。');
     }
-    cmaps.add((start: start, end: end, format: format));
+    cmaps.add((
+      start: start - cmap.offset,
+      end: end - cmap.offset,
+      format: format,
+    ));
   }
   if (cmaps.isEmpty) throw const FormatException('字体没有可读取的Unicode字符映射。');
-  return SfntFontMetadata._(family, names[17]?.value ?? names[2]?.value ?? '',
-      names[6]?.value ?? '', data.getUint16(maxp.offset + 4), data, cmaps);
+  // Retain only the compact cmap slice (~10-200 KB) instead of pinning the
+  // entire 17-26 MB font buffer inside metadata.
+  final cmapBytes =
+      Uint8List.fromList(bytes.sublist(cmap.offset, cmap.offset + cmap.length));
+  return SfntFontMetadata._(
+      family,
+      names[17]?.value ?? names[2]?.value ?? '',
+      names[6]?.value ?? '',
+      data.getUint16(maxp.offset + 4),
+      ByteData.sublistView(cmapBytes),
+      cmaps);
 }

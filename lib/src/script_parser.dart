@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'models.dart';
@@ -116,7 +117,11 @@ ScriptParseResult parseCaptionScript(String source) {
     final sequentialHeader = RegExp(r'^\[图片\s*(\d+)\]$').firstMatch(line);
     if (sequentialHeader != null) {
       flushBlock();
-      final number = int.parse(sequentialHeader.group(1)!);
+      final number = int.tryParse(sequentialHeader.group(1)!);
+      if (number == null || number <= 0) {
+        warnings.add('第 $lineNumber 行：图片段编号无效，已忽略。');
+        continue;
+      }
       currentFile = null;
       currentSection = ScriptImageSection(number: number, legacyHeader: false);
       sections.add(currentSection);
@@ -198,7 +203,17 @@ ScriptParseResult parseCaptionScript(String source) {
         '位置',
         '尾巴',
         '尾巴位置',
+        '尾巴样式',
+        '自定义尾巴',
+        '自定义尾巴ID',
+        '尾巴长度',
+        '尾尖偏移',
+        '尾根角度',
+        '尾巴弯度',
+        '尾巴宽度',
         '气泡',
+        '自定义气泡',
+        '自定义气泡ID',
         '字体',
         '字号',
         '颜色',
@@ -240,8 +255,13 @@ ScriptParseResult parseCaptionScript(String source) {
   }
   if (literalLinesRemaining > 0) {
     errors.add('第 $blockLine 行：正文行数不足，还缺 $literalLinesRemaining 行；脚本不能应用。');
+    directives.clear();
+    textBuffer.clear();
+    literalBody = false;
+    literalLinesRemaining = 0;
+  } else {
+    flushBlock();
   }
-  flushBlock();
   for (var i = 0; i < sections.length; i++) {
     final section = sections[i];
     if (!section.legacyHeader && section.number != i + 1) {
@@ -266,7 +286,7 @@ List<String> validateScriptForPages(
   ScriptParseResult parsed,
   List<ImagePage> pages,
 ) {
-  final errors = <String>[...parsed.errors];
+  final errors = <String>[];
   if (!const {1, 2, 3}.contains(parsed.version)) {
     errors.add('仅支持 BCS 版本 1、2、3，不能应用未知版本的脚本。');
   }
@@ -307,13 +327,17 @@ List<String> validateScriptForPages(
           spec?.y != null &&
           spec?.width != null &&
           spec?.height != null &&
-          (spec!.x! + spec.width! > page.originalWidth ||
-              spec.y! + spec.height! > page.originalHeight)) {
+          (!spec!.x!.isFinite ||
+              !spec.y!.isFinite ||
+              !spec.width!.isFinite ||
+              !spec.height!.isFinite ||
+              spec.x! + spec.width! > page.originalWidth + 0.01 ||
+              spec.y! + spec.height! > page.originalHeight + 0.01)) {
         errors.add('第 ${i + 1} 张 / 气泡 ${bubbleIndex + 1} 的 @矩形 超出原图。');
       }
     }
   }
-  return errors.map(tr).toList(growable: false);
+  return [...parsed.errors, ...errors.map(tr)];
 }
 
 CaptionLayoutSpec _buildLayoutSpec(
@@ -495,6 +519,7 @@ CaptionLayoutSpec _buildLayoutSpec(
     'comms' ||
     'system' =>
       BubbleShape.electric,
+    '自定义' || '自定义气泡' || 'custom' => BubbleShape.custom,
     final value => _warnValue<BubbleShape>(
         warnings,
         line,
@@ -521,6 +546,76 @@ CaptionLayoutSpec _buildLayoutSpec(
         TailDirection.downRight,
       ),
   };
+  final TailStyle? tailStyle = switch (values['尾巴样式']?.trim()) {
+    null || '' => null,
+    '默认' || '自动' || '跟随气泡' || 'auto' => TailStyle.auto,
+    '无' || '无尾' || '无尾巴' || '隐藏' || '关闭' || 'none' => TailStyle.none,
+    '弯尾' || '经典' || '经典弯尾' || '常规' || '弧形' || 'curved' => TailStyle.curved,
+    '尖尾' || '直尾' || '尖锐' || '尖锐直尾' || '三角' || 'sharp' => TailStyle.sharp,
+    '波浪' || '波浪尾' || '颤抖' || '颤抖尾' || '颤抖波浪尾' || 'wavy' => TailStyle.wavy,
+    '闪电' || '闪电尾' || '电波' || '电波尾' || '折线' || 'electric' => TailStyle.electric,
+    '圆珠' || '圆珠尾' || '云珠' || '云泡' || '思考' || '心理' || '思考尾' || 'thought' =>
+      TailStyle.thought,
+    '自定义' || '自定义尾' || '自定义尾巴' || 'custom' => TailStyle.custom,
+    final value => _warnValue<TailStyle>(
+        warnings,
+        line,
+        '尾巴样式',
+        value,
+        TailStyle.auto,
+      ),
+  };
+  final rawCustomTailId =
+      (values['自定义尾巴ID'] ?? values['自定义尾巴'])?.trim();
+  final customTailStyleId =
+      rawCustomTailId != null && rawCustomTailId.isNotEmpty
+          ? rawCustomTailId
+          : null;
+  final resolvedTailStyle =
+      tailStyle ?? (customTailStyleId != null ? TailStyle.custom : null);
+  final tailLength = _parseTailLength(values['尾巴长度'], line, warnings);
+  final tailTipOffset = _parseSignedPair(
+    values['尾尖偏移'],
+    '尾尖偏移',
+    line,
+    warnings,
+    -TextStyleLimits.maxTailTipOffset,
+    TextStyleLimits.maxTailTipOffset,
+  );
+  final tailBaseAngleDeg = _parseNumber(
+    values['尾根角度'],
+    '尾根角度',
+    line,
+    warnings,
+    -360,
+    360,
+  );
+  final tailBaseAngle =
+      tailBaseAngleDeg != null ? tailBaseAngleDeg * math.pi / 180.0 : null;
+  final tailBend = _parseNumber(
+    values['尾巴弯度'],
+    '尾巴弯度',
+    line,
+    warnings,
+    TextStyleLimits.minTailBend,
+    TextStyleLimits.maxTailBend,
+  );
+  final tailWidth = _parseNumber(
+    values['尾巴宽度'],
+    '尾巴宽度',
+    line,
+    warnings,
+    TextStyleLimits.minTailWidth,
+    TextStyleLimits.maxTailWidth,
+  );
+  final rawCustomStyleId =
+      (values['自定义气泡ID'] ?? values['自定义气泡'])?.trim();
+  final customBubbleStyleId =
+      rawCustomStyleId != null && rawCustomStyleId.isNotEmpty
+          ? rawCustomStyleId
+          : null;
+  final resolvedShape =
+      shape ?? (customBubbleStyleId != null ? BubbleShape.custom : null);
   final font = switch (values['字体']?.trim()) {
     null || '' => null,
     final value => normalizeBubbleFontFamily(value),
@@ -563,13 +658,22 @@ CaptionLayoutSpec _buildLayoutSpec(
     widthPercent: size?.$1,
     heightPercent: size?.$2,
     positionPreset: validPresets.contains(preset) ? preset : null,
-    shape: shape,
+    shape: resolvedShape,
     tailDirection: tail,
+    tailStyle: resolvedTailStyle,
+    customTailStyleId: customTailStyleId,
+    tailLength: tailLength,
+    tailTipOffsetX: tailTipOffset?.$1,
+    tailTipOffsetY: tailTipOffset?.$2,
+    tailBaseAngle: tailBaseAngle,
+    tailBend: tailBend,
+    tailWidth: tailWidth,
+    customBubbleStyleId: customBubbleStyleId,
     tailPosition: null,
     fontFamily: font,
-    fontDisplayName: values['字体']?.trim(),
-    fontAssetId: values['字体素材ID']?.trim(),
-    styleId: values['样式ID']?.trim(),
+    fontDisplayName: _nonEmptyTrimmed(values['字体']),
+    fontAssetId: _nonEmptyTrimmed(values['字体素材ID']),
+    styleId: _nonEmptyTrimmed(values['样式ID']),
     fontColorValue: _parseColor(values['颜色'], line, warnings),
     fontSize: _parseNumber(values['字号'], '字号', line, warnings,
         TextStyleLimits.minFontSize, TextStyleLimits.maxFontSize),
@@ -592,9 +696,9 @@ CaptionLayoutSpec _buildLayoutSpec(
 (int, int)? _parsePixelSize(String raw) {
   final match = RegExp(r'^(\d+)\s*[xX×]\s*(\d+)$').firstMatch(raw.trim());
   if (match == null) return null;
-  final width = int.parse(match.group(1)!);
-  final height = int.parse(match.group(2)!);
-  if (width <= 0 || height <= 0) return null;
+  final width = int.tryParse(match.group(1)!);
+  final height = int.tryParse(match.group(2)!);
+  if (width == null || height == null || width <= 0 || height <= 0) return null;
   return (width, height);
 }
 
@@ -610,7 +714,7 @@ CaptionLayoutSpec _buildLayoutSpec(
     return null;
   }
   final values = parts.map((part) => double.tryParse(part.trim())).toList();
-  if (values.any((value) => value == null) ||
+  if (values.any((value) => value == null || !value.isFinite) ||
       values[0]! < 0 ||
       values[1]! < 0 ||
       values[2]! <= 0 ||
@@ -638,6 +742,8 @@ CaptionLayoutSpec _buildLayoutSpec(
   final second = double.tryParse(parts[1].replaceAll('%', '').trim());
   if (first == null ||
       second == null ||
+      !first.isFinite ||
+      !second.isFinite ||
       first < 0 ||
       first > 100 ||
       second < 0 ||
@@ -647,6 +753,64 @@ CaptionLayoutSpec _buildLayoutSpec(
     return null;
   }
   return (first, second);
+}
+
+(double, double)? _parseSignedPair(
+  String? raw,
+  String name,
+  int line,
+  List<String> warnings,
+  double min,
+  double max,
+) {
+  if (raw == null || raw.trim().isEmpty) return null;
+  final parts = raw.split(RegExp(r'[,，]'));
+  if (parts.length != 2) {
+    warnings.add('第 $line 行：@$name 必须包含两个数值，例如 0.45,0.85。');
+    return null;
+  }
+  final first = double.tryParse(parts[0].trim());
+  final second = double.tryParse(parts[1].trim());
+  if (first == null ||
+      second == null ||
+      !first.isFinite ||
+      !second.isFinite ||
+      first < min ||
+      first > max ||
+      second < min ||
+      second > max) {
+    warnings.add('第 $line 行：@$name 的数值必须在 $min 到 $max 之间。');
+    return null;
+  }
+  return (first, second);
+}
+
+double? _parseTailLength(
+  String? raw,
+  int line,
+  List<String> warnings,
+) {
+  if (raw == null || raw.trim().isEmpty) return null;
+  final trimmed = raw.trim();
+  final isPercent = trimmed.endsWith('%');
+  final cleaned = trimmed.replaceAll(RegExp(r'[%xX倍\s]'), '');
+  var value = double.tryParse(cleaned);
+  if (value != null && isPercent) value /= 100.0;
+  if (value == null ||
+      !value.isFinite ||
+      value < TextStyleLimits.minTailLength ||
+      value > TextStyleLimits.maxTailLength) {
+    warnings.add(
+      '第 $line 行：@尾巴长度 必须在 ${TextStyleLimits.minTailLength} 到 ${TextStyleLimits.maxTailLength} 之间（或 35%–280%）。',
+    );
+    return null;
+  }
+  return value;
+}
+
+String? _nonEmptyTrimmed(String? raw) {
+  final trimmed = raw?.trim();
+  return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
 }
 
 double? _parseNumber(
@@ -692,10 +856,17 @@ List<String> naturalSort(List<String> values) {
   return [...values]..sort(compareNaturalNames);
 }
 
+final RegExp _naturalNameTokenPattern = RegExp(r'(\d+|\D+)');
+
 int compareNaturalNames(String a, String b) {
-  final token = RegExp(r'(\d+|\D+)');
-  final aa = token.allMatches(a.toLowerCase()).map((m) => m.group(0)!).toList();
-  final bb = token.allMatches(b.toLowerCase()).map((m) => m.group(0)!).toList();
+  final aa = _naturalNameTokenPattern
+      .allMatches(a.toLowerCase())
+      .map((m) => m.group(0)!)
+      .toList();
+  final bb = _naturalNameTokenPattern
+      .allMatches(b.toLowerCase())
+      .map((m) => m.group(0)!)
+      .toList();
   for (var i = 0; i < aa.length && i < bb.length; i++) {
     final an = int.tryParse(aa[i]);
     final bn = int.tryParse(bb[i]);
