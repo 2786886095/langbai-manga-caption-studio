@@ -177,6 +177,7 @@ class TextLayoutService {
             color: stroke ? null : effectiveTextColor,
             foreground: outline,
             fontFamily: bubble.fontFamily,
+            fontFamilyFallback: bubbleFontFamilyFallbackFor(bubble.fontFamily),
             fontSize: size,
             height: bubble.lineHeight,
             letterSpacing: bubble.letterSpacing,

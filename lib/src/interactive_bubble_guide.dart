@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 
 import 'app_theme.dart';
+import 'models.dart';
 
 /// Normalized 9-slice ratios and text safe-area insets for a custom bubble.
 @immutable
@@ -1174,6 +1175,8 @@ class _InteractiveBubbleGuidePainter extends CustomPainter {
             text: sampleText,
             style: normalizeAppFontStyle(const TextStyle(
               color: Color(0xff1e3a8a),
+              fontFamily: defaultBubbleFontFamily,
+              fontFamilyFallback: symbolFallbackFontFamilies,
               fontSize: 12.5,
               fontWeight: FontWeight.w800,
               height: 1.32,

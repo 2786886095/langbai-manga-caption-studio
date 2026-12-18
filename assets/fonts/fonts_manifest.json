@@ -224,5 +224,67 @@
       "sourceRevision": "bd8f81ddb5c74d5c8897b36ad88b440266245103",
       "previousSha256": null
     }
+  ],
+  "fallbackFonts": [
+    {
+      "id": "sha256:7d5fb73b7ca67a6798101741f5d280a3d016a56a197afcd4199dbb57b4b82a21:face0",
+      "sha256": "7d5fb73b7ca67a6798101741f5d280a3d016a56a197afcd4199dbb57b4b82a21",
+      "faceIndex": 0,
+      "family": "Noto Sans Symbols 2",
+      "displayName": "思源符号 2（兜底）",
+      "metadataFamily": "Noto Sans Symbols 2",
+      "category": "符号兜底",
+      "assetPath": "assets/fonts/NotoSansSymbols2-Regular.ttf",
+      "sizeBytes": 1233128,
+      "glyphCount": 2976,
+      "unicodeCount": 2955,
+      "distribution": "complete-upstream-font-not-a-web-subset",
+      "license": "OFL-1.1",
+      "licensePath": "assets/fonts/OFL-NotoSansSymbols2.txt",
+      "licenseSha256": "b118dd41337806a5d4797052c77caf3bd096aed783e5eb21b4d11154351e1ac0",
+      "licenseUrl": "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssymbols2/OFL.txt",
+      "downloadUrl": "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssymbols2/NotoSansSymbols2-Regular.ttf",
+      "sourceUrl": "https://github.com/google/fonts/tree/main/ofl/notosanssymbols2"
+    },
+    {
+      "id": "sha256:f7e7e04b4a24b6c78893d50cbfd2b2f6cae49617ab047bfef668d252adb128f7:face0",
+      "sha256": "f7e7e04b4a24b6c78893d50cbfd2b2f6cae49617ab047bfef668d252adb128f7",
+      "faceIndex": 0,
+      "family": "Noto Sans Symbols",
+      "displayName": "思源符号（兜底）",
+      "metadataFamily": "Noto Sans Symbols",
+      "category": "符号兜底",
+      "assetPath": "assets/fonts/NotoSansSymbols-Variable.ttf",
+      "sizeBytes": 372684,
+      "glyphCount": 1115,
+      "unicodeCount": 1107,
+      "distribution": "complete-upstream-font-not-a-web-subset",
+      "license": "OFL-1.1",
+      "licensePath": "assets/fonts/OFL-NotoSansSymbols.txt",
+      "licenseSha256": "b118dd41337806a5d4797052c77caf3bd096aed783e5eb21b4d11154351e1ac0",
+      "licenseUrl": "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssymbols/OFL.txt",
+      "downloadUrl": "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssymbols/NotoSansSymbols%5Bwght%5D.ttf",
+      "sourceUrl": "https://github.com/google/fonts/tree/main/ofl/notosanssymbols"
+    },
+    {
+      "id": "sha256:de6c18832938afc99caf132b39d6a30a19bac7f2e812e28db2535b4608d27551:face0",
+      "sha256": "de6c18832938afc99caf132b39d6a30a19bac7f2e812e28db2535b4608d27551",
+      "faceIndex": 0,
+      "family": "Noto Emoji",
+      "displayName": "思源线稿表情（兜底）",
+      "metadataFamily": "Noto Emoji",
+      "category": "符号兜底",
+      "assetPath": "assets/fonts/NotoEmoji-Variable.ttf",
+      "sizeBytes": 1982596,
+      "glyphCount": 1891,
+      "unicodeCount": 1489,
+      "distribution": "complete-upstream-font-not-a-web-subset",
+      "license": "OFL-1.1",
+      "licensePath": "assets/fonts/OFL-NotoEmoji.txt",
+      "licenseSha256": "500bb1ccf43df7bbb522112f9133a52b16e1c35e809632f5d8609b179152de5b",
+      "licenseUrl": "https://raw.githubusercontent.com/google/fonts/main/ofl/notoemoji/OFL.txt",
+      "downloadUrl": "https://raw.githubusercontent.com/google/fonts/main/ofl/notoemoji/NotoEmoji%5Bwght%5D.ttf",
+      "sourceUrl": "https://github.com/google/fonts/tree/main/ofl/notoemoji"
+    }
   ]
 }

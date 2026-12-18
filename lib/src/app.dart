@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'app_theme.dart';
 import 'app_localization.dart';
+import 'font_library.dart';
 import 'mcp_bridge.dart';
 import 'project_hub_screen.dart';
 import 'platform_window_title.dart';
@@ -22,6 +25,9 @@ class _BubbleCaptionAppState extends State<BubbleCaptionApp> {
     super.initState();
     AppLocaleController.instance.initialize();
     McpBridgeController.instance.initialize();
+    unawaited(
+      FontLibrary.instance.ensureFallbackFontsLoaded().catchError((Object _) {}),
+    );
   }
 
   @override

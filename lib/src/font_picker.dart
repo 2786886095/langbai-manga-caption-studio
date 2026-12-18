@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import 'app_theme.dart';
 import 'font_library.dart';
+import 'models.dart';
 import 'text_context_menu.dart';
 
 /// A local, searchable font library. The caller owns its surrounding dialog
@@ -35,13 +36,15 @@ class _FontPickerState extends State<FontPicker> {
   bool _busy = false;
   String? _error;
   final Map<String, Future<FontAsset?>> _previews = {};
-  final Map<String, List<int>> _missingCache = {};
+  final Map<String, ({List<int> missing, List<int> fallback})> _missingCache =
+      {};
   Future<void> _previewQueue = Future<void>.value();
 
   @override
   void initState() {
     super.initState();
     _load = _library.load();
+    unawaited(_library.ensureFallbackFontsLoaded().catchError((Object _) {}));
     _library.addListener(_refresh);
   }
 
@@ -54,6 +57,7 @@ class _FontPickerState extends State<FontPicker> {
   }
 
   void _refresh() {
+    _missingCache.clear();
     if (mounted) setState(() {});
   }
 
@@ -301,7 +305,7 @@ class _FontPickerState extends State<FontPicker> {
                                 itemCount: visible.length,
                                 itemBuilder: (context, index) =>
                                     _fontTile(visible[index]))),
-                    const Text('预览使用本地真实字体；⚠ 表示当前文字有该字体不支持的字符。',
+                    const Text('预览使用本地真实字体；缺字符号（如 ♡/♪/★/✨）会自动启用内置符号兜底，⚠ 仅表示兜底字体也无法显示。',
                         style: TextStyle(fontSize: 11, color: Colors.black54)),
                   ]);
             }));
@@ -314,10 +318,14 @@ class _FontPickerState extends State<FontPicker> {
         future: _previewFutureFor(record),
         builder: (context, snapshot) {
           final asset = snapshot.data;
-          final missing = asset == null
-              ? const <int>[]
-              : _missingCache.putIfAbsent(record.id,
-                  () => asset.metadata.missingCodePoints(widget.sampleText));
+          final glyphStatus = asset == null
+              ? (missing: const <int>[], fallback: const <int>[])
+              : _missingCache.putIfAbsent(
+                  record.id,
+                  () => _library.classifyMissingCodePoints(
+                      asset.metadata, widget.sampleText));
+          final missing = glyphStatus.missing;
+          final fallback = glyphStatus.fallback;
           final isVariableCjk = asset != null &&
               (asset.runtimeFamily == 'Noto Sans SC' ||
                   asset.runtimeFamily == 'Noto Serif SC');
@@ -371,6 +379,9 @@ class _FontPickerState extends State<FontPicker> {
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                       fontFamily: asset.runtimeFamily,
+                                      fontFamilyFallback:
+                                          bubbleFontFamilyFallbackFor(
+                                              asset.runtimeFamily),
                                       fontSize: 22,
                                       fontVariations: isVariableCjk
                                           ? const [FontVariation('wght', 480)]
@@ -381,7 +392,12 @@ class _FontPickerState extends State<FontPicker> {
                                   style: TextStyle(
                                       color:
                                           Theme.of(context).colorScheme.error,
-                                      fontSize: 11)),
+                                      fontSize: 11))
+                            else if (fallback.isNotEmpty)
+                              Text(
+                                  '内置符号兜底补字：${String.fromCharCodes(fallback.take(12))}',
+                                  style: const TextStyle(
+                                      color: AppColors.muted, fontSize: 11)),
                           ]))));
         });
   }

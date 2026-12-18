@@ -279,7 +279,7 @@ async function runStartupStorageHousekeeping() {
     const now = Date.now();
     const rootEntries = await fs.readdir(directory, { withFileTypes: true });
     for (const entry of rootEntries) {
-      if (entry.isFile() && /\.tmp-\d+-\d+-\d+$/.test(entry.name)) {
+      if (entry.isFile() && /\.tmp-\d+-\d+(?:-\d+)?$/.test(entry.name)) {
         const full = path.join(directory, entry.name);
         try {
           const st = await fs.stat(full);

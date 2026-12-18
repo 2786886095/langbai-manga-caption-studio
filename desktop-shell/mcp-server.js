@@ -138,7 +138,7 @@ function readCatalogSafe(userDataDir) {
 function offlineFallback(request) {
   const { id, method, params } = request;
   const cached = readJsonSafe(TOOLS_META_PATH);
-  const version = cached?.serverVersion || '1.4.0';
+  const version = cached?.serverVersion || '1.4.1';
 
   if (method === 'initialize') {
     const protocolVersion = typeof params?.protocolVersion === 'string' && params.protocolVersion

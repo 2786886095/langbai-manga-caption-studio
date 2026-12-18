@@ -2,6 +2,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import 'models.dart';
+
 abstract final class AppColors {
   static const ink = Color(0xff1d1b1c);
   static const pink = Color(0xffe94d72);
@@ -453,10 +455,8 @@ ThemeData buildAppTheme() {
     brightness: Brightness.light,
     colorScheme: scheme,
     scaffoldBackgroundColor: AppColors.paper,
-    fontFamily: 'Noto Sans SC',
-    fontFamilyFallback: const [
-      'Noto Sans SC',
-    ],
+    fontFamily: defaultBubbleFontFamily,
+    fontFamilyFallback: appUiFontFamilyFallback,
     dividerColor: AppColors.line,
     splashFactory: InkRipple.splashFactory,
     splashColor: AppColors.pink.withOpacity(.12),

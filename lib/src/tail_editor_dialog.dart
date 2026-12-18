@@ -1508,6 +1508,8 @@ class _TailEditorCanvasPainter extends CustomPainter {
         text: '拖动下方蓝/粉节点\n自由塑形气泡尾巴',
         style: TextStyle(
           color: Color(0xff475569),
+          fontFamily: defaultBubbleFontFamily,
+          fontFamilyFallback: symbolFallbackFontFamilies,
           fontSize: 13,
           fontWeight: FontWeight.w700,
           height: 1.35,

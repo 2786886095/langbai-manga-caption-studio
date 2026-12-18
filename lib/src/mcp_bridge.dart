@@ -12,6 +12,7 @@ import 'bubble_frame_editor_dialog.dart';
 import 'bubble_painter.dart';
 import 'custom_bubble_library.dart';
 import 'custom_tail_library.dart';
+import 'font_library.dart';
 import 'image_decoder.dart';
 import 'interactive_bubble_guide.dart';
 import 'models.dart';
@@ -1582,6 +1583,11 @@ class McpBridgeController {
             args['sampleText']?.toString().trim().isNotEmpty == true
                 ? args['sampleText'].toString()
                 : '${style.name}\n这是文字安全区居中效果预览';
+        try {
+          await FontLibrary.instance.ensureFallbackFontsLoaded();
+        } catch (_) {
+          // Best-effort in stripped test environments.
+        }
         final rec = ui.PictureRecorder();
         final canvas = Canvas(rec);
         // Checkerboard background batched into a single Path.
@@ -1684,6 +1690,8 @@ class McpBridgeController {
             text: sampleText,
             style: TextStyle(
               color: Color(style.recommendedTextColorValue ?? 0xff141518),
+              fontFamily: defaultBubbleFontFamily,
+              fontFamilyFallback: symbolFallbackFontFamilies,
               fontSize: math.max(14.0, math.min(28.0, safe.height * 0.22)),
               fontWeight: FontWeight.w400,
               fontVariations: const [FontVariation('wght', 660)],

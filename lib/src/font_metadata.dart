@@ -82,9 +82,15 @@ class SfntFontMetadata {
 bool _isNonPrinting(int rune) =>
     rune <= 0x20 ||
     rune == 0x7f ||
-    rune == 0x200b ||
-    rune == 0x200c ||
-    rune == 0x200d ||
+    rune == 0x00a0 ||
+    rune == 0x00ad ||
+    (rune >= 0x2000 && rune <= 0x200f) ||
+    rune == 0x2028 ||
+    rune == 0x2029 ||
+    rune == 0x202f ||
+    rune == 0x205f ||
+    rune == 0x2060 ||
+    rune == 0x3000 ||
     rune == 0xfeff ||
     (rune >= 0xfe00 && rune <= 0xfe0f) ||
     (rune >= 0xe0100 && rune <= 0xe01ef);

@@ -288,6 +288,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         .registerPolicyChangedListener(_reloadPolicyFromSettings);
     CustomBubbleLibrary.instance.revision.addListener(_onCustomLibraryChanged);
     CustomTailLibrary.instance.revision.addListener(_onCustomLibraryChanged);
+    FontLibrary.instance.addListener(_onFontLibraryChanged);
     _settingsReady = _loadSettings();
     _projectReady = _loadStoredProject();
     _loadStickerAssets();
@@ -299,6 +300,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             .showSnackBar(_quickFeedback('字体库读取失败：$e'));
       }
     }));
+    unawaited(
+      FontLibrary.instance.ensureFallbackFontsLoaded().catchError((Object _) {}),
+    );
+  }
+
+  void _onFontLibraryChanged() {
+    if (!mounted) return;
+    _cachedFontResKey = null;
+    _cachedFontResFuture = null;
+    _textLayoutRevision.value++;
+    _canvasRevision.value++;
+    _inspectorUiRevision.value++;
   }
 
   void _onCustomLibraryChanged() {
@@ -2190,6 +2203,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         .removeListener(_onCustomLibraryChanged);
     CustomTailLibrary.instance.revision
         .removeListener(_onCustomLibraryChanged);
+    FontLibrary.instance.removeListener(_onFontLibraryChanged);
     WidgetsBinding.instance.removeObserver(this);
     _autoSaveTimer?.cancel();
     _textCommitTimer?.cancel();
@@ -3593,6 +3607,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _resolveDocumentFonts() async {
+    await FontLibrary.instance.ensureFallbackFontsLoaded();
     for (final page in _pages) {
       for (var i = 0; i < page.placements.length; i++) {
         final bubble = page.placements[i];
@@ -5781,6 +5796,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     BuildContext? progressContext;
     var dialogVisible = false;
     try {
+      await FontLibrary.instance.ensureFallbackFontsLoaded();
       final warnings = <String>[];
       for (final index in selectedIndexes) {
         for (final bubble in pages[index].placements) {
@@ -11113,21 +11129,36 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     icon: const Icon(Icons.manage_search)),
               ]),
               Builder(builder: (context) {
-                Widget warningWidget(FontResolution? res) =>
-                    res?.hasWarning == true
-                        ? Text(
-                            res!.missingFont
-                                ? '缺失字体：正在临时使用思源黑体，原字体标识保留'
-                                : '当前字体存在缺字：${res.missingGlyphs.length} 字',
-                            style: const TextStyle(
-                                color: Colors.deepOrange, fontSize: 11))
-                        : const SizedBox.shrink();
+                Widget warningWidget(FontResolution? res) {
+                  if (res == null) return const SizedBox.shrink();
+                  if (res.hasWarning) {
+                    return Text(
+                      res.missingFont
+                          ? '缺失字体：正在临时使用思源黑体，原字体标识保留'
+                          : '当前字体及内置符号库均缺少 ${res.missingGlyphs.length} 字',
+                      style: const TextStyle(
+                          color: Colors.deepOrange, fontSize: 11),
+                    );
+                  }
+                  if (res.hasFallbackGlyphs) {
+                    return Text(
+                      '含 ${res.fallbackGlyphs.length} 个符号/字符，已自动使用内置兜底字体补全',
+                      style: const TextStyle(
+                          color: AppColors.muted, fontSize: 11),
+                    );
+                  }
+                  return const SizedBox.shrink();
+                }
                 final cachedRes = FontLibrary.instance.resolveCached(
                   bubble.fontFamily,
                   assetId: bubble.fontAssetId,
                   text: bubble.caption.text,
                 );
-                if (cachedRes != null) return warningWidget(cachedRes);
+                if (cachedRes != null &&
+                    (FontLibrary.instance.fallbackFontsLoaded ||
+                        cachedRes.missingGlyphs.isEmpty)) {
+                  return warningWidget(cachedRes);
+                }
                 final resKey =
                     '${bubble.fontFamily}|${bubble.fontAssetId ?? ''}|${bubble.caption.text}';
                 if (_cachedFontResKey != resKey ||

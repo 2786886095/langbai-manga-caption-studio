@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.4.0+48
+version: 1.4.1+49
 
 environment:
   sdk: '>=3.5.0 <4.0.0'
@@ -78,6 +78,9 @@ flutter:
     - assets/fonts/OFL-LiuJianMaoCao.txt
     - assets/fonts/OFL-LongCang.txt
     - assets/fonts/OFL-ZhiMangXing.txt
+    - assets/fonts/OFL-NotoSansSymbols2.txt
+    - assets/fonts/OFL-NotoSansSymbols.txt
+    - assets/fonts/OFL-NotoEmoji.txt
     - AI字幕脚本生成指南.md
     - guides/ai_guide_zh_TW.md
     - guides/ai_guide_en.md
@@ -115,6 +118,15 @@ flutter:
     - family: Zhi Mang Xing
       fonts:
         - asset: assets/fonts/ZhiMangXing-Regular.ttf
+    - family: Noto Sans Symbols 2
+      fonts:
+        - asset: assets/fonts/NotoSansSymbols2-Regular.ttf
+    - family: Noto Sans Symbols
+      fonts:
+        - asset: assets/fonts/NotoSansSymbols-Variable.ttf
+    - family: Noto Emoji
+      fonts:
+        - asset: assets/fonts/NotoEmoji-Variable.ttf
 
   # To add assets to your application, add an assets section, like this:
   # assets:

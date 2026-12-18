@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 import 'bubble_painter.dart';
 import 'custom_bubble_library.dart';
 import 'custom_tail_library.dart';
+import 'font_library.dart';
 import 'image_decoder.dart';
 import 'models.dart';
 
@@ -42,6 +43,13 @@ Future<RenderedExportImage> renderPageForExport(
   ui.Image? image;
   PagePainter? painter;
   try {
+    if (page.placements.isNotEmpty) {
+      try {
+        await FontLibrary.instance.ensureFallbackFontsLoaded();
+      } catch (_) {
+        // Fallback preloading is best-effort in stripped test environments.
+      }
+    }
     final customStyleIds = <String>{
       for (final bubble in page.placements)
         if (bubble.customBubbleStyleId?.isNotEmpty == true)

@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:bubble_caption_studio/src/font_library.dart';
 import 'package:bubble_caption_studio/src/font_picker.dart';
 import 'package:bubble_caption_studio/src/font_library_io.dart' as native;
+import 'package:bubble_caption_studio/src/models.dart';
+import 'package:bubble_caption_studio/src/text_layout_service.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -439,5 +441,104 @@ void main() {
     expect((await native.readFontLibrary())!['format'], 'langbai-font-library');
     await expectLater(
         native.readFontAsset('../../outside'), throwsFormatException);
+  });
+
+  test(
+      'bundled symbol and monochrome emoji fallback fonts have verified hashes and OFL licenses',
+      () async {
+    final fallbacks =
+        (manifest['fallbackFonts'] as List).cast<Map<String, dynamic>>();
+    expect(fallbacks, hasLength(3));
+    expect(
+      fallbacks.map((e) => e['family']),
+      containsAll(['Noto Sans Symbols 2', 'Noto Sans Symbols', 'Noto Emoji']),
+    );
+    for (final entry in fallbacks) {
+      final font = await File(entry['assetPath'] as String).readAsBytes();
+      final license = await File(entry['licensePath'] as String).readAsBytes();
+      expect(sha256.convert(font).toString(), entry['sha256']);
+      expect(fontAssetIdForBytes(font), entry['id']);
+      expect(sha256.convert(license).toString(), entry['licenseSha256']);
+      expect(utf8.decode(license), contains('SIL OPEN FONT LICENSE'));
+      final metadata = inspectFont(font);
+      expect(metadata.family, isNotEmpty);
+      expect(metadata.glyphCount, greaterThan(1000));
+    }
+  });
+
+  test(
+      'manga symbols and monochrome emoji resolve cleanly via bundled fallback fonts across every artistic CJK font',
+      () async {
+    final library = FontLibrary(
+      storage: _MemoryStorage(),
+      bundle: _LocalBundle(),
+      registrar: (_, __) async {},
+    );
+    await library.load();
+    expect(library.records, hasLength(10));
+    expect(library.fallbackRecords, hasLength(3));
+
+    const mangaSample =
+        '哼，笨蛋哥哥♡　最喜欢你了♥❤️❥❣💕💖♪♫♬★☆✦✧✨⚡💢💦💧💨💥💤❓❗⁉‼✿❀〜\u00a0';
+    for (final family in [
+      'Noto Sans SC',
+      'ZCOOL KuaiLe',
+      'ZCOOL XiaoWei',
+      'ZCOOL QingKe HuangYou',
+      'Ma Shan Zheng',
+      'Liu Jian Mao Cao',
+      'Long Cang',
+      'Zhi Mang Xing',
+      'LXGW WenKai',
+      'Noto Serif SC',
+    ]) {
+      final res = await library.resolve(family, text: mangaSample);
+      expect(res.missingFont, isFalse, reason: family);
+      expect(res.missingGlyphs, isEmpty, reason: 'unexpected tofu in $family');
+      expect(res.hasWarning, isFalse, reason: family);
+      expect(res.fallbackGlyphs, isNotEmpty,
+          reason: '$family should report symbols filled by fallback');
+    }
+
+    // Genuinely unrenderable code points still trigger missingGlyphs warnings.
+    final unrenderable = await library.resolve(
+      'ZCOOL KuaiLe',
+      text: '你好♡${String.fromCharCode(0x10ffff)}',
+    );
+    expect(unrenderable.missingGlyphs, [0x10ffff]);
+    expect(unrenderable.fallbackGlyphs, ['♡'.runes.single]);
+    expect(unrenderable.hasWarning, isTrue);
+  });
+
+  test('TextLayoutService configures complete fallback chain for bubble captions',
+      () {
+    const service = TextLayoutService();
+    final artisticBubble = BubblePlacement(
+      caption: const CaptionLine(speaker: '', bubbleId: 'b1', text: '笨蛋哥哥♡✨💢'),
+      x: 10,
+      y: 10,
+      width: 260,
+      height: 160,
+      fontFamily: 'ZCOOL KuaiLe',
+    );
+    final artisticLayout = service.layout(artisticBubble);
+    try {
+      final span = artisticLayout.painter.text! as TextSpan;
+      expect(span.style?.fontFamily, 'ZCOOL KuaiLe');
+      expect(span.style?.fontFamilyFallback, appUiFontFamilyFallback);
+      expect(artisticLayout.painter.width, greaterThan(0));
+    } finally {
+      artisticLayout.dispose();
+    }
+
+    final notoBubble = artisticBubble.copyWith(fontFamily: 'Noto Sans SC');
+    final notoLayout = service.layout(notoBubble);
+    try {
+      final span = notoLayout.painter.text! as TextSpan;
+      expect(span.style?.fontFamily, 'Noto Sans SC');
+      expect(span.style?.fontFamilyFallback, symbolFallbackFontFamilies);
+    } finally {
+      notoLayout.dispose();
+    }
   });
 }

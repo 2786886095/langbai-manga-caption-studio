@@ -141,6 +141,30 @@ class PlacedImage {
 
 const defaultBubbleFontFamily = 'Noto Sans SC';
 
+/// Bundled OFL vector symbol and monochrome emoji fallback families that fill
+/// manga symbols (♡ ♥ ❤ 💕 ♪ ♫ ★ ☆ ✦ ✧ ✨ ⚡ 💢 💦 ❓ ❗ ✿ 〜 etc.) missing
+/// from stylistic CJK fonts or Noto Sans SC itself.
+const List<String> symbolFallbackFontFamilies = <String>[
+  'Noto Sans Symbols 2',
+  'Noto Sans Symbols',
+  'Noto Emoji',
+];
+
+/// Full UI & bubble fallback chain: Noto Sans SC first (matching CJK
+/// proportions and wght=600 stroke weight for ♡ ♥ ♪ ★ 〜 and rare CJK/Kana),
+/// followed by vector symbol and monochrome manga emoji fonts.
+const List<String> appUiFontFamilyFallback = <String>[
+  defaultBubbleFontFamily,
+  'Noto Sans Symbols 2',
+  'Noto Sans Symbols',
+  'Noto Emoji',
+];
+
+List<String> bubbleFontFamilyFallbackFor(String primaryFamily) =>
+    primaryFamily == defaultBubbleFontFamily
+        ? symbolFallbackFontFamilies
+        : appUiFontFamilyFallback;
+
 String normalizeBubbleFontFamily(String? family) {
   final value = family?.trim() ?? '';
   return switch (value) {

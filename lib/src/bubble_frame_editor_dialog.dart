@@ -1772,6 +1772,8 @@ class _BubbleFrameEditorCanvasPainter extends CustomPainter {
           text: sampleTitle,
           style: normalizeAppFontStyle(TextStyle(
             color: textColor,
+            fontFamily: defaultBubbleFontFamily,
+            fontFamilyFallback: symbolFallbackFontFamilies,
             fontSize: 15,
             fontWeight: FontWeight.w700,
             height: 1.35,

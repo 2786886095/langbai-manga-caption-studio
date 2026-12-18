@@ -71,7 +71,28 @@ async function verify() {
     `Packaged font license integrity failed: ${font.licensePath}`);
     fontBytes += bytes.length;
   }
-  Object.assign(result, { bundledFonts: 10, bundledFontBytes: fontBytes, bundledFontLicenses: true });
+  const fallbackFonts = Array.isArray(fontManifest.fallbackFonts) ? fontManifest.fallbackFonts : [];
+  assert(fallbackFonts.length === 3 && new Set(fallbackFonts.map((font) => font.id)).size === 3,
+    'Packaged font manifest must contain three distinct fallback symbol/emoji fonts');
+  let fallbackFontBytes = 0;
+  for (const font of fallbackFonts) {
+    const bytes = extract(assetPath(font.assetPath));
+    const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    assert(bytes.length === font.sizeBytes && sha256 === font.sha256 &&
+      font.id === `sha256:${sha256}:face0`, `Packaged fallback font integrity failed: ${font.assetPath}`);
+    const license = extract(assetPath(font.licensePath));
+    assert(crypto.createHash('sha256').update(license).digest('hex') === font.licenseSha256 &&
+      font.license === 'OFL-1.1' && license.toString('utf8').includes('SIL OPEN FONT LICENSE'),
+    `Packaged fallback font license integrity failed: ${font.licensePath}`);
+    fallbackFontBytes += bytes.length;
+  }
+  Object.assign(result, {
+    bundledFonts: 10,
+    bundledFontBytes: fontBytes,
+    bundledFallbackFonts: fallbackFonts.length,
+    bundledFallbackFontBytes: fallbackFontBytes,
+    bundledFontLicenses: true,
+  });
 
   const update = yaml.load(fs.readFileSync(path.join(resources, 'app-update.yml'), 'utf8'));
   assert(update && update.provider === 'github' && String(update.owner) === '2786886095' &&
