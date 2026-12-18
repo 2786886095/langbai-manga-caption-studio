@@ -19,6 +19,7 @@ class ProjectData {
     this.fontAliases = const {},
     this.fontAssetReferences = const {},
     this.customBubbleStyles = const [],
+    this.customTailStyles = const [],
     this.schemaVersion = 3,
     this.revision,
   });
@@ -30,8 +31,49 @@ class ProjectData {
   final Map<String, String> fontAliases;
   final Map<String, String> fontAssetReferences;
   final List<CustomBubbleStyle> customBubbleStyles;
+  final List<CustomTailStyle> customTailStyles;
   final int schemaVersion;
   final int? revision;
+}
+
+/// Captures an immutable snapshot of all custom bubbles and custom tails
+/// referenced by [document] BEFORE any async save queue runs or workspace
+/// `dispose()` clears global embedded libraries.
+({Map<String, CustomBubbleStyle> bubbles, Map<String, CustomTailStyle> tails})
+    snapshotReferencedCustomStyles(ProjectDocument document) {
+  final bubbles = <String, CustomBubbleStyle>{};
+  final tails = <String, CustomTailStyle>{};
+  for (final page in document.pages) {
+    for (final element in page.elements) {
+      final bubble = element.placement;
+      final styleId = bubble.customBubbleStyleId;
+      if (styleId != null &&
+          styleId.isNotEmpty &&
+          !bubbles.containsKey(styleId)) {
+        final style = CustomBubbleLibrary.instance.styleFor(styleId);
+        if (style != null) {
+          bubbles[styleId] = style;
+          final comboTailId = style.defaultCustomTailStyleId;
+          if (style.supportsTail &&
+              style.resolvedDefaultTailStyle == TailStyle.custom &&
+              comboTailId != null &&
+              comboTailId.isNotEmpty &&
+              !tails.containsKey(comboTailId)) {
+            final comboTail = CustomTailLibrary.instance.styleFor(comboTailId);
+            if (comboTail != null) tails[comboTailId] = comboTail;
+          }
+        }
+      }
+      final tailId = bubble.customTailStyleId;
+      if (tailId != null &&
+          tailId.isNotEmpty &&
+          !tails.containsKey(tailId)) {
+        final tail = CustomTailLibrary.instance.styleFor(tailId);
+        if (tail != null) tails[tailId] = tail;
+      }
+    }
+  }
+  return (bubbles: Map.unmodifiable(bubbles), tails: Map.unmodifiable(tails));
 }
 
 Uint8List encodeProject(
@@ -39,6 +81,8 @@ Uint8List encodeProject(
   String script, {
   Map<String, Uint8List> fonts = const {},
   int? revision,
+  Map<String, CustomBubbleStyle>? embeddedBubbleStylesOverride,
+  Map<String, CustomTailStyle>? embeddedTailStylesOverride,
 }) {
   return _encodeProjectDocument(
     pages,
@@ -47,6 +91,8 @@ Uint8List encodeProject(
     format: 'bubble-caption-studio',
     includeImages: true,
     revision: revision,
+    embeddedBubbleStylesOverride: embeddedBubbleStylesOverride,
+    embeddedTailStylesOverride: embeddedTailStylesOverride,
   );
 }
 
@@ -74,6 +120,8 @@ Uint8List encodeProjectManifestFromDocument(
   ProjectDocument document, {
   Map<String, String> fontAssetReferences = const {},
   int? revision,
+  Map<String, CustomBubbleStyle>? embeddedBubbleStylesOverride,
+  Map<String, CustomTailStyle>? embeddedTailStylesOverride,
 }) {
   final effectiveRevision = revision ?? document.revision;
   _validateRevision(effectiveRevision);
@@ -86,7 +134,8 @@ Uint8List encodeProjectManifestFromDocument(
       if (styleId != null &&
           styleId.isNotEmpty &&
           !embeddedCustomStyles.containsKey(styleId)) {
-        final style = CustomBubbleLibrary.instance.styleFor(styleId);
+        final style = embeddedBubbleStylesOverride?[styleId] ??
+            CustomBubbleLibrary.instance.styleFor(styleId);
         if (style != null) {
           embeddedCustomStyles[styleId] = style;
           final comboTailId = style.defaultCustomTailStyleId;
@@ -95,7 +144,8 @@ Uint8List encodeProjectManifestFromDocument(
               comboTailId != null &&
               comboTailId.isNotEmpty &&
               !embeddedCustomTails.containsKey(comboTailId)) {
-            final comboTail = CustomTailLibrary.instance.styleFor(comboTailId);
+            final comboTail = embeddedTailStylesOverride?[comboTailId] ??
+                CustomTailLibrary.instance.styleFor(comboTailId);
             if (comboTail != null) embeddedCustomTails[comboTailId] = comboTail;
           }
         }
@@ -104,7 +154,8 @@ Uint8List encodeProjectManifestFromDocument(
       if (tailId != null &&
           tailId.isNotEmpty &&
           !embeddedCustomTails.containsKey(tailId)) {
-        final tail = CustomTailLibrary.instance.styleFor(tailId);
+        final tail = embeddedTailStylesOverride?[tailId] ??
+            CustomTailLibrary.instance.styleFor(tailId);
         if (tail != null) embeddedCustomTails[tailId] = tail;
       }
     }
@@ -223,6 +274,8 @@ Uint8List _encodeProjectDocument(
   bool includePlacedImageBytes = true,
   Map<String, String> fontAssetReferences = const {},
   int? revision,
+  Map<String, CustomBubbleStyle>? embeddedBubbleStylesOverride,
+  Map<String, CustomTailStyle>? embeddedTailStylesOverride,
 }) {
   _validateRevision(revision);
   final embeddedCustomStyles = <String, CustomBubbleStyle>{};
@@ -233,7 +286,8 @@ Uint8List _encodeProjectDocument(
       if (styleId != null &&
           styleId.isNotEmpty &&
           !embeddedCustomStyles.containsKey(styleId)) {
-        final style = CustomBubbleLibrary.instance.styleFor(styleId);
+        final style = embeddedBubbleStylesOverride?[styleId] ??
+            CustomBubbleLibrary.instance.styleFor(styleId);
         if (style != null) {
           embeddedCustomStyles[styleId] = style;
           final comboTailId = style.defaultCustomTailStyleId;
@@ -242,7 +296,8 @@ Uint8List _encodeProjectDocument(
               comboTailId != null &&
               comboTailId.isNotEmpty &&
               !embeddedCustomTails.containsKey(comboTailId)) {
-            final comboTail = CustomTailLibrary.instance.styleFor(comboTailId);
+            final comboTail = embeddedTailStylesOverride?[comboTailId] ??
+                CustomTailLibrary.instance.styleFor(comboTailId);
             if (comboTail != null) embeddedCustomTails[comboTailId] = comboTail;
           }
         }
@@ -251,7 +306,8 @@ Uint8List _encodeProjectDocument(
       if (tailId != null &&
           tailId.isNotEmpty &&
           !embeddedCustomTails.containsKey(tailId)) {
-        final tail = CustomTailLibrary.instance.styleFor(tailId);
+        final tail = embeddedTailStylesOverride?[tailId] ??
+            CustomTailLibrary.instance.styleFor(tailId);
         if (tail != null) embeddedCustomTails[tailId] = tail;
       }
     }
@@ -472,84 +528,164 @@ Future<ProjectEditApplyResult> applyProjectEdits(
     );
   }
   final byId = {for (final page in pages) page.pageId: page};
+  final seenEditPageIds = <String>{};
   var preservedManifestPages = 0;
-  for (final raw in (root['pages'] as List? ?? const [])) {
-    if (raw is! Map<String, dynamic>) continue;
-    final page = byId[raw['pageId']?.toString()];
-    if (page == null) continue;
-    final rawCaptions = raw['captions'] as List? ?? const [];
-    final captions = [
-      for (final item in rawCaptions.whereType<Map<String, dynamic>>())
-        CaptionLine(
-          speaker: item['speaker']?.toString() ?? '',
-          text: item['text']?.toString() ?? '',
-          bubbleId: item['bubbleId']?.toString() ?? '',
-        ),
-    ];
-    final rawPlacements = raw['placements'] as List? ?? const [];
-    if (captions.length != rawPlacements.length) continue;
-    if (schemaVersion == 1 && captions.isEmpty && page.captions.isNotEmpty) {
-      // Legacy edit layers were frequently created before the manifest was
-      // saved and could therefore contain an accidental empty page. Preserve
-      // the richer manifest page instead of treating that absence as a delete.
-      preservedManifestPages++;
-      continue;
+  final staged = <({
+    ImagePage page,
+    List<CaptionLine> captions,
+    List<BubblePlacement> placements,
+    bool approved,
+    List<PlacedImage>? placedImages,
+  })>[];
+  final newlyDecodedImages = <ui.Image>[];
+  try {
+    final rawPages = root['pages'];
+    if (rawPages != null && rawPages is! List) {
+      throw const FormatException('编辑层 pages 字段格式无效');
     }
-    final placements = <BubblePlacement>[];
-    for (var i = 0; i < captions.length; i++) {
-      final item = rawPlacements[i];
-      if (item is! Map<String, dynamic>) break;
-      placements
-          .add(_decodePlacement(item, captions[i], fontAliases: fontAliases));
-    }
-    if (placements.length != captions.length) continue;
-    page
-      ..captions = captions
-      ..placements = placements
-      ..approved = raw['approved'] == true;
-    // Old edit overlays have no image-element field; absence is not deletion.
-    if (!raw.containsKey('placedImages')) continue;
-    final previousImages = {
-      for (final image in page.placedImages) image.id: image
-    };
-    final decodedImages = <PlacedImage>[];
-    for (final item in (raw['placedImages'] as List? ?? const [])
-        .whereType<Map<String, dynamic>>()) {
-      final id = item['id']?.toString() ?? '';
-      final prev = previousImages[id];
-      ui.Image? tempDecoded;
-      try {
-        PlacedImage? source = prev;
-        if (source == null &&
-            !item.containsKey('bytes') &&
-            loadPlacedImage != null &&
-            id.isNotEmpty) {
-          final assetBytes = await loadPlacedImage(id);
-          tempDecoded = await decodeOriginalImage(assetBytes);
-          source = PlacedImage(
-            id: id,
-            name: item['name']?.toString() ?? '图片元素',
-            bytes: assetBytes,
-            image: tempDecoded,
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-          );
+    for (final raw in (rawPages as List? ?? const [])) {
+      if (raw is! Map<String, dynamic>) {
+        throw const FormatException('编辑层包含无效页面记录');
+      }
+      final pageId = raw['pageId']?.toString() ?? '';
+      if (pageId.isEmpty) {
+        throw const FormatException('编辑层页面缺少 pageId');
+      }
+      if (!seenEditPageIds.add(pageId)) {
+        throw FormatException('编辑层包含重复页面记录：$pageId');
+      }
+      final page = byId[pageId];
+      if (page == null) continue;
+      final rawCaptions = raw['captions'];
+      final rawPlacements = raw['placements'];
+      if (rawCaptions is! List || rawPlacements is! List) {
+        throw FormatException('编辑层页面 $pageId 缺少必需的字幕或布局列表');
+      }
+      final captions = [
+        for (final item in rawCaptions.whereType<Map<String, dynamic>>())
+          CaptionLine(
+            speaker: item['speaker']?.toString() ?? '',
+            text: item['text']?.toString() ?? '',
+            bubbleId: item['bubbleId']?.toString() ?? '',
+          ),
+      ];
+      if (captions.length != rawCaptions.length ||
+          captions.length != rawPlacements.length) {
+        throw FormatException('编辑层页面 $pageId 的字幕与布局数量不一致');
+      }
+      if (schemaVersion == 1 && captions.isEmpty && page.captions.isNotEmpty) {
+        // Legacy edit layers were frequently created before the manifest was
+        // saved and could therefore contain an accidental empty page. Preserve
+        // the richer manifest page instead of treating that absence as a delete.
+        preservedManifestPages++;
+        continue;
+      }
+      final placements = <BubblePlacement>[];
+      for (var i = 0; i < captions.length; i++) {
+        final item = rawPlacements[i];
+        if (item is! Map<String, dynamic>) {
+          throw FormatException('编辑层页面 $pageId 包含无效布局项');
         }
-        decodedImages.add(await _decodePlacedImage(item, source: source));
-        tempDecoded = null;
-      } catch (_) {
-        tempDecoded?.dispose();
-        if (prev != null) decodedImages.add(prev);
+        placements
+            .add(_decodePlacement(item, captions[i], fontAliases: fontAliases));
+      }
+      // Old edit overlays have no image-element field; absence is not deletion.
+      List<PlacedImage>? decodedImages;
+      if (raw.containsKey('placedImages')) {
+        final rawPlacedList = raw['placedImages'];
+        if (rawPlacedList is! List) {
+          throw FormatException('编辑层页面 $pageId 的贴图列表格式无效');
+        }
+        final previousImages = {
+          for (final image in page.placedImages) image.id: image
+        };
+        final seenImageIds = <String>{};
+        decodedImages = <PlacedImage>[];
+        for (final item in rawPlacedList.whereType<Map<String, dynamic>>()) {
+          final id = item['id']?.toString() ?? '';
+          if (id.isNotEmpty && !seenImageIds.add(id)) {
+            throw FormatException('编辑层页面 $pageId 包含重复贴图 ID：$id');
+          }
+          final prev = previousImages[id];
+          ui.Image? tempDecoded;
+          try {
+            PlacedImage? source = prev;
+            if (source == null &&
+                !item.containsKey('bytes') &&
+                loadPlacedImage != null &&
+                id.isNotEmpty) {
+              final assetBytes = await loadPlacedImage(id);
+              tempDecoded = await decodeOriginalImage(assetBytes);
+              source = PlacedImage(
+                id: id,
+                name: item['name']?.toString() ?? '图片元素',
+                bytes: assetBytes,
+                image: tempDecoded,
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+              );
+            }
+            final decoded = await _decodePlacedImage(item, source: source);
+            if (prev == null || !identical(decoded.image, prev.image)) {
+              newlyDecodedImages.add(decoded.image);
+            }
+            decodedImages.add(decoded);
+            tempDecoded = null;
+          } catch (_) {
+            tempDecoded?.dispose();
+            if (prev != null) decodedImages.add(prev);
+          }
+        }
+      }
+      staged.add((
+        page: page,
+        captions: captions,
+        placements: placements,
+        approved: raw['approved'] == true,
+        placedImages: decodedImages,
+      ));
+    }
+  } catch (_) {
+    for (final img in newlyDecodedImages) {
+      img.dispose();
+    }
+    rethrow;
+  }
+  final obsoleteImages = <ui.Image>[];
+  final retainedImages = <ui.Image>{};
+  for (final entry in staged) {
+    final page = entry.page;
+    page
+      ..captions = entry.captions
+      ..placements = entry.placements
+      ..approved = entry.approved;
+    final nextImages = entry.placedImages;
+    if (nextImages != null) {
+      for (final item in nextImages) {
+        retainedImages.add(item.image);
+      }
+      for (final image in page.placedImages) {
+        obsoleteImages.add(image.image);
+      }
+      page.placedImages = nextImages;
+    } else {
+      for (final image in page.placedImages) {
+        retainedImages.add(image.image);
       }
     }
+  }
+  for (final page in pages) {
     for (final image in page.placedImages) {
-      if (!decodedImages.any((item) => identical(item.image, image.image))) {
-        image.image.dispose();
-      }
+      retainedImages.add(image.image);
     }
-    page.placedImages = decodedImages;
+  }
+  final disposed = <ui.Image>{};
+  for (final img in obsoleteImages) {
+    if (!retainedImages.contains(img) && disposed.add(img)) {
+      img.dispose();
+    }
   }
   return ProjectEditApplyResult(
     script: root['script']?.toString() ?? '',
@@ -678,7 +814,10 @@ BubblePlacement _decodePlacement(
   );
 }
 
-Future<ProjectData> decodeProject(Uint8List bytes) async {
+Future<ProjectData> decodeProject(
+  Uint8List bytes, {
+  bool registerEmbedded = true,
+}) async {
   final root = jsonDecode(utf8.decode(bytes));
   if (root is! Map<String, dynamic> ||
       root['format'] != 'bubble-caption-studio' ||
@@ -687,7 +826,7 @@ Future<ProjectData> decodeProject(Uint8List bytes) async {
           root['schemaVersion'] != 3)) {
     throw const FormatException('不是受支持的气泡字幕工程文件');
   }
-  return _decodeProjectRoot(root);
+  return _decodeProjectRoot(root, registerEmbedded: registerEmbedded);
 }
 
 Future<ProjectData> decodeProjectManifest(
@@ -710,6 +849,7 @@ Future<ProjectData> _decodeProjectRoot(
   Map<String, dynamic> root, {
   Future<Uint8List> Function(String pageId)? loadImage,
   Future<Uint8List> Function(String assetId)? loadPlacedImage,
+  bool registerEmbedded = true,
 }) async {
   final revision = _decodeRevision(root);
   final rawPages = root['pages'];
@@ -729,7 +869,7 @@ Future<ProjectData> _decodeProjectRoot(
       }
     }
   }
-  if (embeddedCustomStyles.isNotEmpty) {
+  if (registerEmbedded && embeddedCustomStyles.isNotEmpty) {
     await CustomBubbleLibrary.instance
         .registerEmbeddedStyles(embeddedCustomStyles);
   }
@@ -744,7 +884,7 @@ Future<ProjectData> _decodeProjectRoot(
       }
     }
   }
-  if (embeddedCustomTails.isNotEmpty) {
+  if (registerEmbedded && embeddedCustomTails.isNotEmpty) {
     await CustomTailLibrary.instance.registerEmbedded(embeddedCustomTails);
   }
   final previewDimension = previewDimensionForPageCount(rawPages.length);
@@ -809,12 +949,17 @@ Future<ProjectData> _decodeProjectRoot(
       fontWarnings.add('字体“${entry.key}”无法加载，使用替代字体：$error');
     }
   }
+  final seenPageIds = <String>{};
+  final seenPlacedBytesById = <String, Uint8List>{};
   try {
     for (final raw in rawPages) {
       if (raw is! Map<String, dynamic>) continue;
       final pageId = raw['pageId']?.toString();
       if (pageId == null || pageId.isEmpty) {
         throw const FormatException('工程图片缺少 pageId');
+      }
+      if (!seenPageIds.add(pageId)) {
+        throw FormatException('工程中存在重复的图片页 ID：$pageId');
       }
       final rawSourceImage = raw['sourceImage'];
       if (loadImage == null && rawSourceImage is! String) {
@@ -869,6 +1014,7 @@ Future<ProjectData> _decodeProjectRoot(
       if (page.captions.length != page.placements.length) {
         throw FormatException('${page.name} 的字幕与气泡数量不一致');
       }
+      final seenPageImageIds = <String>{};
       for (final item in (raw['placedImages'] as List? ?? const [])
           .whereType<Map<String, dynamic>>()) {
         ui.Image? tempDecoded;
@@ -892,7 +1038,18 @@ Future<ProjectData> _decodeProjectRoot(
               height: 1,
             );
           }
-          page.placedImages.add(await _decodePlacedImage(item, source: source));
+          var decodedImage = await _decodePlacedImage(item, source: source);
+          final prevGlobalBytes = seenPlacedBytesById[decodedImage.id];
+          final hasDuplicateInPage = !seenPageImageIds.add(decodedImage.id);
+          final hasConflictingBytes = prevGlobalBytes != null &&
+              !_sameByteList(prevGlobalBytes, decodedImage.bytes);
+          if (hasDuplicateInPage || hasConflictingBytes) {
+            final remappedId = newPlacedImageId();
+            seenPageImageIds.add(remappedId);
+            decodedImage = decodedImage.copyWith(id: remappedId);
+          }
+          seenPlacedBytesById[decodedImage.id] = decodedImage.bytes;
+          page.placedImages.add(decodedImage);
           tempDecoded = null;
         } catch (_) {
           tempDecoded?.dispose();
@@ -958,6 +1115,7 @@ Future<ProjectData> _decodeProjectRoot(
     fontAliases: fontAliases,
     fontAssetReferences: fontAssetReferences,
     customBubbleStyles: embeddedCustomStyles,
+    customTailStyles: embeddedCustomTails,
     schemaVersion: (root['schemaVersion'] as num?)?.toInt() ?? 1,
     revision: revision,
   );
@@ -1019,3 +1177,12 @@ TailDirection _decodeTailDirection(Object? raw) => switch (raw) {
       'right' => TailDirection.downRight,
       _ => TailDirection.downRight,
     };
+
+bool _sameByteList(Uint8List a, Uint8List b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}

@@ -97,21 +97,25 @@ class _TailEditorDialogState extends State<_TailEditorDialog> {
   ({Rect bubbleRect, BubbleTailControlGeometry ctrl}) _editorGeometry(
     Size size,
   ) {
-    final bw = math.min(size.width * 0.72, 310.0);
-    final bh = math.min(size.height * 0.30, 96.0);
+    final safeW = math.max(120.0, size.width);
+    final safeH = math.max(120.0, size.height);
+    final bw = math.max(48.0, math.min(safeW * 0.72, 310.0));
+    final bh = math.max(36.0, math.min(safeH * 0.30, 96.0));
     final bubbleRect = Rect.fromLTWH(
-      (size.width - bw) * 0.5,
+      (safeW - bw) * 0.5,
       18.0,
       bw,
       bh,
     );
     final minTipY = math.min(
-      size.height - 16.0,
-      bubbleRect.bottom + math.min(70.0, math.max(24.0, (size.height - bubbleRect.bottom) * 0.45)),
+      safeH - 16.0,
+      bubbleRect.bottom +
+          math.min(
+              70.0, math.max(24.0, (safeH - bubbleRect.bottom) * 0.45)),
     );
-    final maxTipY = math.max(minTipY, math.min(380.0, size.height - 16.0));
-    final tipY = (size.height - 26.0).clamp(minTipY, maxTipY);
-    final tipOffsetY = (tipY - bubbleRect.center.dy) / bubbleRect.height;
+    final maxTipY = math.max(minTipY, math.min(380.0, safeH - 16.0));
+    final tipY = (safeH - 26.0).clamp(minTipY, maxTipY);
+    final tipOffsetY = (tipY - bubbleRect.center.dy) / math.max(1.0, bubbleRect.height);
     final previewBubble = BubblePlacement(
       caption: const CaptionLine(speaker: '', text: ''),
       x: bubbleRect.left,
@@ -322,6 +326,7 @@ class _TailEditorDialogState extends State<_TailEditorDialog> {
             pickerColor: current,
             onColorChanged: (v) => current = v,
             enableAlpha: false,
+            portraitOnly: true,
           ),
         ),
         actions: [
@@ -623,8 +628,8 @@ class _TailEditorDialogState extends State<_TailEditorDialog> {
                     ),
                   ],
                   const SizedBox(height: 6),
-                  Expanded(
-                    child: LayoutBuilder(
+                  (() {
+                    final canvasBox = LayoutBuilder(
                       builder: (context, box) {
                         final size = Size(box.maxWidth, box.maxHeight);
                         final geom = _editorGeometry(size);
@@ -764,8 +769,11 @@ class _TailEditorDialogState extends State<_TailEditorDialog> {
                           ),
                         );
                       },
-                    ),
-                  ),
+                    );
+                    return isNarrow
+                        ? SizedBox(height: 240, child: canvasBox)
+                        : Expanded(child: canvasBox);
+                  })(),
                   const SizedBox(height: 6),
                   Row(
                     children: [
@@ -1199,7 +1207,7 @@ class _TailEditorDialogState extends State<_TailEditorDialog> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    SizedBox(height: 360, child: leftPane),
+                    leftPane,
                     const Divider(height: 20),
                     rightPane,
                   ],
@@ -1504,20 +1512,20 @@ class _TailEditorCanvasPainter extends CustomPainter {
 
     // Sample text inside preview bubble
     final tp = TextPainter(
-      text: const TextSpan(
+      text: TextSpan(
         text: '拖动下方蓝/粉节点\n自由塑形气泡尾巴',
-        style: TextStyle(
+        style: normalizeAppFontStyle(const TextStyle(
           color: Color(0xff475569),
           fontFamily: defaultBubbleFontFamily,
           fontFamilyFallback: symbolFallbackFontFamilies,
           fontSize: 13,
           fontWeight: FontWeight.w700,
           height: 1.35,
-        ),
+        )),
       ),
       textAlign: TextAlign.center,
       textDirection: TextDirection.ltr,
-    )..layout(maxWidth: bubbleRect.width - 24);
+    )..layout(maxWidth: math.max(1.0, bubbleRect.width - 24));
     tp.paint(
       canvas,
       Offset(

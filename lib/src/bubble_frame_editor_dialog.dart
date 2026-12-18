@@ -671,6 +671,7 @@ class _BubbleFrameEditorDialogState extends State<_BubbleFrameEditorDialog> {
             pickerColor: current,
             onColorChanged: (v) => current = v,
             enableAlpha: false,
+            portraitOnly: true,
           ),
         ),
         actions: [
@@ -993,15 +994,17 @@ class _BubbleFrameEditorDialogState extends State<_BubbleFrameEditorDialog> {
                     ),
                   ],
                   const SizedBox(height: 8),
-                  Expanded(
-                    child: LayoutBuilder(
+                  (() {
+                    final canvasBox = LayoutBuilder(
                       builder: (context, box) {
                         const aspect = 800 / 480;
                         final bottomReserve =
                             _tailCombo.supportsTail ? 64.0 : 12.0;
                         final availW = math.max(40.0, box.maxWidth - 20.0);
-                        final availH =
-                            math.max(40.0, box.maxHeight - bottomReserve - 16.0);
+                        final availH = math.max(
+                          40.0,
+                          box.maxHeight - bottomReserve - 16.0,
+                        );
                         var drawW = availW;
                         var drawH = drawW / aspect;
                         if (drawH > availH) {
@@ -1027,7 +1030,8 @@ class _BubbleFrameEditorDialogState extends State<_BubbleFrameEditorDialog> {
                             color: AppColors.canvas,
                             borderRadius: BorderRadius.circular(12),
                             border: Border.all(
-                              color: _drawMode ? AppColors.pink : AppColors.line,
+                              color:
+                                  _drawMode ? AppColors.pink : AppColors.line,
                               width: _drawMode ? 1.6 : 1,
                             ),
                           ),
@@ -1117,8 +1121,11 @@ class _BubbleFrameEditorDialogState extends State<_BubbleFrameEditorDialog> {
                           ),
                         );
                       },
-                    ),
-                  ),
+                    );
+                    return isNarrow
+                        ? SizedBox(height: 260, child: canvasBox)
+                        : Expanded(child: canvasBox);
+                  })(),
                   const SizedBox(height: 12),
                   // Name + "什么情况下使用" card right under the bubble canvas!
                   Material(
@@ -1652,7 +1659,7 @@ class _BubbleFrameEditorDialogState extends State<_BubbleFrameEditorDialog> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    SizedBox(height: 390, child: leftPane),
+                    leftPane,
                     const Divider(height: 20),
                     rightPane,
                   ],

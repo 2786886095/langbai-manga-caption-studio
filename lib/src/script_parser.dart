@@ -85,7 +85,7 @@ ScriptParseResult parseCaptionScript(String source) {
           text: text,
           layout: directives.isEmpty
               ? null
-              : _buildLayoutSpec(directives, blockLine, warnings,
+              : _buildLayoutSpec(directives, blockLine, warnings, errors,
                   version: scriptVersion),
           bubbleId: directives['气泡ID']?.trim() ?? '',
         ),
@@ -97,7 +97,9 @@ ScriptParseResult parseCaptionScript(String source) {
     literalLinesRemaining = 0;
   }
 
-  final lines = source.split(RegExp(r'\r?\n'));
+  final normalizedSource =
+      source.startsWith('\ufeff') ? source.substring(1) : source;
+  final lines = normalizedSource.split(RegExp(r'\r?\n'));
   for (var index = 0; index < lines.length; index++) {
     if (literalLinesRemaining > 0) {
       // BCS 3 counted bodies are literal, including blank lines, whitespace,
@@ -146,7 +148,11 @@ ScriptParseResult parseCaptionScript(String source) {
       if (textBuffer.isNotEmpty) flushBlock();
       final match = RegExp(r'^@([^=＝]+)[=＝](.*)$').firstMatch(line);
       if (match == null) {
-        warnings.add('第 $lineNumber 行：指令必须使用 @名称=值。');
+        if (line == '@矩形' || line.startsWith('@矩形 ')) {
+          errors.add('第 $lineNumber 行：@矩形 指令缺少 =x,y,宽,高 四个像素数值。');
+        } else {
+          warnings.add('第 $lineNumber 行：指令必须使用 @名称=值。');
+        }
         continue;
       }
       final key = match.group(1)!.trim();
@@ -341,9 +347,9 @@ List<String> validateScriptForPages(
 }
 
 CaptionLayoutSpec _buildLayoutSpec(
-    Map<String, String> values, int line, List<String> warnings,
+    Map<String, String> values, int line, List<String> warnings, List<String> errors,
     {int version = 2}) {
-  final rect = _parsePixelRect(values['矩形'], line, warnings);
+  final rect = _parsePixelRect(values['矩形'], line, errors);
   final coordinate = _parsePercentPair(values['坐标'], '坐标', line, warnings);
   final size = _parsePercentPair(
     values['尺寸'],
@@ -705,12 +711,16 @@ CaptionLayoutSpec _buildLayoutSpec(
 (double, double, double, double)? _parsePixelRect(
   String? raw,
   int line,
-  List<String> warnings,
+  List<String> errors,
 ) {
-  if (raw == null || raw.trim().isEmpty) return null;
+  if (raw == null) return null;
+  if (raw.trim().isEmpty) {
+    errors.add('第 $line 行：@矩形 不能为空，必须是 x,y,宽,高 四个像素数值。');
+    return null;
+  }
   final parts = raw.split(RegExp(r'[,，]'));
   if (parts.length != 4) {
-    warnings.add('第 $line 行：@矩形 必须是 x,y,宽,高 四个像素数值。');
+    errors.add('第 $line 行：@矩形 必须是 x,y,宽,高 四个像素数值。');
     return null;
   }
   final values = parts.map((part) => double.tryParse(part.trim())).toList();
@@ -719,7 +729,7 @@ CaptionLayoutSpec _buildLayoutSpec(
       values[1]! < 0 ||
       values[2]! <= 0 ||
       values[3]! <= 0) {
-    warnings.add('第 $line 行：@矩形 坐标不能为负，宽高必须大于 0。');
+    errors.add('第 $line 行：@矩形 坐标不能为负，宽高必须大于 0。');
     return null;
   }
   return (values[0]!, values[1]!, values[2]!, values[3]!);
@@ -813,6 +823,11 @@ String? _nonEmptyTrimmed(String? raw) {
   return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
 }
 
+final RegExp _strictNumberPattern = RegExp(
+  r'^([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:px|%|°|度|x|×|倍)?$',
+  caseSensitive: false,
+);
+
 double? _parseNumber(
   String? raw,
   String name,
@@ -822,7 +837,14 @@ double? _parseNumber(
   double max,
 ) {
   if (raw == null || raw.trim().isEmpty) return null;
-  final value = double.tryParse(raw.replaceAll(RegExp(r'[^0-9.\-]'), ''));
+  final normalized = raw
+      .trim()
+      .replaceAll('\uFF0D', '-') // fullwidth minus －
+      .replaceAll('\u2212', '-') // Unicode minus −
+      .replaceAll('\u2013', '-') // en-dash –
+      .replaceAll('\uFF0B', '+'); // fullwidth plus ＋
+  final match = _strictNumberPattern.firstMatch(normalized);
+  final value = match == null ? null : double.tryParse(match.group(1)!);
   if (value == null || !value.isFinite || value < min || value > max) {
     warnings.add('第 $line 行：@$name 必须在 $min 到 $max 之间。');
     return null;

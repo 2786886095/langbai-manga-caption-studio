@@ -22,11 +22,15 @@ Future<List<CustomBubbleStyle>> loadCustomBubbleLibrary() async {
         .toDart;
     raw = (value as JSString?)?.toDart;
   } else {
-    raw = (_storage.callMethod<JSAny?>(
-      'getItem'.toJS,
-      customBubbleLibraryFormat.toJS,
-    ) as JSString?)
-        ?.toDart;
+    try {
+      raw = (_storage.callMethod<JSAny?>(
+        'getItem'.toJS,
+        customBubbleLibraryFormat.toJS,
+      ) as JSString?)
+          ?.toDart;
+    } catch (_) {
+      return const [];
+    }
   }
   if (raw == null || raw.isEmpty) return const [];
   try {
@@ -65,10 +69,14 @@ Future<void> saveCustomBubbleLibrary(List<CustomBubbleStyle> styles) async {
         )
         .toDart;
   } else {
-    _storage.callMethod<JSAny?>(
-      'setItem'.toJS,
-      customBubbleLibraryFormat.toJS,
-      raw.toJS,
-    );
+    try {
+      _storage.callMethod<JSAny?>(
+        'setItem'.toJS,
+        customBubbleLibraryFormat.toJS,
+        raw.toJS,
+      );
+    } catch (error) {
+      throw StateError('浏览器本地存储空间不足或已禁用，自定义气泡库未能保存（建议减少图片体积或改用桌面版）：$error');
+    }
   }
 }

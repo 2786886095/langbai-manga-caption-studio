@@ -180,6 +180,9 @@ class AgentWorkspaceHistoryDelegate {
     required this.lastRedoLabel,
     required this.undo,
     required this.redo,
+    this.ensureReady,
+    this.consumeLastCommitPair,
+    this.syncLastCommandAfterAiStates,
   });
 
   final String Function() projectId;
@@ -194,6 +197,27 @@ class AgentWorkspaceHistoryDelegate {
   final String? Function() lastRedoLabel;
   final void Function() undo;
   final void Function() redo;
+  final Future<void> Function()? ensureReady;
+  final ({ProjectDocument before, ProjectDocument after})? Function()?
+      consumeLastCommitPair;
+  final void Function()? syncLastCommandAfterAiStates;
+}
+
+class AgentTimelineConflictException implements Exception {
+  const AgentTimelineConflictException(
+    this.message, {
+    this.conflicts = const [],
+    this.activityId,
+    this.isRevert = true,
+  });
+
+  final String message;
+  final List<String> conflicts;
+  final String? activityId;
+  final bool isRevert;
+
+  @override
+  String toString() => message;
 }
 
 /// Immutable before/after checkpoint captured automatically for a mutating MCP
@@ -305,12 +329,16 @@ class McpBridgeController {
   final ValueNotifier<AgentActivityEntry?> latestActivity =
       ValueNotifier<AgentActivityEntry?>(null);
   final ValueNotifier<int> checkpointRevision = ValueNotifier<int>(0);
+  final ValueNotifier<int> policyRevision = ValueNotifier<int>(0);
+  AiBubblePolicy? _latestPolicy;
+  AiBubblePolicy? get latestPolicy => _latestPolicy;
 
   bool _initialized = false;
   McpCommandHandler? _hubHandler;
   McpCommandHandler? _workspaceHandler;
   AgentWorkspaceHistoryDelegate? _workspaceHistory;
   Future<void> Function()? _closeActiveWorkspaceSilently;
+  Future<void> Function()? _flushActiveWorkspaceBeforeSwitch;
   String? _readyWorkspaceProjectId;
   final List<({String projectId, Completer<void> completer})>
       _workspaceReadyWaiters = [];
@@ -334,15 +362,43 @@ class McpBridgeController {
 
   void registerWorkspaceLifecycle({
     required Future<void> Function() closeSilently,
+    Future<void> Function()? flushBeforeSwitch,
   }) {
     _closeActiveWorkspaceSilently = closeSilently;
+    _flushActiveWorkspaceBeforeSwitch = flushBeforeSwitch;
   }
 
   void unregisterWorkspaceLifecycle(
-    Future<void> Function() closeSilently,
-  ) {
+    Future<void> Function() closeSilently, {
+    Future<void> Function()? flushBeforeSwitch,
+  }) {
     if (identical(_closeActiveWorkspaceSilently, closeSilently)) {
       _closeActiveWorkspaceSilently = null;
+    }
+    if (flushBeforeSwitch != null &&
+        identical(_flushActiveWorkspaceBeforeSwitch, flushBeforeSwitch)) {
+      _flushActiveWorkspaceBeforeSwitch = null;
+    }
+  }
+
+  Future<void> flushActiveWorkspaceBeforeSwitch() async {
+    final flusher = _flushActiveWorkspaceBeforeSwitch;
+    if (flusher != null) {
+      await flusher();
+    }
+  }
+
+  Completer<void>? _workspaceDisposeWaiter;
+
+  Future<void> waitForWorkspaceDisposed({
+    Duration timeout = const Duration(seconds: 3),
+  }) async {
+    if (_workspaceHandler == null && _workspaceHistory == null) return;
+    final waiter = _workspaceDisposeWaiter ??= Completer<void>();
+    try {
+      await waiter.future.timeout(timeout);
+    } catch (_) {
+      // Proceed defensively if route exit took abnormally long.
     }
   }
 
@@ -357,9 +413,24 @@ class McpBridgeController {
     }
   }
 
+  void notifyWorkspaceLoadFailed(String projectId, Object error) {
+    if (_readyWorkspaceProjectId == projectId) {
+      _readyWorkspaceProjectId = null;
+    }
+    final matched = _workspaceReadyWaiters
+        .where((w) => w.projectId == projectId)
+        .toList();
+    _workspaceReadyWaiters.removeWhere((w) => w.projectId == projectId);
+    for (final waiter in matched) {
+      if (!waiter.completer.isCompleted) {
+        waiter.completer.completeError(StateError('工程加载失败：$error'));
+      }
+    }
+  }
+
   Future<void> waitForWorkspaceReady(
     String projectId, {
-    Duration timeout = const Duration(seconds: 6),
+    Duration timeout = const Duration(seconds: 15),
   }) async {
     if (_readyWorkspaceProjectId == projectId &&
         _workspaceHistory?.projectId() == projectId &&
@@ -373,6 +444,7 @@ class McpBridgeController {
       await completer.future.timeout(timeout);
     } catch (_) {
       _workspaceReadyWaiters.remove(entry);
+      rethrow;
     }
   }
 
@@ -399,6 +471,11 @@ class McpBridgeController {
     if (identical(_workspaceHandler, handler)) {
       _workspaceHandler = null;
       _readyWorkspaceProjectId = null;
+      final waiter = _workspaceDisposeWaiter;
+      _workspaceDisposeWaiter = null;
+      if (waiter != null && !waiter.isCompleted) {
+        waiter.complete();
+      }
     }
   }
 
@@ -505,21 +582,24 @@ class McpBridgeController {
       ? null
       : _redoableAiCheckpoints.first.displayLabel;
 
-  /// Reverts ONLY the most recent active AI mutation (never user's manual work).
-  Future<String?> performAiUndo() async {
+  /// Reverts ONLY the most recent active AI mutation (preserving unrelated
+  /// manual user edits via three-way merge; throws
+  /// [AgentTimelineConflictException] if the same field/page was manually edited
+  /// afterwards unless [forceOverwrite] is true).
+  Future<String?> performAiUndo({bool forceOverwrite = false}) async {
     final active = _activeAiCheckpoints;
     if (active.isEmpty) return null;
     final target = active.last;
-    await revertActivity(target.activityId);
+    await revertActivity(target.activityId, forceOverwrite: forceOverwrite);
     return '已撤回 AI 操作：${target.displayLabel}';
   }
 
   /// Restores ONLY the next reverted AI mutation in chronological order.
-  Future<String?> performAiRedo() async {
+  Future<String?> performAiRedo({bool forceOverwrite = false}) async {
     final redoable = _redoableAiCheckpoints;
     if (redoable.isEmpty) return null;
     final target = redoable.first;
-    await restoreActivity(target.activityId);
+    await restoreActivity(target.activityId, forceOverwrite: forceOverwrite);
     return '已回调 AI 操作：${target.displayLabel}';
   }
 
@@ -550,13 +630,257 @@ class McpBridgeController {
     checkpointRevision.value++;
   }
 
+  Map<String, bool> captureWorkspaceCheckpointStates(String projectId) => {
+        for (final id in _checkpointOrder)
+          if (_checkpoints[id] case final cp?
+              when cp.scope == AgentCheckpointScope.workspace &&
+                  cp.projectId == projectId)
+            id: cp.reverted,
+      };
+
+  void restoreWorkspaceCheckpointStates(
+    String projectId,
+    Map<String, bool> states,
+  ) {
+    var changed = false;
+    for (final id in _checkpointOrder) {
+      final cp = _checkpoints[id];
+      if (cp == null ||
+          cp.scope != AgentCheckpointScope.workspace ||
+          cp.projectId != projectId) {
+        continue;
+      }
+      final desired = states[id];
+      if (desired != null && cp.reverted != desired) {
+        _checkpoints[id] = cp.copyWith(reverted: desired);
+        changed = true;
+      }
+    }
+    if (changed) {
+      checkpointRevision.value++;
+    }
+  }
+
+  static ({List<T>? items, List<String> conflicts}) _mergeKeyedList<T>({
+    required List<T> base,
+    required List<T> target,
+    required List<T> current,
+    required String Function(T) idOf,
+    required bool Function(T, T) same,
+    required String Function(T) labelOf,
+  }) {
+    bool listSame(List<T> a, List<T> b) {
+      if (a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (idOf(a[i]) != idOf(b[i]) || !same(a[i], b[i])) return false;
+      }
+      return true;
+    }
+
+    if (listSame(current, base)) return (items: target, conflicts: const []);
+    if (listSame(base, target)) return (items: current, conflicts: const []);
+
+    final baseById = {for (final x in base) idOf(x): x};
+    final targetById = {for (final x in target) idOf(x): x};
+    final currById = {for (final x in current) idOf(x): x};
+    final conflicts = <String>[];
+    final nextById = <String, T>{};
+
+    for (final c in current) {
+      final id = idOf(c);
+      final b = baseById[id];
+      final t = targetById[id];
+      if (b == null && t == null) {
+        // User manually added this item after AI step -> preserve!
+        nextById[id] = c;
+      } else if (b != null && t == null) {
+        // AI added it (reverting deletes it). Only delete if untouched by user.
+        if (!same(c, b)) {
+          conflicts.add('「${labelOf(c)}」在 AI 操作后被人工修改过');
+          nextById[id] = c;
+        }
+      } else if (b == null && t != null) {
+        if (same(c, t)) {
+          nextById[id] = t;
+        } else {
+          conflicts.add('「${labelOf(c)}」与人工新建素材冲突');
+          nextById[id] = c;
+        }
+      } else {
+        if (same(b as T, t as T)) {
+          nextById[id] = c;
+        } else if (same(c, b) || same(c, t)) {
+          nextById[id] = t;
+        } else {
+          conflicts.add('「${labelOf(c)}」同时被 AI 与人工修改');
+          nextById[id] = c;
+        }
+      }
+    }
+    for (final b in base) {
+      final id = idOf(b);
+      if (currById.containsKey(id)) continue;
+      final t = targetById[id];
+      if (t != null && !same(b, t)) {
+        conflicts.add('「${labelOf(b)}」在 AI 操作后已被人工删除');
+      }
+    }
+    for (final t in target) {
+      final id = idOf(t);
+      if (baseById.containsKey(id) || currById.containsKey(id)) continue;
+      nextById[id] = t;
+    }
+    if (conflicts.isNotEmpty) return (items: null, conflicts: conflicts);
+
+    final ordered = <T>[];
+    final emitted = <String>{};
+    for (final c in current) {
+      final id = idOf(c);
+      if (nextById.containsKey(id) && emitted.add(id)) {
+        ordered.add(nextById[id] as T);
+      }
+    }
+    for (final t in target) {
+      final id = idOf(t);
+      if (nextById.containsKey(id) && emitted.add(id)) {
+        ordered.add(nextById[id] as T);
+      }
+    }
+    return (items: ordered, conflicts: const []);
+  }
+
+  static bool _sameBubbleStyle(CustomBubbleStyle a, CustomBubbleStyle b) =>
+      identical(a, b) ||
+      (a.id == b.id && jsonEncode(a.toJson()) == jsonEncode(b.toJson()));
+
+  static bool _sameTailStyle(CustomTailStyle a, CustomTailStyle b) =>
+      identical(a, b) ||
+      (a.id == b.id && jsonEncode(a.toJson()) == jsonEncode(b.toJson()));
+
+  static bool _samePolicy(AiBubblePolicy a, AiBubblePolicy b) =>
+      identical(a, b) || jsonEncode(a.toJson()) == jsonEncode(b.toJson());
+
+  static ({AiBubblePolicy? policy, List<String> conflicts}) _mergePolicyThreeWay({
+    required AiBubblePolicy base,
+    required AiBubblePolicy target,
+    required AiBubblePolicy current,
+  }) {
+    if (_samePolicy(current, base)) {
+      return (policy: target, conflicts: const []);
+    }
+    if (_samePolicy(base, target)) {
+      return (policy: current, conflicts: const []);
+    }
+    final conflicts = <String>[];
+    bool sameStrList(List<String>? a, List<String>? b) {
+      if (a == null && b == null) return true;
+      if (a == null || b == null || a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (a[i] != b[i]) return false;
+      }
+      return true;
+    }
+
+    List<String>? pickList(
+      List<String>? b,
+      List<String>? t,
+      List<String>? c,
+      String label,
+    ) {
+      if (sameStrList(b, t)) return c;
+      if (sameStrList(c, b) || sameStrList(c, t)) return t;
+      conflicts.add('$label同时被 AI 与人工修改');
+      return c;
+    }
+
+    final nextBuiltins = pickList(
+      base.allowedBuiltinShapeNames,
+      target.allowedBuiltinShapeNames,
+      current.allowedBuiltinShapeNames,
+      '内置气泡白名单',
+    );
+    final nextCustom = pickList(
+      base.allowedCustomBubbleIds,
+      target.allowedCustomBubbleIds,
+      current.allowedCustomBubbleIds,
+      '自定义气泡白名单',
+    );
+    var nextStrict = current.enforceStrict;
+    if (base.enforceStrict != target.enforceStrict) {
+      if (current.enforceStrict == base.enforceStrict ||
+          current.enforceStrict == target.enforceStrict) {
+        nextStrict = target.enforceStrict;
+      } else {
+        conflicts.add('严格校验开关同时被 AI 与人工修改');
+      }
+    }
+    final nextOverrides = Map<String, String>.of(current.builtInUsageOverrides);
+    final keys = <String>{
+      ...base.builtInUsageOverrides.keys,
+      ...target.builtInUsageOverrides.keys,
+    };
+    for (final k in keys) {
+      final bv = base.builtInUsageOverrides[k];
+      final tv = target.builtInUsageOverrides[k];
+      if (bv == tv) continue;
+      final cv = current.builtInUsageOverrides[k];
+      if (cv == bv || cv == tv) {
+        if (tv == null) {
+          nextOverrides.remove(k);
+        } else {
+          nextOverrides[k] = tv;
+        }
+      } else {
+        conflicts.add('气泡「$k」使用说明同时被 AI 与人工修改');
+      }
+    }
+    if (conflicts.isNotEmpty) return (policy: null, conflicts: conflicts);
+    return (
+      policy: AiBubblePolicy(
+        allowedBuiltinShapeNames: nextBuiltins,
+        allowedCustomBubbleIds: nextCustom,
+        enforceStrict: nextStrict,
+        builtInUsageOverrides: Map.unmodifiable(nextOverrides),
+      ),
+      conflicts: const [],
+    );
+  }
+
   /// Reverts the state to right BEFORE the recorded MCP activity [activityId]
-  /// ran ("撤回到此步前"). Users can still click restore ("回调到此步后") anytime.
-  Future<String> revertActivity(String activityId) async {
+  /// ran ("撤回到此步前"). Preserves subsequent unrelated manual edits via
+  /// step-by-step three-way reverse merge across workspace, custom bubble/tail
+  /// libraries, and AI policy; throws [AgentTimelineConflictException] on
+  /// overlapping manual edits unless [forceOverwrite] is true.
+  Future<String> revertActivity(
+    String activityId, {
+    bool forceOverwrite = false,
+  }) async {
     final cp = _checkpoints[activityId];
     if (cp == null) {
       throw StateError('该记录缺少本次会话的快照，无法单独撤回');
     }
+    var preservedManualEdits = false;
+    final targetIdx = _checkpointOrder.indexOf(activityId);
+    final touchedTails = cp.scope == AgentCheckpointScope.customBubbles &&
+        cp.beforeTails != null;
+    List<AgentMutationCheckpoint> collectReverseChain(
+      bool Function(AgentMutationCheckpoint item) matches,
+    ) {
+      final chain = <AgentMutationCheckpoint>[];
+      if (targetIdx >= 0) {
+        for (var i = _checkpointOrder.length - 1; i >= targetIdx; i--) {
+          final item = _checkpoints[_checkpointOrder[i]];
+          if (item != null &&
+              matches(item) &&
+              (!item.reverted || item.activityId == activityId)) {
+            chain.add(item);
+          }
+        }
+      }
+      if (chain.isEmpty) chain.add(cp);
+      return chain;
+    }
+
     switch (cp.scope) {
       case AgentCheckpointScope.workspace:
         final ws = _workspaceHistory;
@@ -570,30 +894,211 @@ class McpBridgeController {
         if (before == null) {
           throw StateError('该操作缺少执行前快照');
         }
-        ws.restoreSnapshot(before, label: '撤回 AI：${cp.displayLabel}');
-      case AgentCheckpointScope.customBubbles:
-        if (cp.beforeBubbles != null) {
-          await CustomBubbleLibrary.instance.replaceAll(cp.beforeBubbles!);
+        if (forceOverwrite) {
+          ws.restoreSnapshot(before, label: '撤回 AI：${cp.displayLabel}');
+        } else {
+          final current = ws.captureSnapshot();
+          if (current == null) {
+            ws.restoreSnapshot(before, label: '撤回 AI：${cp.displayLabel}');
+          } else {
+            final chain = collectReverseChain(
+              (item) =>
+                  item.scope == AgentCheckpointScope.workspace &&
+                  item.projectId == cp.projectId,
+            );
+            var working = current;
+            final allConflicts = <String>[];
+            for (final step in chain) {
+              final stepBefore = step.beforeWorkspace;
+              final stepAfter = step.afterWorkspace;
+              if (stepBefore == null || stepAfter == null) {
+                allConflicts.add('「${step.displayLabel}」缺少完整前后快照');
+                break;
+              }
+              final merged = ProjectDocument.mergeThreeWay(
+                base: stepAfter,
+                target: stepBefore,
+                current: working,
+              );
+              if (merged.hasConflict) {
+                allConflicts.addAll(merged.conflicts);
+                break;
+              }
+              working = merged.document!;
+            }
+            if (allConflicts.isNotEmpty) {
+              throw AgentTimelineConflictException(
+                '检测到在 AI 修改之后存在重叠的人工编辑，直接覆盖会丢失这些人工改动：\n• ${allConflicts.take(4).join('\n• ')}',
+                conflicts: allConflicts,
+                activityId: activityId,
+                isRevert: true,
+              );
+            }
+            preservedManualEdits = !working.sameSemanticContent(before);
+            ws.restoreSnapshot(working, label: '撤回 AI：${cp.displayLabel}');
+          }
         }
-        if (cp.beforeTails != null) {
-          await CustomTailLibrary.instance.replaceAll(cp.beforeTails!);
+      case AgentCheckpointScope.customBubbles:
+        await CustomBubbleLibrary.instance.ensureLoaded();
+        await CustomTailLibrary.instance.ensureLoaded();
+        if (forceOverwrite) {
+          if (cp.beforeBubbles != null) {
+            await CustomBubbleLibrary.instance.replaceAll(cp.beforeBubbles!);
+          }
+          if (cp.beforeTails != null) {
+            await CustomTailLibrary.instance.replaceAll(cp.beforeTails!);
+          }
+        } else {
+          final chain = collectReverseChain(
+            (item) =>
+                item.scope == AgentCheckpointScope.customBubbles ||
+                (touchedTails && item.scope == AgentCheckpointScope.customTails),
+          );
+          var workingBubbles =
+              List<CustomBubbleStyle>.of(CustomBubbleLibrary.instance.styles);
+          var workingTails =
+              List<CustomTailStyle>.of(CustomTailLibrary.instance.styles);
+          var bubblesTouched = false;
+          var tailsTouched = false;
+          final conflicts = <String>[];
+          for (final step in chain) {
+            if (step.beforeBubbles != null && step.afterBubbles != null) {
+              final m = _mergeKeyedList<CustomBubbleStyle>(
+                base: step.afterBubbles!,
+                target: step.beforeBubbles!,
+                current: workingBubbles,
+                idOf: (s) => s.id,
+                same: _sameBubbleStyle,
+                labelOf: (s) => '自定义气泡「${s.name}」',
+              );
+              if (m.conflicts.isNotEmpty) {
+                conflicts.addAll(m.conflicts);
+                break;
+              }
+              workingBubbles = m.items!;
+              bubblesTouched = true;
+            }
+            if (step.beforeTails != null && step.afterTails != null) {
+              final m = _mergeKeyedList<CustomTailStyle>(
+                base: step.afterTails!,
+                target: step.beforeTails!,
+                current: workingTails,
+                idOf: (s) => s.id,
+                same: _sameTailStyle,
+                labelOf: (s) => '自定义尾巴「${s.name}」',
+              );
+              if (m.conflicts.isNotEmpty) {
+                conflicts.addAll(m.conflicts);
+                break;
+              }
+              workingTails = m.items!;
+              tailsTouched = true;
+            }
+          }
+          if (conflicts.isNotEmpty) {
+            throw AgentTimelineConflictException(
+              '检测到素材库在 AI 修改之后存在重叠的人工改动：\n• ${conflicts.take(4).join('\n• ')}',
+              conflicts: conflicts,
+              activityId: activityId,
+              isRevert: true,
+            );
+          }
+          if (bubblesTouched) {
+            if (cp.beforeBubbles != null &&
+                workingBubbles.length != cp.beforeBubbles!.length) {
+              preservedManualEdits = true;
+            }
+            await CustomBubbleLibrary.instance.replaceAll(workingBubbles);
+          }
+          if (tailsTouched) {
+            await CustomTailLibrary.instance.replaceAll(workingTails);
+          }
         }
       case AgentCheckpointScope.customTails:
-        if (cp.beforeTails != null) {
-          await CustomTailLibrary.instance.replaceAll(cp.beforeTails!);
+        await CustomTailLibrary.instance.ensureLoaded();
+        if (forceOverwrite) {
+          if (cp.beforeTails != null) {
+            await CustomTailLibrary.instance.replaceAll(cp.beforeTails!);
+          }
+        } else {
+          final chain = collectReverseChain(
+            (item) => item.scope == AgentCheckpointScope.customTails,
+          );
+          var workingTails =
+              List<CustomTailStyle>.of(CustomTailLibrary.instance.styles);
+          final conflicts = <String>[];
+          for (final step in chain) {
+            if (step.beforeTails == null || step.afterTails == null) continue;
+            final m = _mergeKeyedList<CustomTailStyle>(
+              base: step.afterTails!,
+              target: step.beforeTails!,
+              current: workingTails,
+              idOf: (s) => s.id,
+              same: _sameTailStyle,
+              labelOf: (s) => '自定义尾巴「${s.name}」',
+            );
+            if (m.conflicts.isNotEmpty) {
+              conflicts.addAll(m.conflicts);
+              break;
+            }
+            workingTails = m.items!;
+          }
+          if (conflicts.isNotEmpty) {
+            throw AgentTimelineConflictException(
+              '检测到尾巴库在 AI 修改之后存在重叠的人工改动：\n• ${conflicts.take(4).join('\n• ')}',
+              conflicts: conflicts,
+              activityId: activityId,
+              isRevert: true,
+            );
+          }
+          if (cp.beforeTails != null &&
+              workingTails.length != cp.beforeTails!.length) {
+            preservedManualEdits = true;
+          }
+          await CustomTailLibrary.instance.replaceAll(workingTails);
         }
       case AgentCheckpointScope.aiPolicy:
         if (cp.beforePolicy != null) {
-          final current = await loadAppSettings();
+          final currentSettings = await loadAppSettings();
+          AiBubblePolicy nextPolicy = cp.beforePolicy!;
+          if (!forceOverwrite && cp.afterPolicy != null) {
+            final chain = collectReverseChain(
+              (item) => item.scope == AgentCheckpointScope.aiPolicy,
+            );
+            var workingPolicy = currentSettings.aiBubblePolicy;
+            final conflicts = <String>[];
+            for (final step in chain) {
+              if (step.beforePolicy == null || step.afterPolicy == null) {
+                continue;
+              }
+              final m = _mergePolicyThreeWay(
+                base: step.afterPolicy!,
+                target: step.beforePolicy!,
+                current: workingPolicy,
+              );
+              if (m.conflicts.isNotEmpty) {
+                conflicts.addAll(m.conflicts);
+                break;
+              }
+              workingPolicy = m.policy!;
+            }
+            if (conflicts.isNotEmpty) {
+              throw AgentTimelineConflictException(
+                '检测到 AI 气泡白名单在 AI 修改之后存在重叠的人工改动：\n• ${conflicts.take(4).join('\n• ')}',
+                conflicts: conflicts,
+                activityId: activityId,
+                isRevert: true,
+              );
+            }
+            preservedManualEdits = !_samePolicy(workingPolicy, cp.beforePolicy!);
+            nextPolicy = workingPolicy;
+          }
           await saveAppSettings(
-            current.copyWith(aiBubblePolicy: cp.beforePolicy),
+            currentSettings.copyWith(aiBubblePolicy: nextPolicy),
           );
-          _onPolicyChanged?.call(cp.beforePolicy!);
+          notifyPolicyChanged(nextPolicy);
         }
     }
-    final touchedTails = cp.scope == AgentCheckpointScope.customBubbles &&
-        cp.beforeTails != null;
-    final targetIdx = _checkpointOrder.indexOf(activityId);
     if (targetIdx >= 0) {
       for (var i = targetIdx; i < _checkpointOrder.length; i++) {
         final id = _checkpointOrder[i];
@@ -610,17 +1115,63 @@ class McpBridgeController {
     } else {
       _checkpoints[activityId] = cp.copyWith(reverted: true);
     }
+    if (cp.scope == AgentCheckpointScope.workspace) {
+      _workspaceHistory?.syncLastCommandAfterAiStates?.call();
+    }
     checkpointRevision.value++;
-    return '已撤回到「${cp.displayLabel}」执行前（随时可点击「回调到此步后」恢复）';
+    return preservedManualEdits
+        ? '已仅撤回 AI 修改「${cp.displayLabel}」，并保留了之后的人工编辑'
+        : '已撤回到「${cp.displayLabel}」执行前（随时可点击「回调到此步后」恢复）';
   }
 
   /// Restores the state to right AFTER the recorded MCP activity [activityId]
-  /// finished ("回调到此步后").
-  Future<String> restoreActivity(String activityId) async {
+  /// finished ("回调到此步后"). First reverse-merges any active steps AFTER
+  /// [activityId], then forward-merges any reverted steps up through
+  /// [activityId] so timeline flags and document state always match (D12).
+  Future<String> restoreActivity(
+    String activityId, {
+    bool forceOverwrite = false,
+  }) async {
     final cp = _checkpoints[activityId];
     if (cp == null) {
       throw StateError('该记录缺少本次会话的快照，无法回调');
     }
+    var preservedManualEdits = false;
+    final targetIdx = _checkpointOrder.indexOf(activityId);
+    final touchedTails = cp.scope == AgentCheckpointScope.customBubbles &&
+        cp.afterTails != null;
+
+    ({
+      List<AgentMutationCheckpoint> reverseAfter,
+      List<AgentMutationCheckpoint> forwardThrough,
+    }) collectRestoreChains(
+      bool Function(AgentMutationCheckpoint item) matches,
+    ) {
+      final reverseAfter = <AgentMutationCheckpoint>[];
+      final forwardThrough = <AgentMutationCheckpoint>[];
+      if (targetIdx >= 0) {
+        // Active steps AFTER targetIdx must be undone first so state matches
+        // right AFTER targetIdx (fixing D12).
+        for (var i = _checkpointOrder.length - 1; i > targetIdx; i--) {
+          final item = _checkpoints[_checkpointOrder[i]];
+          if (item != null && matches(item) && !item.reverted) {
+            reverseAfter.add(item);
+          }
+        }
+        // Reverted steps up through targetIdx are re-applied chronologically.
+        for (var i = 0; i <= targetIdx; i++) {
+          final item = _checkpoints[_checkpointOrder[i]];
+          if (item != null && matches(item) && item.reverted) {
+            forwardThrough.add(item);
+          }
+        }
+      }
+      if (reverseAfter.isEmpty && forwardThrough.isEmpty && cp.reverted) {
+        forwardThrough.add(cp);
+      }
+      return (reverseAfter: reverseAfter, forwardThrough: forwardThrough);
+    }
+
     switch (cp.scope) {
       case AgentCheckpointScope.workspace:
         final ws = _workspaceHistory;
@@ -634,30 +1185,276 @@ class McpBridgeController {
         if (after == null) {
           throw StateError('该操作缺少执行后快照');
         }
-        ws.restoreSnapshot(after, label: '回调 AI：${cp.displayLabel}');
-      case AgentCheckpointScope.customBubbles:
-        if (cp.afterBubbles != null) {
-          await CustomBubbleLibrary.instance.replaceAll(cp.afterBubbles!);
+        if (forceOverwrite) {
+          ws.restoreSnapshot(after, label: '回调 AI：${cp.displayLabel}');
+        } else {
+          final current = ws.captureSnapshot();
+          if (current == null) {
+            ws.restoreSnapshot(after, label: '回调 AI：${cp.displayLabel}');
+          } else {
+            final chains = collectRestoreChains(
+              (item) =>
+                  item.scope == AgentCheckpointScope.workspace &&
+                  item.projectId == cp.projectId,
+            );
+            var working = current;
+            final allConflicts = <String>[];
+            for (final step in chains.reverseAfter) {
+              final stepBefore = step.beforeWorkspace;
+              final stepAfter = step.afterWorkspace;
+              if (stepBefore == null || stepAfter == null) {
+                allConflicts.add('「${step.displayLabel}」缺少完整前后快照');
+                break;
+              }
+              final merged = ProjectDocument.mergeThreeWay(
+                base: stepAfter,
+                target: stepBefore,
+                current: working,
+              );
+              if (merged.hasConflict) {
+                allConflicts.addAll(merged.conflicts);
+                break;
+              }
+              working = merged.document!;
+            }
+            if (allConflicts.isEmpty) {
+              for (final step in chains.forwardThrough) {
+                final stepBefore = step.beforeWorkspace;
+                final stepAfter = step.afterWorkspace;
+                if (stepBefore == null || stepAfter == null) {
+                  allConflicts.add('「${step.displayLabel}」缺少完整前后快照');
+                  break;
+                }
+                final merged = ProjectDocument.mergeThreeWay(
+                  base: stepBefore,
+                  target: stepAfter,
+                  current: working,
+                );
+                if (merged.hasConflict) {
+                  allConflicts.addAll(merged.conflicts);
+                  break;
+                }
+                working = merged.document!;
+              }
+            }
+            if (allConflicts.isNotEmpty) {
+              throw AgentTimelineConflictException(
+                '检测到后续存在重叠的人工编辑，直接回调覆盖会丢失这些人工改动：\n• ${allConflicts.take(4).join('\n• ')}',
+                conflicts: allConflicts,
+                activityId: activityId,
+                isRevert: false,
+              );
+            }
+            preservedManualEdits = !working.sameSemanticContent(after);
+            if (!working.sameSemanticContent(current)) {
+              ws.restoreSnapshot(working, label: '回调 AI：${cp.displayLabel}');
+            }
+          }
         }
-        if (cp.afterTails != null) {
-          await CustomTailLibrary.instance.replaceAll(cp.afterTails!);
+      case AgentCheckpointScope.customBubbles:
+        await CustomBubbleLibrary.instance.ensureLoaded();
+        await CustomTailLibrary.instance.ensureLoaded();
+        if (forceOverwrite) {
+          if (cp.afterBubbles != null) {
+            await CustomBubbleLibrary.instance.replaceAll(cp.afterBubbles!);
+          }
+          if (cp.afterTails != null) {
+            await CustomTailLibrary.instance.replaceAll(cp.afterTails!);
+          }
+        } else {
+          final chains = collectRestoreChains(
+            (item) =>
+                item.scope == AgentCheckpointScope.customBubbles ||
+                (touchedTails && item.scope == AgentCheckpointScope.customTails),
+          );
+          var workingBubbles =
+              List<CustomBubbleStyle>.of(CustomBubbleLibrary.instance.styles);
+          var workingTails =
+              List<CustomTailStyle>.of(CustomTailLibrary.instance.styles);
+          var bubblesTouched = false;
+          var tailsTouched = false;
+          final conflicts = <String>[];
+          void applyStep(AgentMutationCheckpoint step, {required bool reverse}) {
+            if (conflicts.isNotEmpty) return;
+            if (step.beforeBubbles != null && step.afterBubbles != null) {
+              final m = _mergeKeyedList<CustomBubbleStyle>(
+                base: reverse ? step.afterBubbles! : step.beforeBubbles!,
+                target: reverse ? step.beforeBubbles! : step.afterBubbles!,
+                current: workingBubbles,
+                idOf: (s) => s.id,
+                same: _sameBubbleStyle,
+                labelOf: (s) => '自定义气泡「${s.name}」',
+              );
+              if (m.conflicts.isNotEmpty) {
+                conflicts.addAll(m.conflicts);
+                return;
+              }
+              workingBubbles = m.items!;
+              bubblesTouched = true;
+            }
+            if (step.beforeTails != null && step.afterTails != null) {
+              final m = _mergeKeyedList<CustomTailStyle>(
+                base: reverse ? step.afterTails! : step.beforeTails!,
+                target: reverse ? step.beforeTails! : step.afterTails!,
+                current: workingTails,
+                idOf: (s) => s.id,
+                same: _sameTailStyle,
+                labelOf: (s) => '自定义尾巴「${s.name}」',
+              );
+              if (m.conflicts.isNotEmpty) {
+                conflicts.addAll(m.conflicts);
+                return;
+              }
+              workingTails = m.items!;
+              tailsTouched = true;
+            }
+          }
+
+          for (final step in chains.reverseAfter) {
+            applyStep(step, reverse: true);
+          }
+          for (final step in chains.forwardThrough) {
+            applyStep(step, reverse: false);
+          }
+          if (conflicts.isNotEmpty) {
+            throw AgentTimelineConflictException(
+              '检测到素材库存在重叠的人工改动：\n• ${conflicts.take(4).join('\n• ')}',
+              conflicts: conflicts,
+              activityId: activityId,
+              isRevert: false,
+            );
+          }
+          if (bubblesTouched) {
+            if (cp.afterBubbles != null &&
+                workingBubbles.length != cp.afterBubbles!.length) {
+              preservedManualEdits = true;
+            }
+            await CustomBubbleLibrary.instance.replaceAll(workingBubbles);
+          }
+          if (tailsTouched) {
+            await CustomTailLibrary.instance.replaceAll(workingTails);
+          }
         }
       case AgentCheckpointScope.customTails:
-        if (cp.afterTails != null) {
-          await CustomTailLibrary.instance.replaceAll(cp.afterTails!);
+        await CustomTailLibrary.instance.ensureLoaded();
+        if (forceOverwrite) {
+          if (cp.afterTails != null) {
+            await CustomTailLibrary.instance.replaceAll(cp.afterTails!);
+          }
+        } else {
+          final chains = collectRestoreChains(
+            (item) => item.scope == AgentCheckpointScope.customTails,
+          );
+          var workingTails =
+              List<CustomTailStyle>.of(CustomTailLibrary.instance.styles);
+          final conflicts = <String>[];
+          for (final step in chains.reverseAfter) {
+            if (step.beforeTails == null || step.afterTails == null) continue;
+            final m = _mergeKeyedList<CustomTailStyle>(
+              base: step.afterTails!,
+              target: step.beforeTails!,
+              current: workingTails,
+              idOf: (s) => s.id,
+              same: _sameTailStyle,
+              labelOf: (s) => '自定义尾巴「${s.name}」',
+            );
+            if (m.conflicts.isNotEmpty) {
+              conflicts.addAll(m.conflicts);
+              break;
+            }
+            workingTails = m.items!;
+          }
+          if (conflicts.isEmpty) {
+            for (final step in chains.forwardThrough) {
+              if (step.beforeTails == null || step.afterTails == null) continue;
+              final m = _mergeKeyedList<CustomTailStyle>(
+                base: step.beforeTails!,
+                target: step.afterTails!,
+                current: workingTails,
+                idOf: (s) => s.id,
+                same: _sameTailStyle,
+                labelOf: (s) => '自定义尾巴「${s.name}」',
+              );
+              if (m.conflicts.isNotEmpty) {
+                conflicts.addAll(m.conflicts);
+                break;
+              }
+              workingTails = m.items!;
+            }
+          }
+          if (conflicts.isNotEmpty) {
+            throw AgentTimelineConflictException(
+              '检测到尾巴库存在重叠的人工改动：\n• ${conflicts.take(4).join('\n• ')}',
+              conflicts: conflicts,
+              activityId: activityId,
+              isRevert: false,
+            );
+          }
+          if (cp.afterTails != null &&
+              workingTails.length != cp.afterTails!.length) {
+            preservedManualEdits = true;
+          }
+          await CustomTailLibrary.instance.replaceAll(workingTails);
         }
       case AgentCheckpointScope.aiPolicy:
         if (cp.afterPolicy != null) {
-          final current = await loadAppSettings();
+          final currentSettings = await loadAppSettings();
+          AiBubblePolicy nextPolicy = cp.afterPolicy!;
+          if (!forceOverwrite && cp.beforePolicy != null) {
+            final chains = collectRestoreChains(
+              (item) => item.scope == AgentCheckpointScope.aiPolicy,
+            );
+            var workingPolicy = currentSettings.aiBubblePolicy;
+            final conflicts = <String>[];
+            for (final step in chains.reverseAfter) {
+              if (step.beforePolicy == null || step.afterPolicy == null) {
+                continue;
+              }
+              final m = _mergePolicyThreeWay(
+                base: step.afterPolicy!,
+                target: step.beforePolicy!,
+                current: workingPolicy,
+              );
+              if (m.conflicts.isNotEmpty) {
+                conflicts.addAll(m.conflicts);
+                break;
+              }
+              workingPolicy = m.policy!;
+            }
+            if (conflicts.isEmpty) {
+              for (final step in chains.forwardThrough) {
+                if (step.beforePolicy == null || step.afterPolicy == null) {
+                  continue;
+                }
+                final m = _mergePolicyThreeWay(
+                  base: step.beforePolicy!,
+                  target: step.afterPolicy!,
+                  current: workingPolicy,
+                );
+                if (m.conflicts.isNotEmpty) {
+                  conflicts.addAll(m.conflicts);
+                  break;
+                }
+                workingPolicy = m.policy!;
+              }
+            }
+            if (conflicts.isNotEmpty) {
+              throw AgentTimelineConflictException(
+                '检测到 AI 气泡白名单存在重叠的人工改动：\n• ${conflicts.take(4).join('\n• ')}',
+                conflicts: conflicts,
+                activityId: activityId,
+                isRevert: false,
+              );
+            }
+            preservedManualEdits = !_samePolicy(workingPolicy, cp.afterPolicy!);
+            nextPolicy = workingPolicy;
+          }
           await saveAppSettings(
-            current.copyWith(aiBubblePolicy: cp.afterPolicy),
+            currentSettings.copyWith(aiBubblePolicy: nextPolicy),
           );
-          _onPolicyChanged?.call(cp.afterPolicy!);
+          notifyPolicyChanged(nextPolicy);
         }
     }
-    final touchedTails = cp.scope == AgentCheckpointScope.customBubbles &&
-        cp.afterTails != null;
-    final targetIdx = _checkpointOrder.indexOf(activityId);
     if (targetIdx >= 0) {
       for (var i = 0; i < _checkpointOrder.length; i++) {
         final id = _checkpointOrder[i];
@@ -674,8 +1471,13 @@ class McpBridgeController {
     } else {
       _checkpoints[activityId] = cp.copyWith(reverted: false);
     }
+    if (cp.scope == AgentCheckpointScope.workspace) {
+      _workspaceHistory?.syncLastCommandAfterAiStates?.call();
+    }
     checkpointRevision.value++;
-    return '已回调到「${cp.displayLabel}」执行后的状态';
+    return preservedManualEdits
+        ? '已回调 AI 修改「${cp.displayLabel}」，并保留了人工编辑'
+        : '已回调到「${cp.displayLabel}」执行后的状态';
   }
 
   @visibleForTesting
@@ -1031,16 +1833,31 @@ class McpBridgeController {
     String? activityId,
   }) async {
     final ws = _workspaceHistory;
+    if (ws?.ensureReady != null) {
+      await ws!.ensureReady!();
+    }
+    final handler = _workspaceHandler;
+    if (handler == null || (ws != null && !identical(_workspaceHistory, ws))) {
+      throw StateError('工作区已关闭或切换，指令 $tool 已取消');
+    }
     final capture = activityId != null &&
         activityId.isNotEmpty &&
         ws != null &&
         _mutatingWorkspaceTools.contains(tool);
-    final beforeDoc = capture ? ws.captureSnapshot() : null;
+    final fallbackBeforeDoc = capture ? ws.captureSnapshot() : null;
     final beforeProjectId = capture ? ws.projectId() : null;
-    final result = await _workspaceHandler!(tool, args);
-    if (capture && beforeDoc != null && identical(_workspaceHistory, ws)) {
-      final afterDoc = ws.captureSnapshot();
-      if (afterDoc != null && !beforeDoc.sameContent(afterDoc)) {
+    final result = await handler(tool, args);
+    if (capture && identical(_workspaceHistory, ws)) {
+      // Prefer the synchronous commit-boundary (before, after) pair recorded
+      // inside _markDirty() so manual edits made during async preparation
+      // (e.g. image decoding / font lookup) are never swallowed into the AI
+      // checkpoint diff (fixing D09).
+      final commitPair = ws.consumeLastCommitPair?.call();
+      final beforeDoc = commitPair?.before ?? fallbackBeforeDoc;
+      final afterDoc = commitPair?.after ?? ws.captureSnapshot();
+      if (beforeDoc != null &&
+          afterDoc != null &&
+          !beforeDoc.sameSemanticContent(afterDoc)) {
         _storeCheckpoint(
           AgentMutationCheckpoint(
             activityId: activityId,
@@ -1052,6 +1869,7 @@ class McpBridgeController {
             afterWorkspace: afterDoc,
           ),
         );
+        ws.syncLastCommandAfterAiStates?.call();
       }
     } else if (tool == 'undo' || tool == 'redo') {
       checkpointRevision.value++;
@@ -1090,6 +1908,12 @@ class McpBridgeController {
 
   void unregisterPolicyChangedListener(ValueChanged<AiBubblePolicy> listener) {
     if (identical(_onPolicyChanged, listener)) _onPolicyChanged = null;
+  }
+
+  void notifyPolicyChanged(AiBubblePolicy policy) {
+    _latestPolicy = policy;
+    _onPolicyChanged?.call(policy);
+    policyRevision.value++;
   }
 
   Future<
@@ -1464,84 +2288,96 @@ class McpBridgeController {
             : (args['description'] != null
                 ? args['description'].toString().trim()
                 : existing.effectiveUsageGuide);
-        final comboTail = await _resolveComboTailArgs(
-          args,
-          existing: existing,
-          defaultSupportsTail: existing.supportsTail,
-          bubbleNameHint: args['name']?.toString().trim().isNotEmpty == true
-              ? args['name'].toString().trim()
-              : existing.name,
-        );
-        final updated = CustomBubbleStyle(
-          id: existing.id,
-          name: args['name']?.toString().trim().isNotEmpty == true
-              ? args['name'].toString().trim()
-              : existing.name,
-          bytes: bytes,
-          imageWidth: imgW,
-          imageHeight: imgH,
-          category: args['category']?.toString().trim().isNotEmpty == true
-              ? args['category'].toString().trim()
-              : existing.category,
-          author: args['author'] != null
-              ? args['author'].toString().trim()
-              : existing.author,
-          description: nextUsage,
-          usageGuide: nextUsage,
-          allowAiUse: args['allowAiUse'] is bool
-              ? args['allowAiUse'] == true
-              : existing.allowAiUse,
-          editorRecipe: existing.editorRecipe,
-          scaleMode: args['scaleMode'] != null
-              ? (args['scaleMode'].toString() == 'stretch'
-                  ? CustomBubbleScaleMode.stretch
-                  : CustomBubbleScaleMode.nineSlice)
-              : existing.scaleMode,
-          sliceLeft: ((args['sliceLeft'] as num?)?.toDouble() ??
-                  autoMetrics?.sliceLeft ??
-                  existing.sliceLeft)
-              .clamp(0.04, 0.45),
-          sliceRight: ((args['sliceRight'] as num?)?.toDouble() ??
-                  autoMetrics?.sliceRight ??
-                  existing.sliceRight)
-              .clamp(0.04, 0.45),
-          sliceTop: ((args['sliceTop'] as num?)?.toDouble() ??
-                  autoMetrics?.sliceTop ??
-                  existing.sliceTop)
-              .clamp(0.04, 0.45),
-          sliceBottom: ((args['sliceBottom'] as num?)?.toDouble() ??
-                  autoMetrics?.sliceBottom ??
-                  existing.sliceBottom)
-              .clamp(0.04, 0.45),
-          textInsetLeft: ((args['textInsetLeft'] as num?)?.toDouble() ??
-                  autoMetrics?.insetLeft ??
-                  existing.textInsetLeft)
-              .clamp(0.02, 0.45),
-          textInsetRight: ((args['textInsetRight'] as num?)?.toDouble() ??
-                  autoMetrics?.insetRight ??
-                  existing.textInsetRight)
-              .clamp(0.02, 0.45),
-          textInsetTop: ((args['textInsetTop'] as num?)?.toDouble() ??
-                  autoMetrics?.insetTop ??
-                  existing.textInsetTop)
-              .clamp(0.02, 0.45),
-          textInsetBottom: ((args['textInsetBottom'] as num?)?.toDouble() ??
-                  autoMetrics?.insetBottom ??
-                  existing.textInsetBottom)
-              .clamp(0.02, 0.45),
-          supportsTail: comboTail.supportsTail,
-          defaultTailStyle: comboTail.defaultTailStyle,
-          defaultCustomTailStyleId: comboTail.defaultCustomTailStyleId,
-          defaultTailLength: comboTail.defaultTailLength,
-          defaultTailBend: comboTail.defaultTailBend,
-          defaultTailWidth: comboTail.defaultTailWidth,
-          recommendedTextColorValue: recommendedColor,
-          recommendedFont: args.containsKey('recommendedFontFamily')
-              ? args['recommendedFontFamily']?.toString()
-              : existing.recommendedFont,
-          createdAt: existing.createdAt,
-        );
-        await library.upsert(updated);
+        final beforeTailsSnapshot =
+            List<CustomTailStyle>.of(CustomTailLibrary.instance.styles);
+        late final CustomBubbleStyle updated;
+        try {
+          final comboTail = await _resolveComboTailArgs(
+            args,
+            existing: existing,
+            defaultSupportsTail: existing.supportsTail,
+            bubbleNameHint:
+                args['name']?.toString().trim().isNotEmpty == true
+                    ? args['name'].toString().trim()
+                    : existing.name,
+          );
+          updated = CustomBubbleStyle(
+            id: existing.id,
+            name: args['name']?.toString().trim().isNotEmpty == true
+                ? args['name'].toString().trim()
+                : existing.name,
+            bytes: bytes,
+            imageWidth: imgW,
+            imageHeight: imgH,
+            category: args['category']?.toString().trim().isNotEmpty == true
+                ? args['category'].toString().trim()
+                : existing.category,
+            author: args['author'] != null
+                ? args['author'].toString().trim()
+                : existing.author,
+            description: nextUsage,
+            usageGuide: nextUsage,
+            allowAiUse: args['allowAiUse'] is bool
+                ? args['allowAiUse'] == true
+                : existing.allowAiUse,
+            editorRecipe: existing.editorRecipe,
+            scaleMode: args['scaleMode'] != null
+                ? (args['scaleMode'].toString() == 'stretch'
+                    ? CustomBubbleScaleMode.stretch
+                    : CustomBubbleScaleMode.nineSlice)
+                : existing.scaleMode,
+            sliceLeft: ((args['sliceLeft'] as num?)?.toDouble() ??
+                    autoMetrics?.sliceLeft ??
+                    existing.sliceLeft)
+                .clamp(0.04, 0.45),
+            sliceRight: ((args['sliceRight'] as num?)?.toDouble() ??
+                    autoMetrics?.sliceRight ??
+                    existing.sliceRight)
+                .clamp(0.04, 0.45),
+            sliceTop: ((args['sliceTop'] as num?)?.toDouble() ??
+                    autoMetrics?.sliceTop ??
+                    existing.sliceTop)
+                .clamp(0.04, 0.45),
+            sliceBottom: ((args['sliceBottom'] as num?)?.toDouble() ??
+                    autoMetrics?.sliceBottom ??
+                    existing.sliceBottom)
+                .clamp(0.04, 0.45),
+            textInsetLeft: ((args['textInsetLeft'] as num?)?.toDouble() ??
+                    autoMetrics?.insetLeft ??
+                    existing.textInsetLeft)
+                .clamp(0.02, 0.45),
+            textInsetRight: ((args['textInsetRight'] as num?)?.toDouble() ??
+                    autoMetrics?.insetRight ??
+                    existing.textInsetRight)
+                .clamp(0.02, 0.45),
+            textInsetTop: ((args['textInsetTop'] as num?)?.toDouble() ??
+                    autoMetrics?.insetTop ??
+                    existing.textInsetTop)
+                .clamp(0.02, 0.45),
+            textInsetBottom: ((args['textInsetBottom'] as num?)?.toDouble() ??
+                    autoMetrics?.insetBottom ??
+                    existing.textInsetBottom)
+                .clamp(0.02, 0.45),
+            supportsTail: comboTail.supportsTail,
+            defaultTailStyle: comboTail.defaultTailStyle,
+            defaultCustomTailStyleId: comboTail.defaultCustomTailStyleId,
+            defaultTailLength: comboTail.defaultTailLength,
+            defaultTailBend: comboTail.defaultTailBend,
+            defaultTailWidth: comboTail.defaultTailWidth,
+            recommendedTextColorValue: recommendedColor,
+            recommendedFont: args.containsKey('recommendedFontFamily')
+                ? args['recommendedFontFamily']?.toString()
+                : existing.recommendedFont,
+            createdAt: existing.createdAt,
+          );
+          await library.upsert(updated);
+        } catch (_) {
+          if (!_sameTailSnapshots(
+              beforeTailsSnapshot, CustomTailLibrary.instance.styles)) {
+            await CustomTailLibrary.instance.replaceAll(beforeTailsSnapshot);
+          }
+          rethrow;
+        }
         return {
           'styleId': updated.id,
           'name': updated.name,
@@ -1736,10 +2572,7 @@ class McpBridgeController {
         final rawJson = args['packJson']?.toString() ?? '';
         if (rawJson.trim().isEmpty) throw ArgumentError('气泡分享包内容为空');
         final bundle = decodeCustomBubbleShareBundle(rawJson);
-        final saved = await library.upsertAll(bundle.styles);
-        if (bundle.bundledTails.isNotEmpty) {
-          await CustomTailLibrary.instance.upsertAll(bundle.bundledTails);
-        }
+        final saved = await library.importShareBundleAtomic(bundle);
         return {
           'packName': bundle.bundleName,
           'author': bundle.author,
@@ -1786,52 +2619,63 @@ class McpBridgeController {
         final pngBytes = await renderBubbleFrameRecipeToPng(recipe);
         final usage =
             (args['usageGuide'] ?? args['description'])?.toString().trim() ?? '';
-        final comboTail = await _resolveComboTailArgs(
-          args,
-          defaultSupportsTail: true,
-          bubbleNameHint: name,
-        );
-        final style = await library.createFromImageBytes(
-          id: args['id']?.toString().trim().isNotEmpty == true
-              ? args['id'].toString().trim()
-              : null,
-          name: name,
-          bytes: pngBytes,
-          category: args['category']?.toString().trim().isNotEmpty == true
-              ? args['category'].toString().trim()
-              : '自定义',
-          author: args['author']?.toString() ?? '',
-          description: usage,
-          usageGuide: usage,
-          allowAiUse: args['allowAiUse'] != false,
-          editorRecipe: recipe.toJson(),
-          scaleMode: args['scaleMode'] != null
-              ? (args['scaleMode'].toString() == 'stretch'
-                  ? CustomBubbleScaleMode.stretch
-                  : CustomBubbleScaleMode.nineSlice)
-              : (recipe.baseShape == BubbleFrameBaseShape.cloud ||
-                      recipe.baseShape == BubbleFrameBaseShape.burst ||
-                      recipe.baseShape == BubbleFrameBaseShape.wavy ||
-                      recipe.baseShape == BubbleFrameBaseShape.oval ||
-                      recipe.baseShape == BubbleFrameBaseShape.softGlow
-                  ? CustomBubbleScaleMode.stretch
-                  : CustomBubbleScaleMode.nineSlice),
-          sliceLeft: (args['sliceLeft'] as num?)?.toDouble() ?? 0.24,
-          sliceRight: (args['sliceRight'] as num?)?.toDouble() ?? 0.24,
-          sliceTop: (args['sliceTop'] as num?)?.toDouble() ?? 0.24,
-          sliceBottom: (args['sliceBottom'] as num?)?.toDouble() ?? 0.24,
-          textInsetLeft: (args['textInsetLeft'] as num?)?.toDouble() ?? 0.14,
-          textInsetRight: (args['textInsetRight'] as num?)?.toDouble() ?? 0.14,
-          textInsetTop: (args['textInsetTop'] as num?)?.toDouble() ?? 0.18,
-          textInsetBottom:
-              (args['textInsetBottom'] as num?)?.toDouble() ?? 0.18,
-          supportsTail: comboTail.supportsTail,
-          defaultTailStyle: comboTail.defaultTailStyle,
-          defaultCustomTailStyleId: comboTail.defaultCustomTailStyleId,
-          defaultTailLength: comboTail.defaultTailLength,
-          defaultTailBend: comboTail.defaultTailBend,
-          defaultTailWidth: comboTail.defaultTailWidth,
-        );
+        final beforeTailsSnapshot =
+            List<CustomTailStyle>.of(CustomTailLibrary.instance.styles);
+        late final CustomBubbleStyle style;
+        try {
+          final comboTail = await _resolveComboTailArgs(
+            args,
+            defaultSupportsTail: true,
+            bubbleNameHint: name,
+          );
+          style = await library.createFromImageBytes(
+            id: args['id']?.toString().trim().isNotEmpty == true
+                ? args['id'].toString().trim()
+                : null,
+            name: name,
+            bytes: pngBytes,
+            category: args['category']?.toString().trim().isNotEmpty == true
+                ? args['category'].toString().trim()
+                : '自定义',
+            author: args['author']?.toString() ?? '',
+            description: usage,
+            usageGuide: usage,
+            allowAiUse: args['allowAiUse'] != false,
+            editorRecipe: recipe.toJson(),
+            scaleMode: args['scaleMode'] != null
+                ? (args['scaleMode'].toString() == 'stretch'
+                    ? CustomBubbleScaleMode.stretch
+                    : CustomBubbleScaleMode.nineSlice)
+                : (recipe.baseShape == BubbleFrameBaseShape.cloud ||
+                        recipe.baseShape == BubbleFrameBaseShape.burst ||
+                        recipe.baseShape == BubbleFrameBaseShape.wavy ||
+                        recipe.baseShape == BubbleFrameBaseShape.oval ||
+                        recipe.baseShape == BubbleFrameBaseShape.softGlow
+                    ? CustomBubbleScaleMode.stretch
+                    : CustomBubbleScaleMode.nineSlice),
+            sliceLeft: (args['sliceLeft'] as num?)?.toDouble() ?? 0.24,
+            sliceRight: (args['sliceRight'] as num?)?.toDouble() ?? 0.24,
+            sliceTop: (args['sliceTop'] as num?)?.toDouble() ?? 0.24,
+            sliceBottom: (args['sliceBottom'] as num?)?.toDouble() ?? 0.24,
+            textInsetLeft: (args['textInsetLeft'] as num?)?.toDouble() ?? 0.14,
+            textInsetRight: (args['textInsetRight'] as num?)?.toDouble() ?? 0.14,
+            textInsetTop: (args['textInsetTop'] as num?)?.toDouble() ?? 0.18,
+            textInsetBottom:
+                (args['textInsetBottom'] as num?)?.toDouble() ?? 0.18,
+            supportsTail: comboTail.supportsTail,
+            defaultTailStyle: comboTail.defaultTailStyle,
+            defaultCustomTailStyleId: comboTail.defaultCustomTailStyleId,
+            defaultTailLength: comboTail.defaultTailLength,
+            defaultTailBend: comboTail.defaultTailBend,
+            defaultTailWidth: comboTail.defaultTailWidth,
+          );
+        } catch (_) {
+          if (!_sameTailSnapshots(
+              beforeTailsSnapshot, CustomTailLibrary.instance.styles)) {
+            await CustomTailLibrary.instance.replaceAll(beforeTailsSnapshot);
+          }
+          rethrow;
+        }
         return {
           'styleId': style.id,
           'name': style.name,
@@ -1882,9 +2726,33 @@ class McpBridgeController {
           if (raw == null) {
             policy = policy.copyWith(clearAllowedBuiltinShapeNames: true);
           } else if (raw is List) {
+            final resolved = <String>[];
+            final invalid = <String>[];
+            for (final item in raw) {
+              final token = item.toString().trim();
+              BubbleShape? matched;
+              for (final s in builtInAiBubbleShapes) {
+                if (s.name.toLowerCase() == token.toLowerCase() ||
+                    bcsShapeName(s) == token) {
+                  matched = s;
+                  break;
+                }
+              }
+              if (matched != null) {
+                if (!resolved.contains(matched.name)) {
+                  resolved.add(matched.name);
+                }
+              } else {
+                invalid.add(token);
+              }
+            }
+            if (invalid.isNotEmpty) {
+              throw ArgumentError(
+                '包含未知的内置气泡类型：${invalid.join('、')}（有效值：${builtInAiBubbleShapes.map((s) => '${s.name}/${bcsShapeName(s)}').join('、')}）',
+              );
+            }
             policy = policy.copyWith(
-              allowedBuiltinShapeNames:
-                  raw.map((e) => e.toString()).toList(growable: false),
+              allowedBuiltinShapeNames: List<String>.unmodifiable(resolved),
             );
           }
         }
@@ -1920,7 +2788,7 @@ class McpBridgeController {
         }
         final updated = settings.copyWith(aiBubblePolicy: policy);
         await saveAppSettings(updated);
-        _onPolicyChanged?.call(policy);
+        notifyPolicyChanged(policy);
         final installed = library.styles;
         final allowedB = policy.resolvedAllowedBuiltins().length;
         final allowedC = policy.resolvedAllowedCustomStyles(installed).length;

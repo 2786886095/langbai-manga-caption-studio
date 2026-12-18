@@ -122,10 +122,8 @@ class _CustomBubbleManagerDialogState
     try {
       final raw = utf8.decode(opened.bytes);
       final bundle = decodeCustomBubbleShareBundle(raw);
-      if (bundle.bundledTails.isNotEmpty) {
-        await CustomTailLibrary.instance.upsertAll(bundle.bundledTails);
-      }
-      final saved = await CustomBubbleLibrary.instance.upsertAll(bundle.styles);
+      final saved =
+          await CustomBubbleLibrary.instance.importShareBundleAtomic(bundle);
       final tailNote = bundle.bundledTails.isNotEmpty
           ? '（含 ${bundle.bundledTails.length} 款配套自定义尾巴）'
           : '';
@@ -223,11 +221,12 @@ class _CustomBubbleManagerDialogState
           ],
         ),
         content: SizedBox(
-          width: 620,
-          height: 460,
+          width: (MediaQuery.sizeOf(c).width - 64).clamp(280.0, 620.0),
+          height: (MediaQuery.sizeOf(c).height - 200).clamp(220.0, 460.0),
           child: SingleChildScrollView(
             child: SelectableText(
               spec,
+              contextMenuBuilder: buildAppTextContextMenu,
               style: const TextStyle(fontSize: 12.5, height: 1.55),
             ),
           ),
@@ -769,7 +768,9 @@ Future<CustomBubbleStyle?> _showBubbleConfiguratorDialog(
         final dialogH =
             (viewport.height - (isNarrow ? 150 : 130)).clamp(320.0, 580.0);
 
-        return AlertDialog(
+        return PopScope(
+          canPop: !processingImg,
+          child: AlertDialog(
           insetPadding: isNarrow
               ? const EdgeInsets.symmetric(horizontal: 12, vertical: 16)
               : const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
@@ -902,22 +903,35 @@ Future<CustomBubbleStyle?> _showBubbleConfiguratorDialog(
                             onPressed: processingImg
                                 ? null
                                 : () async {
-                                    final old = currentDecoded;
-                                    final restoredMetrics =
-                                        await detectAutoBubbleGuideMetrics(
-                                      originalDecoded,
-                                    );
-                                    if (!dialogContext.mounted || disposed) {
+                                    if (processingImg ||
+                                        identical(
+                                            currentDecoded, originalDecoded)) {
                                       return;
                                     }
-                                    setDialogState(() {
-                                      currentDecoded = originalDecoded;
-                                      currentBytes = imageBytes;
-                                      imgWidth = originalDecoded.width;
-                                      imgHeight = originalDecoded.height;
-                                      metrics = restoredMetrics;
-                                    });
-                                    scheduleDisposeImage(old);
+                                    setDialogState(() => processingImg = true);
+                                    try {
+                                      final old = currentDecoded;
+                                      final restoredMetrics =
+                                          await detectAutoBubbleGuideMetrics(
+                                        originalDecoded,
+                                      );
+                                      if (!dialogContext.mounted || disposed) {
+                                        return;
+                                      }
+                                      setDialogState(() {
+                                        currentDecoded = originalDecoded;
+                                        currentBytes = imageBytes;
+                                        imgWidth = originalDecoded.width;
+                                        imgHeight = originalDecoded.height;
+                                        metrics = restoredMetrics;
+                                      });
+                                      scheduleDisposeImage(old);
+                                    } finally {
+                                      if (dialogContext.mounted && !disposed) {
+                                        setDialogState(
+                                            () => processingImg = false);
+                                      }
+                                    }
                                   },
                             icon: const Icon(Icons.restore, size: 13.5),
                             label: LText(
@@ -1249,69 +1263,73 @@ Future<CustomBubbleStyle?> _showBubbleConfiguratorDialog(
                                   ),
                                   const Divider(height: 10),
                                 ],
-                                miniSlider(
-                                  '文字左距',
-                                  metrics.insetLeft.clamp(
-                                    0.02,
-                                    math.min(0.44, 0.84 - metrics.insetRight),
-                                  ),
-                                  0.02,
-                                  math.max(
-                                    0.02,
-                                    math.min(0.44, 0.84 - metrics.insetRight),
-                                  ),
-                                  (v) => setDialogState(
-                                    () => metrics =
-                                        metrics.copyWith(insetLeft: v),
-                                  ),
-                                ),
-                                miniSlider(
-                                  '文字右距',
-                                  metrics.insetRight.clamp(
-                                    0.02,
-                                    math.min(0.44, 0.84 - metrics.insetLeft),
-                                  ),
-                                  0.02,
-                                  math.max(
-                                    0.02,
-                                    math.min(0.44, 0.84 - metrics.insetLeft),
-                                  ),
-                                  (v) => setDialogState(
-                                    () => metrics =
-                                        metrics.copyWith(insetRight: v),
-                                  ),
-                                ),
-                                miniSlider(
-                                  '文字上距',
-                                  metrics.insetTop.clamp(
-                                    0.02,
-                                    math.min(0.44, 0.84 - metrics.insetBottom),
-                                  ),
-                                  0.02,
-                                  math.max(
-                                    0.02,
-                                    math.min(0.44, 0.84 - metrics.insetBottom),
-                                  ),
-                                  (v) => setDialogState(
-                                    () => metrics =
-                                        metrics.copyWith(insetTop: v),
-                                  ),
-                                ),
-                                miniSlider(
-                                  '文字下距',
-                                  metrics.insetBottom.clamp(
-                                    0.02,
-                                    math.min(0.44, 0.84 - metrics.insetTop),
-                                  ),
-                                  0.02,
-                                  math.max(
-                                    0.02,
-                                    math.min(0.44, 0.84 - metrics.insetTop),
-                                  ),
-                                  (v) => setDialogState(
-                                    () => metrics =
-                                        metrics.copyWith(insetBottom: v),
-                                  ),
+                                Builder(
+                                  builder: (_) {
+                                    final maxLeft = math.max(
+                                      0.02,
+                                      math.min(0.44, 0.84 - metrics.insetRight),
+                                    );
+                                    final maxRight = math.max(
+                                      0.02,
+                                      math.min(0.44, 0.84 - metrics.insetLeft),
+                                    );
+                                    final maxTop = math.max(
+                                      0.02,
+                                      math.min(
+                                          0.44, 0.84 - metrics.insetBottom),
+                                    );
+                                    final maxBottom = math.max(
+                                      0.02,
+                                      math.min(0.44, 0.84 - metrics.insetTop),
+                                    );
+                                    return Column(
+                                      children: [
+                                        miniSlider(
+                                          '文字左距',
+                                          metrics.insetLeft
+                                              .clamp(0.02, maxLeft),
+                                          0.02,
+                                          maxLeft,
+                                          (v) => setDialogState(
+                                            () => metrics = metrics.copyWith(
+                                                insetLeft: v),
+                                          ),
+                                        ),
+                                        miniSlider(
+                                          '文字右距',
+                                          metrics.insetRight
+                                              .clamp(0.02, maxRight),
+                                          0.02,
+                                          maxRight,
+                                          (v) => setDialogState(
+                                            () => metrics = metrics.copyWith(
+                                                insetRight: v),
+                                          ),
+                                        ),
+                                        miniSlider(
+                                          '文字上距',
+                                          metrics.insetTop.clamp(0.02, maxTop),
+                                          0.02,
+                                          maxTop,
+                                          (v) => setDialogState(
+                                            () => metrics = metrics.copyWith(
+                                                insetTop: v),
+                                          ),
+                                        ),
+                                        miniSlider(
+                                          '文字下距',
+                                          metrics.insetBottom
+                                              .clamp(0.02, maxBottom),
+                                          0.02,
+                                          maxBottom,
+                                          (v) => setDialogState(
+                                            () => metrics = metrics.copyWith(
+                                                insetBottom: v),
+                                          ),
+                                        ),
+                                      ],
+                                    );
+                                  },
                                 ),
                               ],
                             ),
@@ -1410,6 +1428,7 @@ Future<CustomBubbleStyle?> _showBubbleConfiguratorDialog(
               child: LText(existing == null ? '保存并导入' : '保存修改'),
             ),
           ],
+        ),
         );
       },
     ),

@@ -3850,6 +3850,7 @@ class ManagedPagePaint extends StatefulWidget {
   const ManagedPagePaint({
     super.key,
     required this.painter,
+    this.staticSliceRepaint,
     this.size = Size.zero,
     this.isComplex = false,
     this.willChange = false,
@@ -3857,6 +3858,7 @@ class ManagedPagePaint extends StatefulWidget {
   });
 
   final PagePainter painter;
+  final Listenable? staticSliceRepaint;
   final Size size;
   final bool isComplex;
   final bool willChange;
@@ -3876,6 +3878,11 @@ class _ManagedPagePaintState extends State<ManagedPagePaint> {
     PaintingBinding.instance.systemFonts.addListener(_fontsChanged);
     CustomBubbleLibrary.instance.revision.addListener(_customBubblesChanged);
     CustomTailLibrary.instance.revision.addListener(_customBubblesChanged);
+    widget.staticSliceRepaint?.addListener(_staticSliceChanged);
+  }
+
+  void _staticSliceChanged() {
+    _layerInvalidation.value++;
   }
 
   void _fontsChanged() {
@@ -3891,6 +3898,10 @@ class _ManagedPagePaintState extends State<ManagedPagePaint> {
   @override
   void didUpdateWidget(covariant ManagedPagePaint oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.staticSliceRepaint, widget.staticSliceRepaint)) {
+      oldWidget.staticSliceRepaint?.removeListener(_staticSliceChanged);
+      widget.staticSliceRepaint?.addListener(_staticSliceChanged);
+    }
     if (!identical(oldWidget.painter, widget.painter)) {
       if (oldWidget.painter.page.pageId == widget.painter.page.pageId) {
         widget.painter._adoptTextCacheFrom(oldWidget.painter);
@@ -3905,6 +3916,7 @@ class _ManagedPagePaintState extends State<ManagedPagePaint> {
     PaintingBinding.instance.systemFonts.removeListener(_fontsChanged);
     CustomBubbleLibrary.instance.revision.removeListener(_customBubblesChanged);
     CustomTailLibrary.instance.revision.removeListener(_customBubblesChanged);
+    widget.staticSliceRepaint?.removeListener(_staticSliceChanged);
     widget.painter.releaseLayouts();
     _layerInvalidation.dispose();
     super.dispose();

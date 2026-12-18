@@ -17,11 +17,13 @@ class FontPicker extends StatefulWidget {
       this.sampleText = '漫画对白：你好，世界！',
       this.selectedFamily,
       this.selectedAssetId,
+      this.projectFontFamilies,
       this.library});
   final ValueChanged<FontAsset> onSelected;
   final String sampleText;
   final String? selectedFamily;
   final String? selectedAssetId;
+  final Set<String>? projectFontFamilies;
   final FontLibrary? library;
   @override
   State<FontPicker> createState() => _FontPickerState();
@@ -191,7 +193,9 @@ class _FontPickerState extends State<FontPicker> {
       return switch (_filter) {
         '内置' => font.source == FontSource.builtIn,
         '已导入' => font.source == FontSource.imported,
-        '当前项目' => font.source == FontSource.project,
+        '当前项目' => widget.projectFontFamilies != null
+            ? widget.projectFontFamilies!.contains(font.runtimeFamily)
+            : font.source == FontSource.project,
         '收藏' => font.favorite,
         '最近' => font.lastUsedAt != null,
         '全部' => true,

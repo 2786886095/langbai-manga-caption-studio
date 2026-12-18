@@ -165,16 +165,32 @@ async function run() {
             },
           });
         } else if (tool === 'export_rendered_pages') {
-          bridge.resolveRendererCommand(id, {
-            ok: true,
-            data: {
-              projectName: '测试漫画',
-              renderedFiles: [
-                { pageIndex: 0, pageId: 'p1', fileName: '0001-captioned-p1.png', pngBase64: SAMPLE_PNG_BASE64 },
-              ],
-              summary: '已渲染导出 1 张高清 PNG 成图',
-            },
-          });
+          if (args.namingTemplate === '{1}{S}') {
+            bridge.resolveRendererCommand(id, {
+              ok: true,
+              data: {
+                projectName: '测试漫画',
+                alreadyWritten: true,
+                exportedCount: 2,
+                renderedFiles: [
+                  { pageIndex: 0, pageId: 'p1', fileName: '1.png', sizeBytes: 128, alreadyWritten: true },
+                  { pageIndex: 1, pageId: 'p2', fileName: '2.png', sizeBytes: 256, alreadyWritten: true },
+                ],
+                summary: '已渲染导出 2 张高清 PNG 成图',
+              },
+            });
+          } else {
+            bridge.resolveRendererCommand(id, {
+              ok: true,
+              data: {
+                projectName: '测试漫画',
+                renderedFiles: [
+                  { pageIndex: 0, pageId: 'p1', fileName: '0001-captioned-p1.png', pngBase64: SAMPLE_PNG_BASE64 },
+                ],
+                summary: '已渲染导出 1 张高清 PNG 成图',
+              },
+            });
+          }
         } else if (tool === 'update_bubble') {
           bridge.resolveRendererCommand(id, {
             ok: true,
@@ -386,6 +402,23 @@ async function run() {
     assert.equal(batchExportResp.body.result.isError, false);
     const exportedStat = await fs.stat(path.join(exportDir, '0001-captioned-p1.png'));
     assert.ok(exportedStat.size > 0);
+
+    // Desktop direct-to-disk streaming branch (alreadyWritten: true) must populate files & exportedCount!
+    const directExportResp = await httpPostJson(status.url, {
+      jsonrpc: '2.0',
+      id: 61,
+      method: 'tools/call',
+      params: {
+        name: 'export_rendered_pages',
+        arguments: { outputDir: exportDir, namingTemplate: '{1}{S}' },
+      },
+    });
+    assert.equal(directExportResp.body.result.isError, false);
+    const directPayload = JSON.parse(directExportResp.body.result.content[0].text);
+    assert.equal(directPayload.exportedCount, 2);
+    assert.equal(directPayload.files.length, 2);
+    assert.equal(directPayload.files[0].fileName, '1.png');
+    assert.equal(directPayload.files[1].path, path.join(exportDir, '2.png'));
 
     // 3. Real stdio MCP process deployed into userData/mcp/server.js!
     const client = new StdioMcpClient(status.stdioScriptPath);

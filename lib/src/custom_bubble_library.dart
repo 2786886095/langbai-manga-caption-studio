@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' as ui;
 
@@ -884,108 +885,248 @@ class CustomBubbleLibrary {
     return future;
   }
 
+  @visibleForTesting
+  Future<void> Function(List<CustomBubbleStyle> styles)? debugSaveOverride;
+
+  Future<void>? _activeMutation;
+  Future<T> _runSerialized<T>(Future<T> Function() action) async {
+    while (_activeMutation != null) {
+      try {
+        await _activeMutation;
+      } catch (_) {}
+    }
+    final completer = Completer<void>();
+    _activeMutation = completer.future;
+    try {
+      return await action();
+    } finally {
+      if (identical(_activeMutation, completer.future)) {
+        _activeMutation = null;
+      }
+      if (!completer.isCompleted) completer.complete();
+    }
+  }
+
+  Future<void> _persistStyles(List<CustomBubbleStyle> styles) =>
+      (debugSaveOverride ?? implementation.saveCustomBubbleLibrary)(styles);
+
   Future<CustomBubbleStyle> upsert(
     CustomBubbleStyle style, {
     bool persist = true,
     bool notify = true,
-  }) async {
-    await ensureLoaded();
-    var normalized = style;
-    final decoded = await decodeOriginalImage(style.bytes);
-    if (style.imageWidth <= 0 || style.imageHeight <= 0) {
-      normalized = style.copyWith(
-        imageWidth: decoded.width,
-        imageHeight: decoded.height,
-      );
-    }
-    _decodeEpoch[normalized.id] = (_decodeEpoch[normalized.id] ?? 0) + 1;
-    _pendingDecodes.remove(normalized.id);
-    final oldImg = _decodedImages[normalized.id];
-    _decodedImages[normalized.id] = decoded;
-
-    final idx = _styles.indexWhere((s) => s.id == normalized.id);
-    if (idx >= 0) {
-      _styles[idx] = normalized;
-    } else {
-      _styles.insert(0, normalized);
-    }
-    _byId[normalized.id] = normalized;
-    _loaded = true;
-    if (persist) {
-      await implementation.saveCustomBubbleLibrary(_styles);
-    }
-    if (notify) revision.value++;
-    _disposeBubbleImageDeferred(oldImg);
-    return normalized;
-  }
+  }) =>
+      _runSerialized(() async {
+        await ensureLoaded();
+        var normalized = style;
+        final decoded = await decodeOriginalImage(style.bytes);
+        try {
+          if (style.imageWidth <= 0 || style.imageHeight <= 0) {
+            normalized = style.copyWith(
+              imageWidth: decoded.width,
+              imageHeight: decoded.height,
+            );
+          }
+          final nextStyles = List<CustomBubbleStyle>.of(_styles);
+          final idx = nextStyles.indexWhere((s) => s.id == normalized.id);
+          if (idx >= 0) {
+            nextStyles[idx] = normalized;
+          } else {
+            nextStyles.insert(0, normalized);
+          }
+          if (persist) {
+            await _persistStyles(nextStyles);
+          }
+          _decodeEpoch[normalized.id] = (_decodeEpoch[normalized.id] ?? 0) + 1;
+          _pendingDecodes.remove(normalized.id);
+          final oldImg = _decodedImages[normalized.id];
+          _decodedImages[normalized.id] = decoded;
+          _styles
+            ..clear()
+            ..addAll(nextStyles);
+          _byId[normalized.id] = normalized;
+          _loaded = true;
+          if (notify) revision.value++;
+          _disposeBubbleImageDeferred(oldImg);
+          return normalized;
+        } catch (_) {
+          decoded.dispose();
+          rethrow;
+        }
+      });
 
   Future<List<CustomBubbleStyle>> upsertAll(
     Iterable<CustomBubbleStyle> incoming, {
     bool persist = true,
-  }) async {
-    await ensureLoaded();
-    final saved = <CustomBubbleStyle>[];
-    for (final style in incoming) {
-      saved.add(await upsert(style, persist: false, notify: false));
-    }
-    if (persist) {
-      await implementation.saveCustomBubbleLibrary(_styles);
-    }
-    revision.value++;
-    return saved;
-  }
+  }) =>
+      _runSerialized(() async {
+        await ensureLoaded();
+        // Deduplicate by ID (last wins) before decoding/committing.
+        final dedupedById = <String, CustomBubbleStyle>{};
+        for (final style in incoming) {
+          dedupedById[style.id] = style;
+        }
+        final uniqueList = dedupedById.values.toList(growable: false);
+        final saved = <CustomBubbleStyle>[];
+        final decodedById = <String, ui.Image>{};
+        try {
+          for (final style in uniqueList) {
+            var normalized = style;
+            final decoded = await decodeOriginalImage(style.bytes);
+            decodedById[style.id] = decoded;
+            if (style.imageWidth <= 0 || style.imageHeight <= 0) {
+              normalized = style.copyWith(
+                imageWidth: decoded.width,
+                imageHeight: decoded.height,
+              );
+            }
+            saved.add(normalized);
+          }
+          final nextStyles = List<CustomBubbleStyle>.of(_styles);
+          for (final normalized in saved) {
+            final idx = nextStyles.indexWhere((s) => s.id == normalized.id);
+            if (idx >= 0) {
+              nextStyles[idx] = normalized;
+            } else {
+              nextStyles.insert(0, normalized);
+            }
+          }
+          if (persist) {
+            await _persistStyles(nextStyles);
+          }
+          final toDispose = <ui.Image>[];
+          for (final entry in decodedById.entries) {
+            _decodeEpoch[entry.key] = (_decodeEpoch[entry.key] ?? 0) + 1;
+            _pendingDecodes.remove(entry.key);
+            final oldImg = _decodedImages[entry.key];
+            if (oldImg != null) toDispose.add(oldImg);
+            _decodedImages[entry.key] = entry.value;
+          }
+          _styles
+            ..clear()
+            ..addAll(nextStyles);
+          _byId
+            ..clear()
+            ..addEntries(nextStyles.map((s) => MapEntry(s.id, s)));
+          _loaded = true;
+          revision.value++;
+          for (final img in toDispose) {
+            _disposeBubbleImageDeferred(img);
+          }
+          return saved;
+        } catch (_) {
+          for (final img in decodedById.values) {
+            img.dispose();
+          }
+          rethrow;
+        }
+      });
 
-  Future<void> remove(String id, {bool persist = true}) async {
-    await ensureLoaded();
-    _styles.removeWhere((s) => s.id == id);
-    _byId.remove(id);
-    _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
-    _pendingDecodes.remove(id);
-    final removedImg = _decodedImages.remove(id);
-    if (persist) {
-      await implementation.saveCustomBubbleLibrary(_styles);
-    }
-    revision.value++;
-    _disposeBubbleImageDeferred(removedImg);
-  }
+  Future<void> remove(String id, {bool persist = true}) =>
+      _runSerialized(() async {
+        await ensureLoaded();
+        final nextStyles =
+            _styles.where((s) => s.id != id).toList(growable: false);
+        if (persist) {
+          await _persistStyles(nextStyles);
+        }
+        _styles
+          ..clear()
+          ..addAll(nextStyles);
+        _byId.remove(id);
+        _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
+        _pendingDecodes.remove(id);
+        final removedImg = _decodedImages.remove(id);
+        revision.value++;
+        _disposeBubbleImageDeferred(removedImg);
+      });
 
   /// Atomically replaces the persisted custom bubble library with [snapshot]
   /// (used for Agent timeline rollback / restore).
   Future<void> replaceAll(
     Iterable<CustomBubbleStyle> snapshot, {
     bool persist = true,
-  }) async {
+  }) =>
+      _runSerialized(() async {
+        await ensureLoaded();
+        final deduped = <String, CustomBubbleStyle>{};
+        for (final s in snapshot) {
+          deduped[s.id] = s;
+        }
+        final nextList = deduped.values.toList(growable: false);
+        final decodedNext = <String, ui.Image>{};
+        try {
+          for (final style in nextList) {
+            try {
+              final decoded = await decodeOriginalImage(style.bytes);
+              decodedNext[style.id] = decoded;
+            } catch (_) {
+              // Allow non-decodable legacy entries to remain persisted while
+              // keeping the commit atomic.
+            }
+          }
+          if (persist) {
+            await _persistStyles(nextList);
+          }
+          final nextIds = {for (final s in nextList) s.id};
+          final toDispose = <ui.Image>[];
+          for (final id in _decodedImages.keys.toList()) {
+            if (!nextIds.contains(id) && !_embedded.containsKey(id)) {
+              _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
+              _pendingDecodes.remove(id);
+              final img = _decodedImages.remove(id);
+              if (img != null) toDispose.add(img);
+            }
+          }
+          for (final style in nextList) {
+            _decodeEpoch[style.id] = (_decodeEpoch[style.id] ?? 0) + 1;
+            _pendingDecodes.remove(style.id);
+            final old = _decodedImages.remove(style.id);
+            if (old != null) toDispose.add(old);
+            final nextImg = decodedNext[style.id];
+            if (nextImg != null) {
+              _decodedImages[style.id] = nextImg;
+            }
+          }
+          _styles
+            ..clear()
+            ..addAll(nextList);
+          _byId
+            ..clear()
+            ..addEntries(nextList.map((s) => MapEntry(s.id, s)));
+          revision.value++;
+          for (final img in toDispose) {
+            _disposeBubbleImageDeferred(img);
+          }
+        } catch (_) {
+          for (final img in decodedNext.values) {
+            img.dispose();
+          }
+          rethrow;
+        }
+      });
+
+  /// Atomically imports a combined custom bubble + bundled tail share bundle.
+  /// Rolls back the bundled tail update if bubble persistence fails.
+  Future<List<CustomBubbleStyle>> importShareBundleAtomic(
+    CustomBubbleImportResult bundle,
+  ) async {
     await ensureLoaded();
-    final nextList = snapshot.toList(growable: false);
-    final nextIds = {for (final s in nextList) s.id};
-    final toDispose = <ui.Image>[];
-    for (final id in _decodedImages.keys.toList()) {
-      if (!nextIds.contains(id) && !_embedded.containsKey(id)) {
-        _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
-        _pendingDecodes.remove(id);
-        final img = _decodedImages.remove(id);
-        if (img != null) toDispose.add(img);
+    await CustomTailLibrary.instance.ensureLoaded();
+    final prevTails = List<CustomTailStyle>.of(CustomTailLibrary.instance.styles);
+    var tailsCommitted = false;
+    try {
+      if (bundle.bundledTails.isNotEmpty) {
+        await CustomTailLibrary.instance.upsertAll(bundle.bundledTails);
+        tailsCommitted = true;
       }
-    }
-    _styles
-      ..clear()
-      ..addAll(nextList);
-    _byId
-      ..clear()
-      ..addEntries(nextList.map((s) => MapEntry(s.id, s)));
-    for (final style in nextList) {
-      _decodeEpoch[style.id] = (_decodeEpoch[style.id] ?? 0) + 1;
-      _pendingDecodes.remove(style.id);
-      final old = _decodedImages.remove(style.id);
-      if (old != null) toDispose.add(old);
-    }
-    await ensureDecodedAll(nextList, notify: false);
-    if (persist) {
-      await implementation.saveCustomBubbleLibrary(_styles);
-    }
-    revision.value++;
-    for (final img in toDispose) {
-      _disposeBubbleImageDeferred(img);
+      return await upsertAll(bundle.styles);
+    } catch (_) {
+      if (tailsCommitted) {
+        try {
+          await CustomTailLibrary.instance.replaceAll(prevTails);
+        } catch (_) {}
+      }
+      rethrow;
     }
   }
 

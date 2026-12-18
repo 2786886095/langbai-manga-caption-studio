@@ -23,6 +23,8 @@ import 'custom_bubble_library.dart';
 import 'custom_bubble_manager_dialog.dart';
 import 'custom_tail_library.dart';
 import 'custom_tail_manager_dialog.dart';
+import 'export_batch_dialog.dart';
+import 'export_naming.dart';
 import 'exporter.dart';
 import 'file_gateway.dart';
 import 'layout_engine.dart';
@@ -153,6 +155,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   List<DocumentCommand> get _undoStack => _history.undoEntries;
   List<DocumentCommand> get _redoStack => _history.redoEntries;
   final ValueNotifier<int> _canvasRevision = ValueNotifier(0);
+  final ValueNotifier<int> _staticSliceRevision = ValueNotifier(0);
   final ValueNotifier<int> _textLayoutRevision = ValueNotifier(0);
   final ValueNotifier<int> _inspectorUiRevision = ValueNotifier(0);
   final ValueNotifier<int> _saveStatusRevision = ValueNotifier(0);
@@ -167,6 +170,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   final ValueNotifier<MouseCursor> _canvasCursor =
       ValueNotifier<MouseCursor>(SystemMouseCursors.basic);
   bool _dragMutated = false;
+  bool _dragTouchedAllPages = false;
   final List<ui.Image> _deferredImageDisposals = <ui.Image>[];
   final List<ImagePage> _deferredPageDisposals = <ImagePage>[];
   Timer? _autoSaveTimer;
@@ -183,7 +187,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   int _selectedImage = 0;
   _CanvasSelection _canvasSelection = _CanvasSelection.none;
   bool _processing = true;
+  bool _loadFailed = false;
   bool _exporting = false;
+  int? _activeExportLeaseId;
+  int _exportLeaseSeq = 0;
+  ProjectDocument? _activeExportSnapshot;
+  bool _recordingMcpMutation = false;
+  ProjectDocument? _mcpCommitBefore;
+  ProjectDocument? _mcpCommitAfter;
   bool _saving = false;
   bool _autoSaving = false;
   bool _autoSaveFailed = false;
@@ -276,6 +287,28 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       lastRedoLabel: () => _redoStack.isEmpty ? null : _redoStack.last.label,
       undo: _undo,
       redo: _redo,
+      ensureReady: () async {
+        await _settingsReady;
+        await _projectReady;
+        if (_loadFailed) {
+          throw StateError('当前工程加载失败，已锁定写入以防止覆盖原工程');
+        }
+      },
+      consumeLastCommitPair: () {
+        final b = _mcpCommitBefore;
+        final a = _mcpCommitAfter;
+        _mcpCommitBefore = null;
+        _mcpCommitAfter = null;
+        if (b == null || a == null) return null;
+        return (before: b, after: a);
+      },
+      syncLastCommandAfterAiStates: () {
+        if (_history.undoEntries.isNotEmpty) {
+          _history.undoEntries.last.afterAiCheckpointStates =
+              McpBridgeController.instance
+                  .captureWorkspaceCheckpointStates(_activeProjectId);
+        }
+      },
     );
     McpBridgeController.instance
         .registerWorkspaceHandler(_handleWorkspaceMcpCommand);
@@ -283,6 +316,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         .registerWorkspaceHistoryDelegate(_mcpHistoryDelegate);
     McpBridgeController.instance.registerWorkspaceLifecycle(
       closeSilently: _closeWorkspaceSilentlyForMcp,
+      flushBeforeSwitch: _flushBeforeMcpProjectSwitch,
     );
     McpBridgeController.instance
         .registerPolicyChangedListener(_reloadPolicyFromSettings);
@@ -323,6 +357,42 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     });
     _canvasRevision.value++;
     _inspectorUiRevision.value++;
+  }
+
+  Future<void> _flushBeforeMcpProjectSwitch() async {
+    _autoSaveTimer?.cancel();
+    if (_loadFailed) return;
+    if (_dragMutated) _finishEdit();
+    if (_dirty && (_pages.isNotEmpty || _hadPersistedPages)) {
+      try {
+        await _persistLocalProject(
+          includeManifest: true,
+          recordHistory: true,
+          allowEmpty: _hadPersistedPages,
+        );
+      } catch (_) {}
+    }
+    try {
+      await _saveQueue.flush();
+    } catch (_) {}
+  }
+
+  int? _tryAcquireExportLease() {
+    if (_activeExportLeaseId != null || _exporting) return null;
+    final lease = ++_exportLeaseSeq;
+    _activeExportLeaseId = lease;
+    return lease;
+  }
+
+  void _releaseExportLease(int lease) {
+    if (_activeExportLeaseId == lease) {
+      _activeExportLeaseId = null;
+      if (_exporting && mounted) {
+        setState(() => _exporting = false);
+      } else {
+        _exporting = false;
+      }
+    }
   }
 
   Future<void> _closeWorkspaceSilentlyForMcp() async {
@@ -558,11 +628,70 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     };
   }
 
-  Future<BubblePlacement> _applyMcpBubblePatch(
+  Future<
+      ({
+        String? resolvedFamily,
+        String? resolvedAssetId,
+        String? resolvedDisplayName,
+        String? pendingFontFamily,
+        Uint8List? pendingFontBytes,
+      })> _prepareMcpBubblePatchResources(Map<String, dynamic> patch) async {
+    final customStyleIdRaw = patch['customBubbleStyleId']?.toString().trim();
+    if (customStyleIdRaw != null && customStyleIdRaw.isNotEmpty) {
+      await CustomBubbleLibrary.instance.ensureDecodedById(customStyleIdRaw);
+      final combo = CustomBubbleLibrary.instance.styleFor(customStyleIdRaw);
+      if (combo != null &&
+          combo.supportsTail &&
+          combo.resolvedDefaultTailStyle == TailStyle.custom &&
+          combo.defaultCustomTailStyleId != null) {
+        await CustomTailLibrary.instance
+            .ensureDecodedById(combo.defaultCustomTailStyleId);
+      }
+    }
+    final customTailIdRaw = patch['customTailStyleId']?.toString().trim();
+    if (customTailIdRaw != null && customTailIdRaw.isNotEmpty) {
+      await CustomTailLibrary.instance.ensureDecodedById(customTailIdRaw);
+    }
+    String? resolvedFamily;
+    String? resolvedAssetId;
+    String? resolvedDisplayName;
+    String? pendingFontFamily;
+    Uint8List? pendingFontBytes;
+    if (patch['fontFamily'] != null &&
+        patch['fontFamily'].toString().trim().isNotEmpty) {
+      final rawFont = normalizeBubbleFontFamily(patch['fontFamily'].toString());
+      final resolved = await FontLibrary.instance.resolve(rawFont);
+      if (resolved.asset != null && !resolved.missingFont) {
+        resolvedFamily = resolved.asset!.runtimeFamily;
+        resolvedAssetId = resolved.asset!.id;
+        resolvedDisplayName = resolved.asset!.displayName;
+        if (resolved.asset!.record.source != FontSource.builtIn) {
+          pendingFontFamily = resolved.asset!.runtimeFamily;
+          pendingFontBytes = resolved.asset!.bytes;
+        }
+      } else {
+        resolvedFamily = rawFont;
+        resolvedAssetId = null;
+        resolvedDisplayName = patch['fontFamily'].toString().trim();
+      }
+    }
+    return (
+      resolvedFamily: resolvedFamily,
+      resolvedAssetId: resolvedAssetId,
+      resolvedDisplayName: resolvedDisplayName,
+      pendingFontFamily: pendingFontFamily,
+      pendingFontBytes: pendingFontBytes,
+    );
+  }
+
+  BubblePlacement _applyPreparedMcpBubblePatch(
     BubblePlacement base,
     ImagePage page,
-    Map<String, dynamic> patch,
-  ) async {
+    Map<String, dynamic> patch, {
+    required String? resolvedFamily,
+    required String? resolvedAssetId,
+    required String? resolvedDisplayName,
+  }) {
     var next = base;
     if (patch.containsKey('text') || patch.containsKey('speaker')) {
       next = next.copyWith(
@@ -572,16 +701,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         ),
       );
     }
+    final maxW = math.max(1.0, page.originalWidth.toDouble());
+    final minW = math.min(36.0, maxW);
+    final maxH = math.max(1.0, page.originalHeight.toDouble());
+    final minH = math.min(28.0, maxH);
     final nextWidth = patch['width'] is num
-        ? (patch['width'] as num)
-            .toDouble()
-            .clamp(36.0, page.originalWidth.toDouble())
-        : next.width;
+        ? (patch['width'] as num).toDouble().clamp(minW, maxW)
+        : next.width.clamp(minW, maxW);
     final nextHeight = patch['height'] is num
-        ? (patch['height'] as num)
-            .toDouble()
-            .clamp(28.0, page.originalHeight.toDouble())
-        : next.height;
+        ? (patch['height'] as num).toDouble().clamp(minH, maxH)
+        : next.height.clamp(minH, maxH);
     final nextX = patch['x'] is num
         ? _safeClamp(
             (patch['x'] as num).toDouble(),
@@ -611,40 +740,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         (nextCustomStyleId != null && hasCustomIdKey
             ? BubbleShape.custom
             : next.shape);
-
-    if (nextCustomStyleId != null) {
-      await CustomBubbleLibrary.instance.ensureDecodedById(nextCustomStyleId);
-      final combo = CustomBubbleLibrary.instance.styleFor(nextCustomStyleId);
-      if (combo != null &&
-          combo.supportsTail &&
-          combo.resolvedDefaultTailStyle == TailStyle.custom &&
-          combo.defaultCustomTailStyleId != null) {
-        await CustomTailLibrary.instance
-            .ensureDecodedById(combo.defaultCustomTailStyleId);
-      }
-    }
-
-    String? resolvedFamily;
-    String? resolvedAssetId;
-    String? resolvedDisplayName;
-    if (patch['fontFamily'] != null &&
-        patch['fontFamily'].toString().trim().isNotEmpty) {
-      final rawFont = normalizeBubbleFontFamily(patch['fontFamily'].toString());
-      final resolved = await FontLibrary.instance.resolve(rawFont);
-      if (resolved.asset != null && !resolved.missingFont) {
-        resolvedFamily = resolved.asset!.runtimeFamily;
-        resolvedAssetId = resolved.asset!.id;
-        resolvedDisplayName = resolved.asset!.displayName;
-        if (resolved.asset!.record.source != FontSource.builtIn) {
-          _fontBytes[resolved.asset!.runtimeFamily] = resolved.asset!.bytes;
-          _structureDirty = true;
-        }
-      } else {
-        resolvedFamily = rawFont;
-        resolvedAssetId = null;
-        resolvedDisplayName = patch['fontFamily'].toString().trim();
-      }
-    }
 
     final nextMode = _parseMcpTextSizeMode(patch['textSizeMode']);
     double? nextFontSize;
@@ -681,9 +776,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             (nextCustomTailStyleId != null && hasCustomTailIdKey
                 ? TailStyle.custom
                 : null));
-    if (nextCustomTailStyleId != null) {
-      await CustomTailLibrary.instance.ensureDecodedById(nextCustomTailStyleId);
-    }
     final hasTipX = patch.containsKey('tailTipOffsetX');
     final hasTipY = patch.containsKey('tailTipOffsetY');
     final hasBaseAngle = patch.containsKey('tailBaseAngle');
@@ -794,6 +886,23 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   ) async {
     await _settingsReady;
     await _projectReady;
+    if (_loadFailed && tool != 'get_app_state') {
+      throw StateError('当前工程加载失败，已锁定写入以防止覆盖原工程');
+    }
+    _mcpCommitBefore = null;
+    _mcpCommitAfter = null;
+    _recordingMcpMutation = true;
+    try {
+      return await _dispatchWorkspaceMcpCommand(tool, args);
+    } finally {
+      _recordingMcpMutation = false;
+    }
+  }
+
+  Future<Map<String, dynamic>> _dispatchWorkspaceMcpCommand(
+    String tool,
+    Map<String, dynamic> args,
+  ) async {
     switch (tool) {
       case 'get_app_state':
         final page = _page;
@@ -801,6 +910,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           'screen': 'workspace',
           'projectId': _activeProjectId,
           'projectName': _projectName,
+          'loadFailed': _loadFailed,
           'pageCount': _pages.length,
           'selectedPageIndex': _pages.isEmpty ? -1 : _selectedPage,
           'selectedPageId': page?.pageId,
@@ -1182,20 +1292,29 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
       case 'render_page_preview':
         final idx = _resolveMcpPageIndex(args);
-        final page = _pages[idx];
-        final rendered = await renderPageForExport(page, idx);
-        return {
-          'projectId': _activeProjectId,
-          'projectName': _projectName,
-          'pageIndex': idx,
-          'pageId': page.pageId,
-          'fileName': rendered.fileName,
-          'width': page.originalWidth,
-          'height': page.originalHeight,
-          'sizeBytes': rendered.bytes.length,
-          'pngBase64': base64Encode(rendered.bytes),
-          'summary': '已渲染第 ${idx + 1} 页预览图（${page.originalWidth}×${page.originalHeight}）',
-        };
+        final pageSnapshot =
+            DocumentPage.capture(_pages[idx], _documentAssets).toPage();
+        try {
+          if (pageSnapshot.placements.isNotEmpty) {
+            await FontLibrary.instance.ensureFallbackFontsLoaded();
+          }
+          final rendered = await renderPageForExport(pageSnapshot, idx);
+          return {
+            'projectId': _activeProjectId,
+            'projectName': _projectName,
+            'pageIndex': idx,
+            'pageId': pageSnapshot.pageId,
+            'fileName': rendered.fileName,
+            'width': pageSnapshot.originalWidth,
+            'height': pageSnapshot.originalHeight,
+            'sizeBytes': rendered.bytes.length,
+            'pngBase64': base64Encode(rendered.bytes),
+            'summary':
+                '已渲染第 ${idx + 1} 页预览图（${pageSnapshot.originalWidth}×${pageSnapshot.originalHeight}）',
+          };
+        } finally {
+          pageSnapshot.dispose();
+        }
 
       case 'export_bcs_script':
         final version = (args['version'] as num?)?.toInt() == 2 ? 2 : 3;
@@ -1222,29 +1341,27 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         if (blocking.isNotEmpty) {
           throw FormatException('BCS 脚本校验失败：\n${blocking.join('\n')}');
         }
-        final policyErrors = _settings.aiBubblePolicy.validateBubbles(
-          [
-            for (var p = 0; p < parsed.sections.length; p++)
-              for (var b = 0; b < parsed.sections[p].captions.length; b++)
-                (
-                  shape: parsed.sections[p].captions[b].layout?.shape ??
-                      BubbleShape.ellipse,
-                  customStyleId: parsed
-                      .sections[p].captions[b].layout?.customBubbleStyleId,
-                  label: '第 ${p + 1} 页气泡 ${b + 1}',
-                ),
-          ],
-          CustomBubbleLibrary.instance.styles,
-        );
-        if (policyErrors.isNotEmpty) {
-          throw FormatException('违反用户 AI 气泡白名单：\n${policyErrors.join('\n')}');
-        }
+        final existingById = {
+          for (final p in _pages)
+            for (final b in p.placements)
+              if (b.caption.bubbleId.isNotEmpty) b.caption.bubbleId: b,
+        };
         final options = ScriptImportOptions(
           text: args['applyText'] != false,
           style: args['applyStyle'] != false,
           geometry: args['applyGeometry'] != false,
         );
         final baseline = parseCaptionScript(buildBcsScript(_pages));
+        final globalBaselineById = {
+          for (final sec in baseline.sections)
+            for (final cap in sec.captions)
+              if (cap.bubbleId.isNotEmpty) cap.bubbleId: cap,
+        };
+        final globalIncomingIds = {
+          for (final sec in parsed.sections)
+            for (final cap in sec.captions)
+              if (cap.bubbleId.isNotEmpty) cap.bubbleId,
+        };
         final candidates = _captureDocument().toPages();
         final beforeFlat = _pages.expand((p) => p.placements).toList();
         try {
@@ -1266,11 +1383,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   ? baseline.sections[pageIndex].captions
                   : const [],
               options: options,
+              scriptVersion: parsed.version,
+              globalCurrentById: existingById,
+              globalBaselineById: globalBaselineById,
+              globalIncomingIds: globalIncomingIds,
             );
             page
               ..captions = placements.map((b) => b.caption).toList()
               ..placements = placements
               ..approved = false;
+            _syncPlacedImagesForMergedBubbles(page, oldPlacements, placements);
           }
           _ensureBubbleIds(candidates);
           final merged = mergeLinkedStyleChanges(
@@ -1284,6 +1406,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             page.placements = merged.sublist(offset, offset + count);
             page.captions = page.placements.map((b) => b.caption).toList();
             offset += count;
+          }
+          final policyErrors = _validateCandidateAiBubblePolicy(
+            candidates,
+            existingById: existingById,
+            incomingIds: globalIncomingIds,
+            applyStyle: options.style,
+          );
+          if (policyErrors.isNotEmpty) {
+            throw FormatException('违反用户 AI 气泡白名单：\n${policyErrors.join('\n')}');
           }
         } catch (error) {
           _disposePages(candidates);
@@ -1403,7 +1534,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               ? TextStyleLimits.maxFontSize
               : _settings.defaultManualFontSize,
         );
-        final created = await _applyMcpBubblePatch(base, page, args);
+        final prepared = await _prepareMcpBubblePatchResources(args);
+        if (!mounted || pIdx >= _pages.length || !identical(_pages[pIdx], page)) {
+          throw StateError('工作区状态已变更，新增气泡已取消');
+        }
+        final created = _applyPreparedMcpBubblePatch(
+          base,
+          page,
+          args,
+          resolvedFamily: prepared.resolvedFamily,
+          resolvedAssetId: prepared.resolvedAssetId,
+          resolvedDisplayName: prepared.resolvedDisplayName,
+        );
         final policyErrors = _settings.aiBubblePolicy.validateBubbles(
           [
             (
@@ -1421,6 +1563,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         _finishEdit();
         _remember(label: 'AI: 新增气泡');
         setState(() {
+          if (prepared.pendingFontFamily != null &&
+              prepared.pendingFontBytes != null) {
+            _fontBytes[prepared.pendingFontFamily!] =
+                prepared.pendingFontBytes!;
+            if (!_importedFonts.contains(prepared.pendingFontFamily!)) {
+              _importedFonts.add(prepared.pendingFontFamily!);
+            }
+            _structureDirty = true;
+          }
           page.placements.add(created);
           page.captions.add(created.caption);
           page.approved = false;
@@ -1448,8 +1599,34 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       case 'update_bubble':
         final (pIdx, bIdx) = _findMcpBubble(args);
         final page = _pages[pIdx];
-        final updated =
-            await _applyMcpBubblePatch(page.placements[bIdx], page, args);
+        final originalId = page.placements[bIdx].caption.bubbleId;
+        final prepared = await _prepareMcpBubblePatchResources(args);
+        if (!mounted || pIdx >= _pages.length || !identical(_pages[pIdx], page)) {
+          throw StateError('工作区状态已变更，修改气泡已取消');
+        }
+        final liveBIdx =
+            page.placements.indexWhere((b) => b.caption.bubbleId == originalId);
+        if (liveBIdx < 0) {
+          throw StateError('工作区状态已变更，目标气泡已不存在');
+        }
+        // Re-read the live placement right before synchronous commit so manual
+        // edits on unpatched fields made during async font lookup survive (D18).
+        final liveOriginal = page.placements[liveBIdx];
+        var updated = _applyPreparedMcpBubblePatch(
+          liveOriginal,
+          page,
+          args,
+          resolvedFamily: prepared.resolvedFamily,
+          resolvedAssetId: prepared.resolvedAssetId,
+          resolvedDisplayName: prepared.resolvedDisplayName,
+        );
+        if (updated.styleId != null &&
+            liveOriginal.styleId == updated.styleId &&
+            _textStyleKey(liveOriginal) != _textStyleKey(updated)) {
+          // Detach linked styleId if MCP modifies typography individually so
+          // mergeLinkedStyleChanges never rejects subsequent script imports.
+          updated = updated.copyWith(styleId: null);
+        }
         if (args.containsKey('shape') ||
             args.containsKey('customBubbleStyleId')) {
           final policyErrors = _settings.aiBubblePolicy.validateBubbles(
@@ -1470,11 +1647,21 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         _finishEdit();
         _remember(label: 'AI: 修改气泡');
         setState(() {
-          page.placements[bIdx] = updated;
-          page.captions[bIdx] = updated.caption;
+          if (prepared.pendingFontFamily != null &&
+              prepared.pendingFontBytes != null) {
+            _fontBytes[prepared.pendingFontFamily!] =
+                prepared.pendingFontBytes!;
+            if (!_importedFonts.contains(prepared.pendingFontFamily!)) {
+              _importedFonts.add(prepared.pendingFontFamily!);
+            }
+            _structureDirty = true;
+          }
+          page.placements[liveBIdx] = updated;
+          page.captions[liveBIdx] = updated.caption;
+          _syncBoundImagesForBubbleChange(page, liveOriginal, updated);
           page.approved = false;
           _selectedPage = pIdx;
-          _selectedBubble = bIdx;
+          _selectedBubble = liveBIdx;
           _canvasSelection = _CanvasSelection.bubble;
           _selectionVisible = true;
           if (_tailEditMode && !_bubbleHasVisibleTail(updated)) {
@@ -1486,7 +1673,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         return {
           'projectId': _activeProjectId,
           'projectName': _projectName,
-          'bubble': _serializeMcpBubble(updated, pIdx, bIdx, page),
+          'bubble': _serializeMcpBubble(updated, pIdx, liveBIdx, page),
           'summary': '已修改第 ${pIdx + 1} 页气泡 ${updated.caption.bubbleId}',
         };
 
@@ -1498,11 +1685,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             ? (args['bubbleIds'] as List).map((e) => e.toString()).toSet()
             : null;
         final allPages = args['allPages'] == true || targetIds != null;
+        final prepared = await _prepareMcpBubblePatchResources(patch);
+        if (!mounted) throw StateError('工作区已关闭，批量修改已取消');
         final targetPageIndices = allPages
             ? [for (var i = 0; i < _pages.length; i++) i]
             : [_resolveMcpPageIndex(args)];
-        final updates = <({int pIdx, int bIdx, BubblePlacement next})>[];
+        // Compute all updates synchronously against the current live placements
+        // after async resource preparation (fixing D18 & D19).
+        final updates =
+            <({ImagePage page, int bIdx, BubblePlacement previous, BubblePlacement next})>[];
         for (final pIdx in targetPageIndices) {
+          if (pIdx >= _pages.length) continue;
           final page = _pages[pIdx];
           for (var bIdx = 0; bIdx < page.placements.length; bIdx++) {
             final current = page.placements[bIdx];
@@ -1510,8 +1703,25 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 !targetIds.contains(current.caption.bubbleId)) {
               continue;
             }
-            final next = await _applyMcpBubblePatch(current, page, patch);
-            updates.add((pIdx: pIdx, bIdx: bIdx, next: next));
+            var next = _applyPreparedMcpBubblePatch(
+              current,
+              page,
+              patch,
+              resolvedFamily: prepared.resolvedFamily,
+              resolvedAssetId: prepared.resolvedAssetId,
+              resolvedDisplayName: prepared.resolvedDisplayName,
+            );
+            if (next.styleId != null &&
+                current.styleId == next.styleId &&
+                _textStyleKey(current) != _textStyleKey(next)) {
+              next = next.copyWith(styleId: null);
+            }
+            updates.add((
+              page: page,
+              bIdx: bIdx,
+              previous: current,
+              next: next,
+            ));
           }
         }
         if (updates.isEmpty) {
@@ -1541,12 +1751,23 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         }
         _finishEdit();
         _remember(label: 'AI: 批量修改气泡');
+        var actualUpdated = 0;
         setState(() {
+          if (prepared.pendingFontFamily != null &&
+              prepared.pendingFontBytes != null) {
+            _fontBytes[prepared.pendingFontFamily!] =
+                prepared.pendingFontBytes!;
+            if (!_importedFonts.contains(prepared.pendingFontFamily!)) {
+              _importedFonts.add(prepared.pendingFontFamily!);
+            }
+            _structureDirty = true;
+          }
           for (final item in updates) {
-            final page = _pages[item.pIdx];
-            page.placements[item.bIdx] = item.next;
-            page.captions[item.bIdx] = item.next.caption;
-            page.approved = false;
+            item.page.placements[item.bIdx] = item.next;
+            item.page.captions[item.bIdx] = item.next.caption;
+            _syncBoundImagesForBubbleChange(item.page, item.previous, item.next);
+            item.page.approved = false;
+            actualUpdated++;
           }
           if (_tailEditMode && !_bubbleHasVisibleTail(_bubble)) {
             _tailEditMode = false;
@@ -1556,8 +1777,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         return {
           'projectId': _activeProjectId,
           'projectName': _projectName,
-          'updatedCount': updates.length,
-          'summary': '已批量修改 ${updates.length} 个气泡属性',
+          'updatedCount': actualUpdated,
+          'summary': '已批量修改 $actualUpdated 个气泡属性',
         };
 
       case 'delete_bubble':
@@ -1613,6 +1834,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           x: _safeClamp(source.x + dx, 0, page.originalWidth - source.width),
           y: _safeClamp(source.y + dy, 0, page.originalHeight - source.height),
         );
+        final dupPolicyErrors = _settings.aiBubblePolicy.validateBubbles(
+          [
+            (
+              shape: copy.shape,
+              customStyleId: copy.customBubbleStyleId,
+              label: '复制气泡 ${source.caption.bubbleId}',
+            ),
+          ],
+          CustomBubbleLibrary.instance.styles,
+        );
+        if (dupPolicyErrors.isNotEmpty) {
+          throw StateError(dupPolicyErrors.first);
+        }
         final pageChanged = _selectedPage != pIdx;
         _finishEdit();
         _remember(label: 'AI: 复制气泡');
@@ -1744,13 +1978,28 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       case 'add_sticker_from_file':
         final pIdx = _resolveMcpPageIndex(args);
         final page = _pages[pIdx];
+        final rawBubbleId = args['bubbleId']?.toString().trim();
+        if (rawBubbleId != null &&
+            rawBubbleId.isNotEmpty &&
+            !page.placements.any((b) => b.caption.bubbleId == rawBubbleId)) {
+          throw ArgumentError('目标页中未找到气泡 ID：$rawBubbleId');
+        }
         final file = args['file'];
         if (file is! Map) throw ArgumentError('缺少贴图图片文件载荷');
         final bytes = base64Decode(file['base64']?.toString() ?? '');
         final decodedImg = await decodeOriginalImage(bytes);
-        if (!mounted || pIdx < 0 || pIdx >= _pages.length) {
+        if (!mounted ||
+            pIdx < 0 ||
+            pIdx >= _pages.length ||
+            !identical(_pages[pIdx], page)) {
           decodedImg.dispose();
           throw StateError('工作区状态已变更，添加贴图已取消');
+        }
+        if (rawBubbleId != null &&
+            rawBubbleId.isNotEmpty &&
+            !page.placements.any((b) => b.caption.bubbleId == rawBubbleId)) {
+          decodedImg.dispose();
+          throw StateError('目标气泡已被删除，添加贴图已取消');
         }
         final ratio = decodedImg.width / math.max(1, decodedImg.height);
         final rawW = (args['width'] as num?)?.toDouble() ??
@@ -1766,7 +2015,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             (page.originalWidth - w) / 2;
         final y = (args['y'] as num?)?.toDouble() ??
             (page.originalHeight - h) / 2;
-        final rawBubbleId = args['bubbleId']?.toString().trim();
         final sticker = PlacedImage(
           id: newPlacedImageId(),
           name: file['name']?.toString() ?? '贴图',
@@ -1915,55 +2163,169 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
       case 'export_rendered_pages':
         if (_pages.isEmpty) throw StateError('当前工程没有可导出的图片页');
-        _finishEdit();
-        final numbered = args['numbered'] != false;
-        final overwrite = args['overwrite'] != false;
-        final outputDir = args['outputDir']?.toString().trim() ?? '';
-        final streamDirectToDisk = outputDir.isNotEmpty &&
-            !isBrowserDownloadExport(outputDir);
-        final indices = args['pageIndices'] is List
-            ? (args['pageIndices'] as List)
-                .map((e) => (e as num).toInt())
-                .where((i) => i >= 0 && i < _pages.length)
-                .toList()
-            : [for (var i = 0; i < _pages.length; i++) i];
-        if (indices.isEmpty) throw ArgumentError('没有有效的导出页面索引');
-        final renderedFiles = <Map<String, Object?>>[];
-        for (final i in indices) {
-          if (!mounted) break;
-          final rendered =
-              await renderPageForExport(_pages[i], i, numbered: numbered);
-          if (streamDirectToDisk) {
-            await writeExportImage(
-              outputDir,
-              rendered.fileName,
-              rendered.bytes,
-              overwrite: overwrite,
-            );
-            renderedFiles.add({
-              'pageIndex': i,
-              'pageId': _pages[i].pageId,
-              'fileName': rendered.fileName,
-              'sizeBytes': rendered.bytes.length,
-              'alreadyWritten': true,
-            });
-          } else {
-            renderedFiles.add({
-              'pageIndex': i,
-              'pageId': _pages[i].pageId,
-              'fileName': rendered.fileName,
-              'pngBase64': base64Encode(rendered.bytes),
-            });
-          }
-          await Future<void>.delayed(Duration.zero);
+        final leaseId = _tryAcquireExportLease();
+        if (leaseId == null) {
+          throw StateError('已有导出任务正在进行，请稍后再试');
         }
-        return {
-          'projectId': _activeProjectId,
-          'projectName': _projectName,
-          'alreadyWritten': streamDirectToDisk,
-          'renderedFiles': renderedFiles,
-          'summary': '已渲染导出 ${renderedFiles.length} 张高清 PNG 成图',
-        };
+        List<ImagePage>? snapshotPages;
+        try {
+          _finishEdit();
+          final hasNumberedArg = args.containsKey('numbered');
+          final numbered = hasNumberedArg
+              ? args['numbered'] != false
+              : _settings.numberedExportNames;
+          final overwrite = args['overwrite'] != false;
+          final outputDir = args['outputDir']?.toString().trim() ?? '';
+          final streamDirectToDisk =
+              outputDir.isNotEmpty && !isBrowserDownloadExport(outputDir);
+          final rawIndices = args['pageIndices'];
+          final indices = <int>[];
+          if (rawIndices is List) {
+            final seen = <int>{};
+            for (final entry in rawIndices) {
+              if (entry is! num || entry % 1 != 0) {
+                throw ArgumentError('pageIndices 必须为整数数组');
+              }
+              final i = entry.toInt();
+              if (i < 0 || i >= _pages.length) {
+                throw RangeError.range(i, 0, _pages.length - 1, 'pageIndices');
+              }
+              if (seen.add(i)) indices.add(i);
+            }
+          } else {
+            for (var i = 0; i < _pages.length; i++) {
+              indices.add(i);
+            }
+          }
+          if (indices.isEmpty) throw ArgumentError('没有有效的导出页面索引');
+
+          // Validate startNumber strictly instead of silently clamping out-of-range values.
+          var startNumber = 1;
+          if (args.containsKey('startNumber') && args['startNumber'] != null) {
+            final rawStart = args['startNumber'];
+            if (rawStart is! num ||
+                !rawStart.isFinite ||
+                rawStart % 1 != 0 ||
+                rawStart < 0 ||
+                rawStart > maxExportStartNumber) {
+              throw ArgumentError(
+                'startNumber 必须是 0 到 $maxExportStartNumber 之间的整数',
+              );
+            }
+            startNumber = rawStart.toInt();
+          }
+
+          snapshotPages = (_document ?? _captureDocument()).toPages();
+          final namingTemplate = args['namingTemplate']?.toString().trim() ?? '';
+          final presetIdArg = args['presetId']?.toString().trim() ?? '';
+          ExportNamingRule? effectiveNamingRule;
+          if (namingTemplate.isNotEmpty) {
+            effectiveNamingRule = ExportNamingRule(
+              template: namingTemplate,
+              startNumber: startNumber,
+              reverseOrder: args['reverseOrder'] == true,
+            );
+          } else if (presetIdArg.isNotEmpty) {
+            final allPresets = _settings.exportNaming.allPresets;
+            ExportNamingPreset? preset =
+                allPresets.where((p) => p.id == presetIdArg).firstOrNull;
+            if (preset == null) {
+              final byName = allPresets
+                  .where(
+                      (p) => p.name.toLowerCase() == presetIdArg.toLowerCase())
+                  .toList(growable: false);
+              if (byName.length > 1) {
+                throw ArgumentError(
+                  '存在多个同名导出命名预设「$presetIdArg」，请改用预设 ID 指定',
+                );
+              }
+              preset = byName.firstOrNull;
+            }
+            if (preset == null) {
+              throw ArgumentError('未找到导出命名预设：$presetIdArg');
+            }
+            effectiveNamingRule = preset.rule;
+          } else if (!hasNumberedArg && _settings.exportNaming.isCustomized) {
+            effectiveNamingRule = _settings.exportNaming.effectiveRule(
+              fallbackNumbered: _settings.numberedExportNames,
+            );
+          }
+          final resolvedNamesByIndex = <int, String>{};
+          if (effectiveNamingRule != null) {
+            final plan = buildExportNamePlan(
+              pages: snapshotPages,
+              selectedIndexes: indices.toSet(),
+              rule: effectiveNamingRule,
+              projectName: _projectName,
+            );
+            if (plan.hasBlockingIssues) {
+              throw FormatException(
+                plan.ruleError ?? '导出命名规则存在重名冲突或非法文件名，请调整模板或预设。',
+              );
+            }
+            resolvedNamesByIndex.addAll(plan.selectedFileNameMap());
+          } else {
+            final seenLower = <String>{};
+            for (final i in indices) {
+              final name =
+                  exportImageName(snapshotPages[i], i, numbered: numbered);
+              if (!seenLower.add(name.toLowerCase())) {
+                throw FormatException('导出文件名冲突：$name');
+              }
+              resolvedNamesByIndex[i] = name;
+            }
+          }
+
+          if (mounted) setState(() => _exporting = true);
+          final renderedFiles = <Map<String, Object?>>[];
+          if (indices.any((i) => snapshotPages![i].placements.isNotEmpty)) {
+            await FontLibrary.instance.ensureFallbackFontsLoaded();
+          }
+          for (final i in indices) {
+            if (!mounted) break;
+            final snapPage = snapshotPages[i];
+            final rendered = await renderPageForExport(
+              snapPage,
+              i,
+              numbered: numbered,
+              fileNameOverride: resolvedNamesByIndex[i],
+            );
+            if (streamDirectToDisk) {
+              await writeExportImage(
+                outputDir,
+                rendered.fileName,
+                rendered.bytes,
+                overwrite: overwrite,
+              );
+              renderedFiles.add({
+                'pageIndex': i,
+                'pageId': snapPage.pageId,
+                'fileName': rendered.fileName,
+                'sizeBytes': rendered.bytes.length,
+                'alreadyWritten': true,
+              });
+            } else {
+              renderedFiles.add({
+                'pageIndex': i,
+                'pageId': snapPage.pageId,
+                'fileName': rendered.fileName,
+                'pngBase64': base64Encode(rendered.bytes),
+              });
+            }
+            await Future<void>.delayed(Duration.zero);
+          }
+          return {
+            'projectId': _activeProjectId,
+            'projectName': _projectName,
+            'alreadyWritten': streamDirectToDisk,
+            'exportedCount': renderedFiles.length,
+            'renderedFiles': renderedFiles,
+            'summary': '已渲染导出 ${renderedFiles.length} 张高清 PNG 成图',
+          };
+        } finally {
+          if (snapshotPages != null) _disposePages(snapshotPages);
+          _releaseExportLease(leaseId);
+        }
 
       default:
         throw UnsupportedError('工作区暂不支持 MCP 工具：$tool');
@@ -2011,9 +2373,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   Future<void> _showSettings() async {
     await _settingsReady;
     if (!mounted) return;
-    final result = await showAppSettingsDialog(context, _settings,
-        canApplyTextSizeModeToCurrentProject:
-            _pages.any((page) => page.placements.isNotEmpty));
+    final result = await showAppSettingsDialog(
+      context,
+      _settings,
+      canApplyTextSizeModeToCurrentProject:
+          _pages.any((page) => page.placements.isNotEmpty),
+      onAiBubblePolicySaved: (policy) {
+        if (!mounted) return;
+        setState(() => _settings = _settings.copyWith(aiBubblePolicy: policy));
+      },
+    );
     if (result == null || !mounted) return;
     setState(() => _settings = result.settings);
     if (result.applyTextSizeModeToCurrentProject) {
@@ -2118,6 +2487,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                         sampleText: bubble?.caption.text ?? '漫画对白：你好，世界！',
                         selectedFamily: bubble?.fontFamily,
                         selectedAssetId: bubble?.fontAssetId,
+                        projectFontFamilies: _fontBytes.keys.toSet(),
                         onSelected: (asset) =>
                             Navigator.pop(dialogContext, asset))),
                 actions: [
@@ -2148,32 +2518,100 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   Future<void> _pickFontColor(BubblePlacement bubble) async {
     var selected = Color(bubble.fontColorValue);
-    final accepted = await showDialog<bool>(
+    String? hexError;
+    final hexController = TextEditingController(
+      text: _colorHex(bubble.fontColorValue).replaceFirst('#', ''),
+    );
+    final route = DialogRoute<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: LText('选择任意字体颜色'),
-        content: SingleChildScrollView(
-          child: ColorPicker(
-            pickerColor: selected,
-            onColorChanged: (color) => selected = color,
-            enableAlpha: false,
-            displayThumbColor: true,
-            hexInputBar: true,
-            paletteType: PaletteType.hsvWithHue,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (c, setDialogState) => AlertDialog(
+          title: LText('选择任意字体颜色'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ColorPicker(
+                  pickerColor: selected,
+                  onColorChanged: (color) {
+                    setDialogState(() {
+                      selected = color;
+                      hexError = null;
+                      final nextHex = color
+                          .toARGB32()
+                          .toRadixString(16)
+                          .padLeft(8, '0')
+                          .substring(2)
+                          .toUpperCase();
+                      if (hexController.text.toUpperCase() != nextHex) {
+                        hexController.value = TextEditingValue(
+                          text: nextHex,
+                          selection:
+                              TextSelection.collapsed(offset: nextHex.length),
+                        );
+                      }
+                    });
+                  },
+                  enableAlpha: false,
+                  displayThumbColor: true,
+                  hexInputBar: false,
+                  portraitOnly: true,
+                  paletteType: PaletteType.hsvWithHue,
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: hexController,
+                  contextMenuBuilder: buildAppTextContextMenu,
+                  maxLength: 7,
+                  decoration: InputDecoration(
+                    isDense: true,
+                    counterText: '',
+                    prefixText: '#',
+                    labelText: tr('HEX 色号'),
+                    hintText: '141518',
+                    errorText: hexError,
+                  ),
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontFamilyFallback: appUiFontFamilyFallback,
+                  ),
+                  onChanged: (raw) {
+                    final trimmed = raw.trim();
+                    final match =
+                        RegExp(r'^#?([0-9a-fA-F]{6})$').firstMatch(trimmed);
+                    setDialogState(() {
+                      if (match != null) {
+                        hexError = null;
+                        selected = Color(
+                          int.parse('FF${match.group(1)!}', radix: 16),
+                        );
+                      } else {
+                        hexError = tr('请输入 6 位十六进制色号（如 141518）');
+                      }
+                    });
+                  },
+                ),
+              ],
+            ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: LText('取消'),
+            ),
+            FilledButton(
+              onPressed:
+                  hexError != null ? null : () => Navigator.pop(dialogContext, true),
+              child: LText('应用颜色'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: LText('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: LText('应用颜色'),
-          ),
-        ],
       ),
     );
+    unawaited(route.completed.whenComplete(hexController.dispose));
+    final accepted =
+        await Navigator.of(context, rootNavigator: true).push<bool>(route);
     if (accepted == true && mounted) {
       final current = _bubble;
       if (current == null ||
@@ -2181,7 +2619,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         return;
       }
       _replaceBubble(
-        current.copyWith(fontColorValue: selected.value),
+        current.copyWith(fontColorValue: selected.toARGB32()),
         remember: true,
       );
     }
@@ -2195,8 +2633,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _mcpHistoryDelegate,
       clearProjectId: _activeProjectId,
     );
-    McpBridgeController.instance
-        .unregisterWorkspaceLifecycle(_closeWorkspaceSilentlyForMcp);
+    McpBridgeController.instance.unregisterWorkspaceLifecycle(
+      _closeWorkspaceSilentlyForMcp,
+      flushBeforeSwitch: _flushBeforeMcpProjectSwitch,
+    );
     McpBridgeController.instance
         .unregisterPolicyChangedListener(_reloadPolicyFromSettings);
     CustomBubbleLibrary.instance.revision
@@ -2207,15 +2647,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     WidgetsBinding.instance.removeObserver(this);
     _autoSaveTimer?.cancel();
     _textCommitTimer?.cancel();
-    if (!_suppressSaveOnDispose &&
+    if (!_loadFailed &&
+        !_suppressSaveOnDispose &&
         (_dirty || _dragMutated) &&
         (_pages.isNotEmpty || _hadPersistedPages)) {
       if (_dragMutated) {
+        final touchedAll = _dragTouchedAllPages;
         _dragMutated = false;
-        final script = _synchronizeTextObjects(pageIndex: _selectedPage);
+        _dragTouchedAllPages = false;
+        final dirtyPage = touchedAll ? null : _selectedPage;
+        final script = _synchronizeTextObjects(pageIndex: dirtyPage);
         _editRevision++;
         _document = _captureDocument(
-          dirtyPageIndex: _selectedPage,
+          dirtyPageIndex: dirtyPage,
           prebuiltScript: script,
         );
         _dirty = true;
@@ -2234,6 +2678,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     CustomBubbleLibrary.instance.clearEmbeddedStyles();
     CustomTailLibrary.instance.clearEmbedded();
     _canvasRevision.dispose();
+    _staticSliceRevision.dispose();
     _textLayoutRevision.dispose();
     _inspectorUiRevision.dispose();
     _saveStatusRevision.dispose();
@@ -2477,14 +2922,27 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   bool _restoringDocument = false;
   void _markDirty({int? dirtyPageIndex}) {
     final before = _pendingBefore ?? _document ?? _captureDocument();
+    final beforeAiStates = McpBridgeController.instance
+        .captureWorkspaceCheckpointStates(_activeProjectId);
     final script = _synchronizeTextObjects(pageIndex: dirtyPageIndex);
     _editRevision++;
     final after = _captureDocument(
       dirtyPageIndex: dirtyPageIndex,
       prebuiltScript: script,
     );
+    if (_recordingMcpMutation) {
+      _mcpCommitBefore ??= before;
+      _mcpCommitAfter = after;
+    }
     if (!_restoringDocument) {
-      _history.record(before, after, _commandLabel, group: _commandGroup);
+      _history.record(
+        before,
+        after,
+        _commandLabel,
+        group: _commandGroup,
+        beforeAiCheckpointStates: beforeAiStates,
+        afterAiCheckpointStates: Map<String, bool>.of(beforeAiStates),
+      );
     }
     _pendingBefore = null;
     _document = after;
@@ -2526,6 +2984,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
 
     collectDoc(_document);
+    collectDoc(_activeExportSnapshot);
     collectDoc(_pendingBefore);
     collectDoc(_lastSavedCheckpoint);
     collectDoc(_previousSavedCheckpoint);
@@ -2548,8 +3007,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     _textCommitTimer?.cancel();
     _textCommitTimer = null;
     if (_dragMutated) {
+      final touchedAll = _dragTouchedAllPages;
       _dragMutated = false;
-      _markDirty(dirtyPageIndex: _selectedPage);
+      _dragTouchedAllPages = false;
+      _markDirty(dirtyPageIndex: touchedAll ? null : _selectedPage);
+      _inspectorUiRevision.value++;
     }
     _history.finishGroup();
     _commandGroup = null;
@@ -2591,7 +3053,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   void _scheduleAutoSave([Duration delay = _autoSaveDelay]) {
     _autoSaveTimer?.cancel();
-    if ((_pages.isEmpty && !_hadPersistedPages) ||
+    if (_loadFailed ||
+        (_pages.isEmpty && !_hadPersistedPages) ||
         _processing ||
         _isDemoProject) {
       return;
@@ -2604,20 +3067,25 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   Future<void> _flushAutoSave() async {
     _autoSaveTimer?.cancel();
+    if (_loadFailed) return;
     if (_dragMutated) _finishEdit();
     if (_dirty) await _runAutoSave();
   }
 
   Future<void> _runAutoSave() async {
+    if (_loadFailed) return;
     if (_dragMutated) {
       _finishEdit();
     }
     if (!mounted ||
+        _loadFailed ||
         (_pages.isEmpty && !_hadPersistedPages) ||
         !_dirty ||
         _saving ||
         _autoSaving) {
-      if (_dirty && (_saving || _autoSaving)) _scheduleAutoSave();
+      if (!_loadFailed && _dirty && (_saving || _autoSaving)) {
+        _scheduleAutoSave();
+      }
       return;
     }
     _autoSaving = true;
@@ -2682,6 +3150,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _loadStoredProject() async {
+    var loadSucceeded = false;
+    Object? loadFailure;
     try {
       await _settingsReady;
       if (!mounted) return;
@@ -2691,6 +3161,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       final legacyBytes =
           manifest == null ? await loadLocalProject(_activeProjectId) : null;
       if (manifest == null && legacyBytes == null) {
+        loadSucceeded = true;
         if (mounted) setState(() => _processing = false);
         return;
       }
@@ -2710,11 +3181,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         final thumbnail = (needsMigration && project.pages.isNotEmpty)
             ? await encodeThumbnailBase64(project.pages.first.image)
             : null;
-        final edits = await loadLocalProjectEdits(_activeProjectId);
         String? editedScript;
         var recoveredLegacyPages = 0;
-        if (edits != null) {
-          try {
+        var editsFallbackUsed = false;
+        try {
+          final edits = await loadLocalProjectEdits(_activeProjectId);
+          if (edits != null) {
             final result = await applyProjectEdits(
               edits,
               project.pages,
@@ -2728,9 +3200,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             editedScript = result.recoveredLegacyData
                 ? buildBcsScript(project.pages)
                 : result.script;
-          } catch (_) {
-            // The full project remains usable even if an optional edit layer fails.
           }
+        } catch (editError) {
+          // The full project remains usable even if the optional edit layer
+          // cannot be read or decoded.
+          editsFallbackUsed = true;
+          debugPrint('Optional edit layer ignored on open: $editError');
         }
         _restoredFontRefs
           ..clear()
@@ -2759,6 +3234,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           }
         }
         decodedProject = null;
+        loadSucceeded = true;
         setState(() {
           _pages
             ..clear()
@@ -2778,6 +3254,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           _canvasSelection = _CanvasSelection.none;
           _tailEditMode = false;
           _processing = false;
+          _loadFailed = false;
           _dirty = needsMigration || recoveredLegacyPages > 0;
           _hadPersistedPages = true;
           _editRevision = loadedRevision;
@@ -2786,12 +3263,29 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         _document = _captureDocument(prebuiltScript: _script.text);
         _recordSavedCheckpoint(resetHistory: true);
         unawaited(_loadSelectedPageSource());
-        if (needsMigration) await _persistLocalProject(forceFull: true);
+        if (needsMigration) {
+          try {
+            await _persistLocalProject(forceFull: true);
+          } catch (migrationError) {
+            // Decoding succeeded; do NOT lock the workspace as `_loadFailed`.
+            // Keep dirty/structural flags so auto-save retries safely (D20).
+            debugPrint('Initial project migration save failed: $migrationError');
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                _quickFeedback('工程已打开，但升级保存暂未完成，稍后将自动重试。'),
+              );
+            }
+          }
+        }
         if (mounted && recoveredLegacyPages > 0) {
           ScaffoldMessenger.of(context).showSnackBar(
             _quickFeedback(
               '已从项目主数据恢复 $recoveredLegacyPages 页气泡；请点击保存确认恢复结果。',
             ),
+          );
+        } else if (mounted && editsFallbackUsed) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            _quickFeedback('编辑层读取异常，已自动回退到完整的项目主数据。'),
           );
         }
       } catch (_) {
@@ -2801,16 +3295,29 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         rethrow;
       }
     } catch (error) {
+      loadFailure = error;
       if (!mounted) return;
-      setState(() => _processing = false);
+      setState(() {
+        _processing = false;
+        _loadFailed = true;
+      });
       showDialog<void>(
         context: context,
-        builder: (context) => AlertDialog(
+        builder: (dialogContext) => AlertDialog(
           title: LText('项目无法打开'),
-          content: LText('本地项目数据可能已经损坏：$error'),
+          content: LText(
+            '本地项目数据可能已经损坏：$error\n\n为防止覆盖原工程，当前工作区已锁定保存与导入，请返回项目中心或恢复历史备份。',
+          ),
           actions: [
+            TextButton(
+              onPressed: () {
+                Navigator.pop(dialogContext);
+                widget.onExitToProjects();
+              },
+              child: LText('返回项目中心'),
+            ),
             FilledButton(
-              onPressed: () => Navigator.pop(context),
+              onPressed: () => Navigator.pop(dialogContext),
               child: LText('知道了'),
             ),
           ],
@@ -2818,7 +3325,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       );
     } finally {
       if (mounted) {
-        McpBridgeController.instance.notifyWorkspaceReady(_activeProjectId);
+        if (loadSucceeded) {
+          McpBridgeController.instance.notifyWorkspaceReady(_activeProjectId);
+        } else if (loadFailure != null) {
+          McpBridgeController.instance
+              .notifyWorkspaceLoadFailed(_activeProjectId, loadFailure);
+        }
       }
     }
   }
@@ -2832,6 +3344,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     bool recordHistory = false,
     bool allowEmpty = false,
   }) async {
+    if (_loadFailed) {
+      throw StateError('工程加载失败，已禁止覆盖保存原工程');
+    }
     if (_dragMutated) {
       _finishEdit();
     }
@@ -2848,6 +3363,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         structural ||
         _lastHistorySnapshotAt == null ||
         now.difference(_lastHistorySnapshotAt!) >= const Duration(seconds: 30);
+    final forceQueue = recordHistory || includeManifest || writeThumb || structural;
+    // Snapshot embedded custom bubbles/tails synchronously BEFORE enqueuing
+    // async persistence so dispose() clearing global embedded libraries can
+    // never drop embedded assets from a pending save (D02).
+    final customStyleSnapshot = snapshotReferencedCustomStyles(snapshot);
     // Capture before awaiting: one write transaction cannot mix two revisions.
     try {
       await _saveQueue.enqueue(revision, () async {
@@ -2900,6 +3420,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   snapshot,
                   revision: revision,
                   fontAssetReferences: {..._restoredFontRefs, ...fontRefs},
+                  embeddedBubbleStylesOverride: customStyleSnapshot.bubbles,
+                  embeddedTailStylesOverride: customStyleSnapshot.tails,
                 ),
                 thumbnailBase64: thumbnail,
                 revision: revision,
@@ -2916,8 +3438,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               await saveLocalProject(
                 projectId,
                 projectName,
-                encodeProject(pages, snapshot.script,
-                    fonts: snapshot.fonts, revision: snapshot.revision),
+                encodeProject(
+                  pages,
+                  snapshot.script,
+                  fonts: snapshot.fonts,
+                  revision: snapshot.revision,
+                  embeddedBubbleStylesOverride: customStyleSnapshot.bubbles,
+                  embeddedTailStylesOverride: customStyleSnapshot.tails,
+                ),
                 thumbnailBase64: thumbnail,
                 revision: revision,
               );
@@ -2932,17 +3460,20 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             thumbnailBase64: null,
             preValidated: true,
           );
-          if (writeThumb) _thumbnailDirty = false;
+          if (writeThumb && identical(_projectThumbnailBase64, thumbnail)) {
+            _thumbnailDirty = false;
+          }
         } finally {
           if (mounted) {
             _saving = false;
             _saveStatusRevision.value++;
           }
         }
-      });
+      }, force: forceQueue);
       if (mounted && revision == _editRevision) {
         _dirty = false;
         _autoSaveFailed = false;
+        _saveError = null;
         if (structural) {
           _structureDirty = false;
           _pruneDocumentAssets();
@@ -2950,17 +3481,29 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         _saveStatusRevision.value++;
         _recordSavedCheckpoint();
       }
-    } catch (_) {
+    } catch (error) {
       if (mounted) {
+        _saveError = error.toString();
         _dirty = true;
         _autoSaveFailed = true;
         _saveStatusRevision.value++;
+        if (!_autoSaving && !_loadFailed && !_isDemoProject) {
+          _scheduleAutoSave(_autoSaveRetryDelay);
+        }
       }
       rethrow;
     }
   }
 
   Future<void> _returnToProjects() async {
+    if (_loadFailed) {
+      _autoSaveTimer?.cancel();
+      if (mounted) {
+        ScaffoldMessenger.of(context).clearSnackBars();
+        widget.onExitToProjects();
+      }
+      return;
+    }
     try {
       _finishEdit();
       _autoSaveTimer?.cancel();
@@ -2971,7 +3514,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         );
       }
       await _saveQueue.flush();
-      if (mounted) widget.onExitToProjects();
+      if (mounted) {
+        ScaffoldMessenger.of(context).clearSnackBars();
+        widget.onExitToProjects();
+      }
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -3060,6 +3606,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _pickImages({bool replaceProject = false}) async {
+    if (_loadFailed || _processing || _exporting) return;
     final replace = replaceProject || _isDemoProject || _pages.isEmpty;
     if (replaceProject && _dirty && _pages.isNotEmpty && !_isDemoProject) {
       final discard = await showDialog<bool>(
@@ -3079,10 +3626,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ],
         ),
       );
-      if (discard != true) return;
+      if (discard != true || !mounted) return;
     }
     final pickedFiles = await pickImageFiles();
-    if (pickedFiles == null) return;
+    if (pickedFiles == null || !mounted) return;
     setState(() => _processing = true);
     final decoded = await _decodePickedImages(
       pickedFiles,
@@ -3109,7 +3656,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final List<ImagePage>? orderedPages =
         pages.length == 1 ? pages : await _confirmImageOrder(pages);
     if (orderedPages == null || !mounted) {
-      _disposePages(pages);
+      if (orderedPages != null) _disposePages(pages);
       return;
     }
     final existingCount = replace ? 0 : _pages.length;
@@ -3133,6 +3680,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _selectedImage = 0;
       _canvasSelection = _CanvasSelection.none;
       _selectionVisible = false;
+      _tailEditMode = false;
       _processing = false;
       _hadPersistedPages = true;
       _structureDirty = true;
@@ -3144,7 +3692,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     if (replace || prevFirstId == null || _pages.first.pageId != prevFirstId) {
       await _refreshProjectThumbnail();
     }
-    await _persistLocalProject(includeManifest: true, recordHistory: true);
+    try {
+      await _persistLocalProject(includeManifest: true, recordHistory: true);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('图片已添加，但自动保存失败：$error')),
+        );
+      }
+      return;
+    }
     if (mounted) {
       final messages = <String>[
         '${replace ? '已导入' : '已添加'} ${pages.length} 张图片，项目共 ${_pages.length} 张。',
@@ -3158,10 +3715,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _insertImagesAt(int insertIndex) async {
-    if (_processing || _exporting) return;
+    if (_loadFailed || _processing || _exporting) return;
     final targetIndex = insertIndex.clamp(0, _pages.length);
     final pickedFiles = await pickImageFiles(allowMultiple: true);
-    if (pickedFiles == null || pickedFiles.isEmpty) return;
+    if (pickedFiles == null || pickedFiles.isEmpty || !mounted) return;
     setState(() => _processing = true);
     final decoded = await _decodePickedImages(pickedFiles);
     final pages = decoded.pages;
@@ -3188,7 +3745,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             confirmLabel: '确认插入',
           );
     if (orderedPages == null || !mounted) {
-      _disposePages(pages);
+      if (orderedPages != null) _disposePages(pages);
       return;
     }
     final safeInsertAt = targetIndex.clamp(0, _pages.length);
@@ -3212,6 +3769,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _selectedImage = 0;
       _canvasSelection = _CanvasSelection.none;
       _selectionVisible = false;
+      _tailEditMode = false;
       _hadPersistedPages = true;
       _isDemoProject = false;
       _structureDirty = true;
@@ -3221,7 +3779,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     if (safeInsertAt == 0 || _projectThumbnailBase64 == null) {
       await _refreshProjectThumbnail();
     }
-    await _persistLocalProject(includeManifest: true, recordHistory: true);
+    try {
+      await _persistLocalProject(includeManifest: true, recordHistory: true);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('图片已插入，但自动保存失败：$error')),
+        );
+      }
+      return;
+    }
     if (mounted) {
       final startPos = safeInsertAt + 1;
       final endPos = safeInsertAt + orderedPages.length;
@@ -3243,11 +3810,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _replacePageImage(int index) async {
-    if (_processing || _exporting || index < 0 || index >= _pages.length) {
+    if (_loadFailed ||
+        _processing ||
+        _exporting ||
+        index < 0 ||
+        index >= _pages.length) {
       return;
     }
     final pickedFiles = await pickImageFiles(allowMultiple: false);
-    if (pickedFiles == null || pickedFiles.isEmpty) return;
+    if (pickedFiles == null || pickedFiles.isEmpty || !mounted) return;
     setState(() => _processing = true);
     final decoded = await _decodePickedImages(
       [pickedFiles.first],
@@ -3353,6 +3924,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _selectedImage = 0;
       _canvasSelection = _CanvasSelection.none;
       _selectionVisible = false;
+      _tailEditMode = false;
       _hadPersistedPages = true;
       _isDemoProject = false;
       _structureDirty = true;
@@ -3363,7 +3935,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     if (liveIndex == 0) {
       await _refreshProjectThumbnail();
     }
-    await _persistLocalProject(includeManifest: true, recordHistory: true);
+    try {
+      await _persistLocalProject(includeManifest: true, recordHistory: true);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('图片已替换，但自动保存失败：$error')),
+        );
+      }
+      return;
+    }
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -3378,7 +3959,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _deletePageAt(int index) async {
-    if (_processing || _exporting || index < 0 || index >= _pages.length) {
+    if (_loadFailed ||
+        _processing ||
+        _exporting ||
+        index < 0 ||
+        index >= _pages.length) {
       return;
     }
     final target = _pages[index];
@@ -3442,11 +4027,20 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     if (liveIndex == 0 || _pages.isEmpty) {
       await _refreshProjectThumbnail();
     }
-    await _persistLocalProject(
-      includeManifest: true,
-      recordHistory: true,
-      allowEmpty: _hadPersistedPages,
-    );
+    try {
+      await _persistLocalProject(
+        includeManifest: true,
+        recordHistory: true,
+        allowEmpty: _hadPersistedPages,
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('图片已删除，但自动保存失败：$error')),
+        );
+      }
+      return;
+    }
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -3545,7 +4139,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     String confirmLabel = '确认此顺序',
   }) async {
     final ordered = [...source];
-    return showDialog<List<ImagePage>>(
+    // Use an explicit DialogRoute so cancelled pages are only disposed AFTER
+    // the dialog's exit animation completes (preventing RawImage paint crash).
+    final route = DialogRoute<List<ImagePage>>(
       context: context,
       barrierDismissible: false,
       builder: (context) => StatefulBuilder(
@@ -3604,6 +4200,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         ),
       ),
     );
+    unawaited(route.completed.then((result) {
+      if (result == null) {
+        _disposePages(source);
+      }
+    }));
+    return Navigator.of(context, rootNavigator: true)
+        .push<List<ImagePage>>(route);
   }
 
   Future<void> _resolveDocumentFonts() async {
@@ -3627,27 +4230,135 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
   }
 
-  bool _autoArrange(
-      {ScriptImportOptions options = const ScriptImportOptions(),
-      String? baselineSource}) {
-    final parsed = parseCaptionScript(_script.text);
-    final blocking = [
-      ...validateScriptForPages(parsed, _pages),
-      ..._settings.aiBubblePolicy.validateBubbles(
-        [
-          for (var p = 0; p < parsed.sections.length; p++)
-            for (var b = 0; b < parsed.sections[p].captions.length; b++)
-              (
-                shape: parsed.sections[p].captions[b].layout?.shape ??
-                    BubbleShape.ellipse,
-                customStyleId:
-                    parsed.sections[p].captions[b].layout?.customBubbleStyleId,
-                label: '第 ${p + 1} 页气泡 ${b + 1}',
-              ),
-        ],
-        CustomBubbleLibrary.instance.styles,
-      ),
+  void _syncBoundImagesForBubbleChange(
+    ImagePage page,
+    BubblePlacement before,
+    BubblePlacement next,
+  ) {
+    if (page.placedImages.isEmpty) return;
+    if (before.x == next.x &&
+        before.y == next.y &&
+        before.width == next.width &&
+        before.height == next.height) {
+      return;
+    }
+    final bubbleId = next.caption.bubbleId;
+    final scaleX = before.width == 0 ? 1.0 : next.width / before.width;
+    final scaleY = before.height == 0 ? 1.0 : next.height / before.height;
+    var mutated = false;
+    final updated = <PlacedImage>[];
+    for (final image in page.placedImages) {
+      if (image.bubbleId != bubbleId) {
+        updated.add(image);
+        continue;
+      }
+      mutated = true;
+      updated.add(
+        image.copyWith(
+          x: next.x + (image.x - before.x) * scaleX,
+          y: next.y + (image.y - before.y) * scaleY,
+          width: image.width * scaleX,
+          height: image.height * scaleY,
+        ),
+      );
+    }
+    if (mutated) {
+      page.placedImages = updated;
+    }
+  }
+
+  List<String> _validateCandidateAiBubblePolicy(
+    List<ImagePage> candidates, {
+    required Map<String, BubblePlacement> existingById,
+    required Set<String> incomingIds,
+    required bool applyStyle,
+  }) {
+    final toValidate = <({
+      BubbleShape shape,
+      String? customStyleId,
+      String label,
+    })>[];
+    for (var p = 0; p < candidates.length; p++) {
+      final placements = candidates[p].placements;
+      for (var b = 0; b < placements.length; b++) {
+        final item = placements[b];
+        final id = item.caption.bubbleId;
+        final existing = existingById[id];
+        // Concurrently added bubbles not present in the script are untouched.
+        if (existing != null &&
+            id.isNotEmpty &&
+            !incomingIds.contains(id) &&
+            item.shape == existing.shape &&
+            item.customBubbleStyleId == existing.customBubbleStyleId) {
+          continue;
+        }
+        // When style import is disabled, untouched existing bubbles keep their
+        // pre-existing style and must not be falsely blocked.
+        if (!applyStyle &&
+            existing != null &&
+            item.shape == existing.shape &&
+            item.customBubbleStyleId == existing.customBubbleStyleId) {
+          continue;
+        }
+        toValidate.add((
+          shape: item.shape,
+          customStyleId: item.customBubbleStyleId,
+          label: '第 ${p + 1} 页气泡 ${b + 1}',
+        ));
+      }
+    }
+    if (toValidate.isEmpty) return const [];
+    return _settings.aiBubblePolicy.validateBubbles(
+      toValidate,
+      CustomBubbleLibrary.instance.styles,
+    );
+  }
+
+  void _syncPlacedImagesForMergedBubbles(
+    ImagePage page,
+    List<BubblePlacement> oldPlacements,
+    List<BubblePlacement> placements,
+  ) {
+    final ids = placements.map((b) => b.caption.bubbleId).toSet();
+    final oldById = {for (final b in oldPlacements) b.caption.bubbleId: b};
+    final nextById = {for (final b in placements) b.caption.bubbleId: b};
+    page.placedImages = [
+      for (final image in page.placedImages)
+        if (image.bubbleId != null && !ids.contains(image.bubbleId))
+          image.copyWith(bubbleId: null)
+        else if (oldById[image.bubbleId] case final before?)
+          if (nextById[image.bubbleId] case final next?)
+            image.copyWith(
+              x: next.x +
+                  (image.x - before.x) *
+                      (before.width == 0 ? 1.0 : next.width / before.width),
+              y: next.y +
+                  (image.y - before.y) *
+                      (before.height == 0 ? 1.0 : next.height / before.height),
+              width: image.width *
+                  (before.width == 0 ? 1.0 : next.width / before.width),
+              height: image.height *
+                  (before.height == 0 ? 1.0 : next.height / before.height),
+            )
+          else
+            image
+        else
+          image,
     ];
+  }
+
+  bool _autoArrange({
+    ScriptImportOptions options = const ScriptImportOptions(),
+    String? baselineSource,
+    List<String>? outWarnings,
+  }) {
+    final parsed = parseCaptionScript(_script.text);
+    final existingById = {
+      for (final p in _pages)
+        for (final b in p.placements)
+          if (b.caption.bubbleId.isNotEmpty) b.caption.bubbleId: b,
+    };
+    final blocking = validateScriptForPages(parsed, _pages);
     if (blocking.isNotEmpty) {
       showDialog<void>(
         context: context,
@@ -3666,6 +4377,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
     final baseline =
         parseCaptionScript(baselineSource ?? buildBcsScript(_pages));
+    final globalBaselineById = {
+      for (final sec in baseline.sections)
+        for (final cap in sec.captions)
+          if (cap.bubbleId.isNotEmpty) cap.bubbleId: cap,
+    };
+    final globalIncomingIds = {
+      for (final sec in parsed.sections)
+        for (final cap in sec.captions)
+          if (cap.bubbleId.isNotEmpty) cap.bubbleId,
+    };
     final migratedLegacy = parsed.sections.any(
       (section) => section.legacyHeader,
     );
@@ -3691,7 +4412,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 pageIndex < baseline.sections.length
                     ? baseline.sections[pageIndex].captions
                     : const [],
-                options: options);
+                options: options,
+                scriptVersion: parsed.version,
+                globalCurrentById: existingById,
+                globalBaselineById: globalBaselineById,
+                globalIncomingIds: globalIncomingIds,
+              );
         final changed = page.captions.length != incoming.length ||
             List.generate(
               incoming.length,
@@ -3703,27 +4429,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         page
           ..captions = placements.map((b) => b.caption).toList()
           ..placements = placements;
-        final ids = placements.map((b) => b.caption.bubbleId).toSet();
-        final oldById = {for (final b in oldPlacements) b.caption.bubbleId: b};
-        final nextById = {for (final b in placements) b.caption.bubbleId: b};
-        page.placedImages = [
-          for (final image in page.placedImages)
-            if (image.bubbleId != null && !ids.contains(image.bubbleId))
-              image.copyWith(bubbleId: null)
-            else if (oldById[image.bubbleId] case final before?)
-              if (nextById[image.bubbleId] case final next?)
-                image.copyWith(
-                    x: next.x +
-                        (image.x - before.x) * next.width / before.width,
-                    y: next.y +
-                        (image.y - before.y) * next.height / before.height,
-                    width: image.width * next.width / before.width,
-                    height: image.height * next.height / before.height)
-              else
-                image
-            else
-              image
-        ];
+        _syncPlacedImagesForMergedBubbles(page, oldPlacements, placements);
         if (changed) page.approved = false;
       }
       _ensureBubbleIds(candidates);
@@ -3736,6 +4442,29 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         page.placements = merged.sublist(offset, offset + count);
         page.captions = page.placements.map((b) => b.caption).toList();
         offset += count;
+      }
+      final policyErrors = _validateCandidateAiBubblePolicy(
+        candidates,
+        existingById: existingById,
+        incomingIds: globalIncomingIds,
+        applyStyle: options.style,
+      );
+      if (policyErrors.isNotEmpty) {
+        _disposePages(candidates);
+        showDialog<void>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: LText('字幕脚本无法应用'),
+            content: LText(policyErrors.take(8).join('\n\n')),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.pop(context),
+                child: LText('返回修改'),
+              ),
+            ],
+          ),
+        );
+        return false;
       }
     } catch (error) {
       _disposePages(candidates);
@@ -3758,6 +4487,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _pages
         ..clear()
         ..addAll(candidates);
+      _pruneMultiSelected();
       _selectedBubble = 0;
       _selectionVisible = false;
       _canvasSelection = _CanvasSelection.none;
@@ -3773,19 +4503,23 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         if (parsed.warnings.length > 3)
           '另有 ${parsed.warnings.length - 3} 条格式警告。',
       ];
-      showDialog<void>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: LText('字幕格式检查'),
-          content: LText(messages.join('\n\n')),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: LText('返回修改'),
-            ),
-          ],
-        ),
-      );
+      if (outWarnings != null) {
+        outWarnings.addAll(messages);
+      } else {
+        showDialog<void>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: LText('字幕格式检查'),
+            content: LText(messages.join('\n\n')),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: LText('知道了'),
+              ),
+            ],
+          ),
+        );
+      }
     }
     return true;
   }
@@ -3808,17 +4542,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       ], imageWidth: page.originalWidth, imageHeight: page.originalHeight);
       for (var i = 0; i < slots.length; i++) {
         final old = page.placements[slots[i]], next = generated[i];
-        page.placements[slots[i]] = old.copyWith(
+        final updated = old.copyWith(
             x: next.x, y: next.y, width: next.width, height: next.height);
-        for (var j = 0; j < page.placedImages.length; j++) {
-          final image = page.placedImages[j];
-          if (image.bubbleId != old.caption.bubbleId) continue;
-          page.placedImages[j] = image.copyWith(
-              x: next.x + (image.x - old.x) * next.width / old.width,
-              y: next.y + (image.y - old.y) * next.height / old.height,
-              width: image.width * next.width / old.width,
-              height: image.height * next.height / old.height);
-        }
+        page.placements[slots[i]] = updated;
+        _syncBoundImagesForBubbleChange(page, old, updated);
         count++;
       }
       page.approved = false;
@@ -3910,23 +4637,37 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _undo() {
+    if (!mounted || _processing || _exporting) return;
     _finishEdit();
-    final label = _undoStack.isEmpty ? '' : _undoStack.last.label;
-    final document = _history.undo();
-    if (document == null) return;
-    _restoreDocument(document);
+    final command = _history.undoCommand();
+    if (command == null) return;
+    _restoreDocument(command.before);
+    if (command.beforeAiCheckpointStates != null) {
+      McpBridgeController.instance.restoreWorkspaceCheckpointStates(
+        _activeProjectId,
+        command.beforeAiCheckpointStates!,
+      );
+    }
     McpBridgeController.instance.notifyHistoryChanged();
-    ScaffoldMessenger.of(context).showSnackBar(_quickFeedback('已撤销：$label'));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(_quickFeedback('已撤销：${command.label}'));
   }
 
   void _redo() {
+    if (!mounted || _processing || _exporting) return;
     _finishEdit();
-    final label = _redoStack.isEmpty ? '' : _redoStack.last.label;
-    final document = _history.redo();
-    if (document == null) return;
-    _restoreDocument(document);
+    final command = _history.redoCommand();
+    if (command == null) return;
+    _restoreDocument(command.after);
+    if (command.afterAiCheckpointStates != null) {
+      McpBridgeController.instance.restoreWorkspaceCheckpointStates(
+        _activeProjectId,
+        command.afterAiCheckpointStates!,
+      );
+    }
     McpBridgeController.instance.notifyHistoryChanged();
-    ScaffoldMessenger.of(context).showSnackBar(_quickFeedback('已重做：$label'));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(_quickFeedback('已重做：${command.label}'));
   }
 
   void _restoreDocument(ProjectDocument document,
@@ -3958,6 +4699,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           : document.selectedBubble.clamp(0, _page!.placements.length - 1);
       _selectionVisible = false;
       _canvasSelection = _CanvasSelection.none;
+      _tailEditMode = false;
       final hasUnpersistedAsset = _pages.any((p) =>
           !_persistedImageKeys.contains(_pageBytesCacheKey(p)) ||
           p.placedImages.any((img) => !_persistedAssetKeys
@@ -4029,6 +4771,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
     if (remember) _remember(currentPageOnly: true);
     var tailExited = false;
+    var linkedSiblingsUpdated = false;
     void applyMutation() {
       page.placements[_selectedBubble] = bubble;
       page.captions[_selectedBubble] = bubble.caption;
@@ -4042,6 +4785,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 target.caption.bubbleId != bubble.caption.bubbleId) {
               targetPage.placements[i] =
                   _copyTextStyle(target, bubble, bubble.styleId);
+              linkedSiblingsUpdated = true;
             }
           }
         }
@@ -4073,10 +4817,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           previous.customBubbleStyleId != bubble.customBubbleStyleId;
       applyMutation();
       _dragMutated = true;
+      if (linkedSiblingsUpdated) _dragTouchedAllPages = true;
       _dirty = true;
       _autoSaveFailed = false;
       _saveError = null;
       _canvasRevision.value++;
+      if (linkedSiblingsUpdated) _staticSliceRevision.value++;
       if (textLayoutChanged) _textLayoutRevision.value++;
       if (!wasDirty || hadSaveFailure) _saveStatusRevision.value++;
       if (tailExited && mounted) {
@@ -4092,6 +4838,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         dirtyPageIndex: bubble.styleId != null ? null : _selectedPage,
       );
     });
+    if (linkedSiblingsUpdated) _staticSliceRevision.value++;
     _inspectorUiRevision.value++;
   }
 
@@ -4589,7 +5336,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     child: ColorPicker(
                         pickerColor: color,
                         onColorChanged: (value) => color = value,
-                        enableAlpha: false)),
+                        enableAlpha: false,
+                        portraitOnly: true)),
                 actions: [
                   TextButton(
                       onPressed: () => Navigator.pop(c),
@@ -4692,6 +5440,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           title: const Text('创建 / 更新关联文字样式'),
                           content: TextField(
                               controller: controller,
+                              contextMenuBuilder: buildAppTextContextMenu,
                               decoration: const InputDecoration(
                                   labelText: '样式名称',
                                   helperText: '同名会更新全部已关联对象')),
@@ -4879,6 +5628,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   void _addBubble({BubbleShape shape = BubbleShape.ellipse}) {
     final page = _page;
     if (page == null) return;
+    _finishEdit();
     _remember(currentPageOnly: true);
     final index = page.placements.length;
     _commandLabel = shape == BubbleShape.plainText ? '添加文字' : '添加气泡';
@@ -4997,6 +5747,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       }
       targetBubble = matching.single;
     }
+    _finishEdit();
     _remember(label: '添加图片元素');
     final maxWidth = page.originalWidth * (insideBubble ? .22 : .28);
     final aspect = decoded.width / decoded.height;
@@ -5031,15 +5782,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _selectionVisible = true;
       _inspectorVisible = true;
       page.approved = false;
+      _structureDirty = true;
       _markDirty();
     });
-    if (supportsIncrementalProjectStorage) {
-      try {
-        await saveLocalProjectAsset(_activeProjectId, image.id, image.bytes);
-      } catch (_) {
-        if (mounted) setState(() => _structureDirty = true);
-      }
-    }
     if (!mounted) return;
     _canvasRevision.value++;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -5064,6 +5809,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             controller: controller,
             autofocus: true,
             maxLength: 40,
+            contextMenuBuilder: buildAppTextContextMenu,
             decoration: InputDecoration(labelText: tr(label)),
             onSubmitted: (value) => Navigator.pop(
               dialogContext,
@@ -5206,6 +5952,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   children: [
                     TextField(
                       controller: search,
+                      contextMenuBuilder: buildAppTextContextMenu,
                       decoration: InputDecoration(
                         prefixIcon: const Icon(Icons.search),
                         hintText: tr('搜索名称或分类'),
@@ -5487,10 +6234,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _finishEdit();
       _remember(currentPageOnly: true);
     }
+    final safeIdx = _selectedImage.clamp(0, page.placedImages.length - 1);
+    _selectedImage = safeIdx;
     if (deferCommit) {
       final wasDirty = _dirty;
       final hadSaveFailure = _autoSaveFailed || _saveError != null;
-      page.placedImages[_selectedImage] = image;
+      page.placedImages[safeIdx] = image;
       page.approved = false;
       _dragMutated = true;
       _dirty = true;
@@ -5501,7 +6250,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       return;
     }
     setState(() {
-      page.placedImages[_selectedImage] = image;
+      page.placedImages[safeIdx] = image;
       page.approved = false;
       _markDirty(dirtyPageIndex: _selectedPage);
     });
@@ -5511,9 +6260,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   void _replacePlacedImageDuringDrag(PlacedImage image) {
     final page = _page;
     if (page == null || page.placedImages.isEmpty) return;
+    final safeIdx = _selectedImage.clamp(0, page.placedImages.length - 1);
+    _selectedImage = safeIdx;
     final wasDirty = _dirty;
     final hadSaveFailure = _autoSaveFailed || _saveError != null;
-    page.placedImages[_selectedImage] = image;
+    page.placedImages[safeIdx] = image;
     page.approved = false;
     _dragMutated = true;
     _dirty = true;
@@ -5528,13 +6279,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final page = _page;
     final image = _placedImage;
     if (page == null || image == null) return;
+    final safeIdx = _selectedImage.clamp(0, page.placedImages.length - 1);
     _remember(currentPageOnly: true);
     late final PlacedImage removed;
     setState(() {
-      removed = page.placedImages.removeAt(_selectedImage);
+      removed = page.placedImages.removeAt(safeIdx);
       _selectedImage = page.placedImages.isEmpty
           ? 0
-          : _selectedImage.clamp(0, page.placedImages.length - 1);
+          : safeIdx.clamp(0, page.placedImages.length - 1);
       _canvasSelection = _CanvasSelection.none;
       _selectionVisible = false;
       page.approved = false;
@@ -5547,14 +6299,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   void _movePlacedImageLayer(int delta) {
     final page = _page;
     if (page == null || page.placedImages.length < 2) return;
-    final target =
-        (_selectedImage + delta).clamp(0, page.placedImages.length - 1);
-    if (target == _selectedImage) return;
+    _finishEdit();
+    final currentIdx = _selectedImage.clamp(0, page.placedImages.length - 1);
+    final target = (currentIdx + delta).clamp(0, page.placedImages.length - 1);
+    if (target == currentIdx) return;
     _remember(currentPageOnly: true);
     setState(() {
-      final image = page.placedImages.removeAt(_selectedImage);
+      final image = page.placedImages.removeAt(currentIdx);
       page.placedImages.insert(target, image);
       _selectedImage = target;
+      page.approved = false;
       _markDirty();
     });
     _canvasRevision.value++;
@@ -5785,18 +6539,50 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     unawaited(_loadSelectedPageSource());
   }
 
-  Future<void> _exportAll({List<int>? retryIndexes}) async {
-    if (_pages.isEmpty || _exporting) return;
+  Future<void> _exportAll({
+    List<int>? retryIndexes,
+    Map<int, String>? retryFileNames,
+    ProjectDocument? retrySnapshot,
+  }) async {
+    if (_pages.isEmpty) return;
+    final leaseId = _tryAcquireExportLease();
+    if (leaseId == null) return;
     _finishEdit();
-    final selectedIndexes = retryIndexes ?? await _chooseExportPages();
-    if (selectedIndexes == null || selectedIndexes.isEmpty || !mounted) return;
-    if (!await _confirmLargeExport(selectedIndexes) || !mounted) return;
-    final snapshot = _document ?? _captureDocument();
+    // Freeze ONE immutable snapshot shared across preview dialog, large-export
+    // warning, preflight, rendering, and retry (fixing D06 & D34).
+    final snapshot = retrySnapshot ?? (_document ?? _captureDocument());
+    _activeExportSnapshot = snapshot;
     final pages = snapshot.toPages();
     BuildContext? progressContext;
     var dialogVisible = false;
+    List<int>? retryToRun;
+    Map<int, String> fileNamesByIndex =
+        retryFileNames ?? const <int, String>{};
     try {
-      await FontLibrary.instance.ensureFallbackFontsLoaded();
+      List<int>? selectedIndexes = retryIndexes;
+      if (selectedIndexes == null) {
+        final chosen = await _chooseExportPages(pages);
+        if (chosen == null || chosen.selectedIndexes.isEmpty || !mounted) {
+          return;
+        }
+        selectedIndexes = chosen.selectedIndexes;
+        fileNamesByIndex = chosen.fileNamesByIndex;
+        _useBrowserDownloads = chosen.useBrowserDownloads;
+      }
+      selectedIndexes = selectedIndexes
+          .where((i) => i >= 0 && i < pages.length)
+          .toSet()
+          .toList()
+        ..sort();
+      if (selectedIndexes.isEmpty || !mounted) return;
+      if (!await _confirmLargeExport(pages, selectedIndexes) || !mounted) {
+        return;
+      }
+      final hasAnyBubbles =
+          selectedIndexes.any((index) => pages[index].placements.isNotEmpty);
+      if (hasAnyBubbles) {
+        await FontLibrary.instance.ensureFallbackFontsLoaded();
+      }
       final warnings = <String>[];
       for (final index in selectedIndexes) {
         for (final bubble in pages[index].placements) {
@@ -5848,13 +6634,20 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     ]));
         if (proceed != true) return;
       }
-      final directory =
-          _useBrowserDownloads && supportsIndividualBrowserDownloads
-              ? 'browser-download:individual-png'
-              : await chooseImageExportDirectory(
-                  initialDirectory: _settings.exportDirectory.isEmpty
-                      ? null
-                      : _settings.exportDirectory);
+      String? directory;
+      if (_useBrowserDownloads && supportsIndividualBrowserDownloads) {
+        directory = 'browser-download:individual-png';
+      } else if (!_settings.askExportLocation &&
+          _settings.exportDirectory.trim().isNotEmpty &&
+          await canReuseExportDirectory(_settings.exportDirectory.trim())) {
+        directory = _settings.exportDirectory.trim();
+      } else {
+        directory = await chooseImageExportDirectory(
+          initialDirectory: _settings.exportDirectory.isEmpty
+              ? null
+              : _settings.exportDirectory,
+        );
+      }
       if (directory == null || !mounted) return;
       _failedExportIndexes.clear();
       _cancelExport = false;
@@ -5884,7 +6677,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                   const SizedBox(height: 12),
                                   Text(
                                       '$_exportDone / $_exportTotal · 修订 ${snapshot.revision}'),
-                                  Text(exportTargetLabel(directory),
+                                  Text(exportTargetLabel(directory!),
                                       style: const TextStyle(fontSize: 11))
                                 ]),
                             actions: [
@@ -5902,27 +6695,30 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       final errors = <String>[];
       for (final index in selectedIndexes) {
         if (_cancelExport || !mounted) break;
-        final fileName = exportImageName(pages[index], index,
-            numbered: _settings.numberedExportNames);
+        final customFileName = fileNamesByIndex[index];
+        final fileName = customFileName ??
+            exportImageName(pages[index], index,
+                numbered: _settings.numberedExportNames);
         var overwrite = overwriteAll;
-        if (!overwrite && await exportImageExists(directory, fileName)) {
-          final choice = await _askExistingImage(fileName);
-          if (choice == _ExistingImageChoice.cancel) {
-            _cancelExport = true;
-            break;
-          }
-          if (choice == _ExistingImageChoice.skip) {
-            skipped++;
-            _exportDone++;
-            _exportProgress.value++;
-            continue;
-          }
-          overwriteAll = choice == _ExistingImageChoice.overwriteAll;
-          overwrite = true;
-        }
         try {
+          if (!overwrite && await exportImageExists(directory, fileName)) {
+            final choice = await _askExistingImage(fileName);
+            if (choice == _ExistingImageChoice.cancel) {
+              _cancelExport = true;
+              break;
+            }
+            if (choice == _ExistingImageChoice.skip) {
+              skipped++;
+              _exportDone++;
+              if (mounted) _exportProgress.value++;
+              continue;
+            }
+            overwriteAll = choice == _ExistingImageChoice.overwriteAll;
+            overwrite = true;
+          }
           final rendered = await renderPageForExport(pages[index], index,
-              numbered: _settings.numberedExportNames);
+              numbered: _settings.numberedExportNames,
+              fileNameOverride: customFileName);
           if (_cancelExport) break;
           await writeExportImage(directory, rendered.fileName, rendered.bytes,
               overwrite: overwrite);
@@ -5938,7 +6734,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       if (dialogVisible && progressContext?.mounted == true) {
         Navigator.pop(progressContext!);
       }
-      List<int>? retryToRun;
       if (mounted) {
         if (exportGen == _exportGeneration) {
           setState(() => _exporting = false);
@@ -5953,14 +6748,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                             : '导出结束'),
                     content: SingleChildScrollView(
                         child: Text(
-                            '$exported 张${isBrowserDownloadExport(directory) ? '已交给浏览器下载（请检查下载记录）' : '已写入目录'}；跳过 $skipped 张，失败 ${errors.length} 张。\n${errors.take(10).join('\n')}\n'
+                            '$exported 张${isBrowserDownloadExport(directory!) ? '已交给浏览器下载（请检查下载记录）' : '已写入目录'}；跳过 $skipped 张，失败 ${errors.length} 张。\n${errors.take(10).join('\n')}\n'
                             '${isBrowserDownloadExport(directory) ? '若浏览器阻止连续下载，请允许该站点多文件下载，或使用下方逐图保存。' : exportTargetLabel(directory)}')),
                     actions: [
                       if (isBrowserDownloadExport(directory))
                         TextButton(
                             onPressed: () {
                               Navigator.pop(c);
-                              _showManualDownloadList(pages, selectedIndexes);
+                              _showManualDownloadList(
+                                pages,
+                                selectedIndexes!,
+                                fileNamesByIndex: fileNamesByIndex,
+                              );
                             },
                             child: const Text('逐图保存列表')),
                       if (_failedExportIndexes.isNotEmpty)
@@ -5975,9 +6774,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           child: const Text('关闭'))
                     ]));
       }
-      if (retryToRun != null && retryToRun.isNotEmpty && mounted) {
-        unawaited(_exportAll(retryIndexes: retryToRun));
-      }
     } catch (error) {
       if (mounted) {
         if (dialogVisible && progressContext?.mounted == true) {
@@ -5987,13 +6783,28 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             .showSnackBar(SnackBar(content: Text('导出失败：$error')));
       }
     } finally {
-      _disposePages(pages);
-      if (mounted && _exporting) setState(() => _exporting = false);
+      _disposePagesSafely(pages);
+      if (retryToRun == null || retryToRun.isEmpty || !mounted) {
+        if (identical(_activeExportSnapshot, snapshot)) {
+          _activeExportSnapshot = null;
+        }
+      }
+      _releaseExportLease(leaseId);
+    }
+    if (retryToRun != null && retryToRun.isNotEmpty && mounted) {
+      unawaited(_exportAll(
+        retryIndexes: retryToRun,
+        retryFileNames: fileNamesByIndex,
+        retrySnapshot: snapshot,
+      ));
     }
   }
 
   Future<void> _showManualDownloadList(
-      List<ImagePage> pages, List<int> indexes) async {
+    List<ImagePage> pages,
+    List<int> indexes, {
+    Map<int, String> fileNamesByIndex = const <int, String>{},
+  }) async {
     // Retain pixels independently from the job which may have completed.
     final copy = ProjectDocument.capture(pages, _documentAssets,
             revision: _editRevision,
@@ -6008,12 +6819,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           builder: (c) => AlertDialog(
                   title: const Text('逐图保存'),
                   content: SizedBox(
-                      width: 420,
-                      height: 350,
+                      width: (MediaQuery.sizeOf(c).width - 64).clamp(260.0, 420.0),
+                      height: (MediaQuery.sizeOf(c).height - 200).clamp(200.0, 350.0),
                       child: ListView(children: [
                         for (final index in indexes)
                           ListTile(
-                              title: Text(copy[index].name),
+                              title: Text(
+                                  fileNamesByIndex[index] ?? copy[index].name),
+                              subtitle: fileNamesByIndex[index] != null
+                                  ? Text(copy[index].name,
+                                      style: const TextStyle(fontSize: 11))
+                                  : null,
                               trailing: IconButton(
                                   icon: const Icon(Icons.download),
                                   onPressed: () async {
@@ -6025,7 +6841,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                           await renderPageForExport(
                                               jobPage, index,
                                               numbered: _settings
-                                                  .numberedExportNames);
+                                                  .numberedExportNames,
+                                              fileNameOverride:
+                                                  fileNamesByIndex[index]);
                                       await writeExportImage(
                                           'browser-download:manual',
                                           rendered.fileName,
@@ -6053,11 +6871,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
   }
 
-  Future<bool> _confirmLargeExport(List<int> indexes) async {
+  Future<bool> _confirmLargeExport(
+      List<ImagePage> pages, List<int> indexes) async {
     var largestBytes = 0;
     ImagePage? largestPage;
     for (final index in indexes) {
-      final page = _pages[index];
+      final page = pages[index];
       final estimate = page.originalWidth * page.originalHeight * 4;
       if (estimate > largestBytes) {
         largestBytes = estimate;
@@ -6091,112 +6910,28 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         false;
   }
 
-  Future<List<int>?> _chooseExportPages() async {
-    final selected = <int>{for (var i = 0; i < _pages.length; i++) i};
-    return showDialog<List<int>>(
+  Future<BatchExportSelection?> _chooseExportPages(
+    List<ImagePage> snapshotPages,
+  ) async {
+    return showBatchExportDialog(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: LText('选择要导出的图片'),
-          content: SizedBox(
-            width: 560,
-            height: math.min(520, MediaQuery.sizeOf(context).height * .68),
-            child: Column(
-              children: [
-                Wrap(
-                  spacing: 4,
-                  runSpacing: 4,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    TextButton(
-                      onPressed: () => setDialogState(() {
-                        selected
-                          ..clear()
-                          ..addAll(List.generate(_pages.length, (i) => i));
-                      }),
-                      child: LText('全选'),
-                    ),
-                    TextButton(
-                      onPressed: () => setDialogState(selected.clear),
-                      child: LText('清空'),
-                    ),
-                    TextButton(
-                      onPressed: () => setDialogState(() {
-                        selected
-                          ..clear()
-                          ..add(_selectedPage);
-                      }),
-                      child: LText('仅当前图片'),
-                    ),
-                    LText('已选 ${selected.length} / ${_pages.length}'),
-                  ],
-                ),
-                const Divider(height: 1),
-                Expanded(
-                  child: ListView.builder(
-                    itemCount: _pages.length,
-                    itemBuilder: (context, index) {
-                      final page = _pages[index];
-                      return CheckboxListTile(
-                        value: selected.contains(index),
-                        controlAffinity: ListTileControlAffinity.leading,
-                        secondary: ClipRRect(
-                          borderRadius: BorderRadius.circular(4),
-                          child: SizedBox(
-                            width: 44,
-                            height: 44,
-                            child: RawImage(
-                              image: page.image,
-                              fit: BoxFit.cover,
-                            ),
-                          ),
-                        ),
-                        title: Text('${index + 1}. ${page.name}'),
-                        subtitle: LText(
-                          '${page.originalWidth} × ${page.originalHeight} · ${page.placements.length} 个气泡',
-                        ),
-                        onChanged: (checked) => setDialogState(() {
-                          if (checked == true) {
-                            selected.add(index);
-                          } else {
-                            selected.remove(index);
-                          }
-                        }),
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: LText('取消'),
-            ),
-            if (supportsIndividualBrowserDownloads)
-              TextButton(
-                  onPressed: selected.isEmpty
-                      ? null
-                      : () {
-                          _useBrowserDownloads = true;
-                          Navigator.pop(
-                              dialogContext, selected.toList()..sort());
-                        },
-                  child: Text('直接逐图下载 ${selected.length} 张')),
-            FilledButton.icon(
-              onPressed: selected.isEmpty
-                  ? null
-                  : () {
-                      _useBrowserDownloads = false;
-                      Navigator.pop(dialogContext, selected.toList()..sort());
-                    },
-              icon: const Icon(Icons.folder_open_outlined),
-              label: LText('选择目录并导出 ${selected.length} 张'),
-            ),
-          ],
-        ),
-      ),
+      pages: snapshotPages,
+      currentPageIndex: snapshotPages.isEmpty
+          ? 0
+          : _selectedPage.clamp(0, snapshotPages.length - 1),
+      projectName: _projectName,
+      settings: _settings,
+      onPersistNamingSettings: (updated) async {
+        final latest = await loadAppSettings();
+        final next = latest.copyWith(exportNaming: updated);
+        await saveAppSettings(next);
+        if (mounted) {
+          setState(() => _settings = _settings.copyWith(
+                aiBubblePolicy: latest.aiBubblePolicy,
+                exportNaming: updated,
+              ));
+        }
+      },
     );
   }
 
@@ -6235,6 +6970,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _saveProject() async {
+    if (_loadFailed) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          _quickFeedback('当前工程加载失败，已禁止覆盖保存原工程'),
+        );
+      }
+      return;
+    }
     if (_pages.isEmpty && !_hadPersistedPages) return;
     _finishEdit();
     _autoSaveTimer?.cancel();
@@ -6358,6 +7101,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _openProject() async {
+    if (_processing || _exporting) return;
     _finishEdit();
     _autoSaveTimer?.cancel();
     ProjectData? decodedProject;
@@ -6370,9 +7114,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       }
       await _saveQueue.flush();
       final file = await openProjectFile();
-      if (file == null) return;
+      if (file == null || !mounted) return;
       setState(() => _processing = true);
-      final project = decodedProject = await decodeProject(file.bytes);
+      // Defer registering embedded styles until the switch commits so we never
+      // corrupt the active project on failure or immediately wipe new styles.
+      final project = decodedProject =
+          await decodeProject(file.bytes, registerEmbedded: false);
       final thumbnail = project.pages.isEmpty
           ? null
           : await encodeThumbnailBase64(project.pages.first.image);
@@ -6382,9 +7129,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         decodedProject = null;
         return;
       }
-      final newProject = await createLocalProject(
-          file.name.replaceFirst(RegExp(r'\.[^.]+$'), ''));
+      final cleanProjectName = file.name
+          .replaceFirst(RegExp(r'\.bcs\.json$', caseSensitive: false), '')
+          .replaceFirst(RegExp(r'\.[^.]+$'), '');
+      final newProject = await createLocalProject(cleanProjectName);
+      if (!mounted) {
+        _disposePages(project.pages);
+        decodedProject = null;
+        return;
+      }
+      final oldProjectId = _activeProjectId;
       final replacedPages = List<ImagePage>.of(_pages);
+      McpBridgeController.instance.clearWorkspaceCheckpoints(oldProjectId);
       _history.clear();
       _pendingBefore = null;
       _document = null;
@@ -6400,7 +7156,21 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _lastHistorySnapshotAt = null;
       CustomBubbleLibrary.instance.clearEmbeddedStyles();
       CustomTailLibrary.instance.clearEmbedded();
+      if (project.customBubbleStyles.isNotEmpty) {
+        await CustomBubbleLibrary.instance
+            .registerEmbeddedStyles(project.customBubbleStyles);
+      }
+      if (project.customTailStyles.isNotEmpty) {
+        await CustomTailLibrary.instance
+            .registerEmbedded(project.customTailStyles);
+      }
+      if (!mounted) {
+        _disposePages(project.pages);
+        decodedProject = null;
+        return;
+      }
       _clearActiveSourceImage(clearCache: true);
+      _canvasTransformController.value = Matrix4.identity();
       setState(() {
         _activeProjectId = newProject.id;
         _projectName = newProject.name;
@@ -6419,11 +7189,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         _thumbnailDirty = thumbnail != null;
         _selectedPage = 0;
         _selectedBubble = 0;
+        _selectedImage = 0;
+        _canvasSelection = _CanvasSelection.none;
         _selectionVisible = false;
         _tailEditMode = false;
         _hadPersistedPages = _pages.isNotEmpty;
         _structureDirty = true;
         _isDemoProject = false;
+        _loadFailed = false;
         _processing = false;
         _markDirty();
         _history.clear();
@@ -6463,17 +7236,20 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   Future<void> _showScriptEditor() async {
     _finishEdit();
     final baselineScript = buildBcsScript(_pages);
+    final baselinePageIds = [for (final p in _pages) p.pageId];
     var applyText = true, applyStyle = true, applyGeometry = true;
     final draft = TextEditingController(text: baselineScript);
+    var draftAlive = true;
+    final deferredWarnings = <String>[];
     try {
-      final appliedScript = await _showTextDialog<String>(
+      final applied = await _showTextDialog<bool>(
         draft,
         context: context,
-        builder: (context) => StatefulBuilder(
-            builder: (context, setDraftState) => AlertDialog(
+        builder: (dialogContext) => StatefulBuilder(
+            builder: (dialogContext, setDraftState) => AlertDialog(
                   title: LText('当前字幕 / 导入草稿'),
                   content: workspaceDialogContent(
-                    context,
+                    dialogContext,
                     maxWidth: 620,
                     maxHeight: 460,
                     child: Column(children: [
@@ -6504,13 +7280,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                         minLines: null,
                         contextMenuBuilder: buildAppTextContextMenu,
                         style: const TextStyle(
-                            fontFamily: 'monospace', height: 1.5),
+                          fontFamily: 'monospace',
+                          fontFamilyFallback: appUiFontFamilyFallback,
+                          height: 1.5,
+                        ),
                       )),
                     ]),
                   ),
                   actions: [
                     TextButton.icon(
-                      onPressed: () => _importScriptFile(draft),
+                      onPressed: () => _importScriptFile(
+                        draft,
+                        isAlive: () => mounted && draftAlive,
+                      ),
                       icon: const Icon(Icons.upload_file_outlined),
                       label: LText('导入 TXT'),
                     ),
@@ -6535,28 +7317,85 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       label: LText('检查匹配'),
                     ),
                     TextButton(
-                      onPressed: () => Navigator.pop(context),
+                      onPressed: () => Navigator.pop(dialogContext, false),
                       child: LText('取消'),
                     ),
                     FilledButton(
-                      onPressed: () => Navigator.pop(context, draft.text),
+                      onPressed: () {
+                        final candidateText = draft.text;
+                        if (candidateText == baselineScript) {
+                          Navigator.pop(dialogContext, false);
+                          return;
+                        }
+                        final currentPageIds = [for (final p in _pages) p.pageId];
+                        final pagesUnchanged =
+                            currentPageIds.length == baselinePageIds.length &&
+                                List.generate(
+                                  baselinePageIds.length,
+                                  (i) => currentPageIds[i] == baselinePageIds[i],
+                                ).every((v) => v);
+                        if (!pagesUnchanged) {
+                          showDialog<void>(
+                            context: dialogContext,
+                            builder: (c) => AlertDialog(
+                              title: LText('页面顺序或数量已变化'),
+                              content: LText(
+                                '草稿打开期间，工程图片页已被增删、替换或重排。为防止字幕错配到错误原图，请先复制您的修改内容，关闭并重新打开字幕编辑器后再应用。',
+                              ),
+                              actions: [
+                                FilledButton(
+                                  onPressed: () => Navigator.pop(c),
+                                  child: LText('返回草稿'),
+                                ),
+                              ],
+                            ),
+                          );
+                          return;
+                        }
+                        final previousLiveScript = _script.text;
+                        deferredWarnings.clear();
+                        _remember(label: '应用字幕脚本');
+                        _script.text = candidateText;
+                        _commandGroup = 'script-apply';
+                        final ok = _autoArrange(
+                          options: ScriptImportOptions(
+                            text: applyText,
+                            style: applyStyle,
+                            geometry: applyGeometry,
+                          ),
+                          baselineSource: baselineScript,
+                          outWarnings: deferredWarnings,
+                        );
+                        if (!ok) {
+                          _script.text = previousLiveScript;
+                          _finishEdit();
+                          return;
+                        }
+                        Navigator.pop(dialogContext, true);
+                      },
                       child: LText('应用字幕变更'),
                     ),
                   ],
                 )),
       );
-      if (appliedScript == null || !mounted) return;
-      if (appliedScript == baselineScript) return;
-      _remember(label: '应用字幕脚本');
-      _script.text = appliedScript;
-      _commandGroup = 'script-apply';
-      if (!_autoArrange(
-          options: ScriptImportOptions(
-              text: applyText, style: applyStyle, geometry: applyGeometry),
-          baselineSource: baselineScript)) {
-        _script.text = baselineScript;
-        _finishEdit();
-        return;
+      draftAlive = false;
+      if (applied != true || !mounted) return;
+      if (deferredWarnings.isNotEmpty && mounted) {
+        unawaited(
+          showDialog<void>(
+            context: context,
+            builder: (context) => AlertDialog(
+              title: LText('字幕格式检查'),
+              content: LText(deferredWarnings.join('\n\n')),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: LText('知道了'),
+                ),
+              ],
+            ),
+          ),
+        );
       }
       try {
         setState(() => _processing = true);
@@ -6670,17 +7509,22 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     );
   }
 
-  Future<void> _importScriptFile(TextEditingController target) async {
+  Future<void> _importScriptFile(
+    TextEditingController target, {
+    bool Function()? isAlive,
+  }) async {
     try {
       final result = await FilePicker.platform.pickFiles(
         type: FileType.custom,
         allowedExtensions: const ['txt'],
         withData: true,
       );
+      if (isAlive != null && !isAlive()) return;
       final file = result?.files.singleOrNull;
       if (file?.bytes == null) return;
       var text = utf8.decode(file!.bytes!, allowMalformed: false);
       if (text.startsWith('\ufeff')) text = text.substring(1);
+      if (isAlive != null && !isAlive()) return;
       target.text = text;
     } catch (error) {
       if (mounted) {
@@ -6818,6 +7662,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 _formatGuideText(),
                 style: const TextStyle(
                   fontFamily: 'monospace',
+                  fontFamilyFallback: appUiFontFamilyFallback,
                   fontSize: 14,
                   height: 1.55,
                 ),
@@ -6834,7 +7679,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         ),
       );
 
-  String _currentProjectContext() {
+  String _currentProjectContext({bool includePolicySection = true}) {
     final language = AppLocaleController.instance.languageCode;
     final images = _pages.indexed
         .map(
@@ -6850,8 +7695,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ),
         )
         .join('\n');
-    final policySection = _settings.aiBubblePolicy
-        .buildPromptSection(CustomBubbleLibrary.instance.styles);
+    final policySection = includePolicySection
+        ? _settings.aiBubblePolicy.buildPromptSection(
+            CustomBubbleLibrary.instance.styles,
+            languageCode: language,
+          )
+        : '';
     final policyBlock = policySection.isEmpty ? '' : '$policySection\n\n';
     return '# ${tr('当前项目的精确输入', languageCode: language)}\n\n'
         '${tr('下面的数据由软件直接生成。图片顺序和尺寸是强制约束，不允许 AI 修改或重新排序。', languageCode: language)}\n\n'
@@ -6871,85 +7720,198 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       'ko' => 'guides/ai_guide_ko.md',
       _ => 'AI字幕脚本生成指南.md',
     };
+    await CustomBubbleLibrary.instance.ensureLoaded();
+    await CustomTailLibrary.instance.ensureLoaded();
     final exactGuide = await rootBundle.loadString(guideAsset);
     if (!mounted) return;
     showDialog<void>(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) {
-          final prompt = '$exactGuide\n\n---\n\n${_currentProjectContext()}';
-          final installedCustom = CustomBubbleLibrary.instance.styles;
-          final allowedCount = _settings.aiBubblePolicy
-                  .resolvedAllowedBuiltins()
-                  .length +
-              _settings.aiBubblePolicy
-                  .resolvedAllowedCustomStyles(installedCustom)
-                  .length;
-          return AlertDialog(
-            title: Row(
-              children: [
-                Expanded(child: LText('完整 AI 字幕脚本生成指南')),
-                OutlinedButton.icon(
+      builder: (context) => AnimatedBuilder(
+        animation: Listenable.merge([
+          CustomBubbleLibrary.instance.revision,
+          CustomTailLibrary.instance.revision,
+          McpBridgeController.instance.policyRevision,
+        ]),
+        builder: (context, _) => StatefulBuilder(
+          builder: (dialogContext, setDialogState) {
+            final installedCustom = CustomBubbleLibrary.instance.styles;
+            final syncedGuide = _settings.aiBubblePolicy.applyToAiScriptGuide(
+              exactGuide,
+              installedCustom,
+              languageCode: language,
+            );
+            final prompt =
+                '$syncedGuide\n\n---\n\n${_currentProjectContext(includePolicySection: false)}';
+            final allowedLabels = _settings.aiBubblePolicy
+                .syncedBubbleLabels(installedCustom);
+            final rawAllowedCount = _settings.aiBubblePolicy
+                    .resolvedAllowedBuiltins()
+                    .length +
+                _settings.aiBubblePolicy
+                    .resolvedAllowedCustomStyles(installedCustom)
+                    .length;
+            final effectiveCount = allowedLabels.length;
+            return AlertDialog(
+              title: Row(
+                children: [
+                  Expanded(child: LText('完整 AI 字幕脚本生成指南')),
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      final updated = await showAiBubblePolicyDialog(
+                          dialogContext, _settings);
+                      if (updated != null && mounted) {
+                        setState(() => _settings = updated);
+                      }
+                      if (dialogContext.mounted) {
+                        setDialogState(() {});
+                      }
+                    },
+                    icon: const Icon(Icons.checklist_rtl, size: 16),
+                    label: Text(
+                      trArgs('AI 可选气泡 ({count})', {'count': effectiveCount}),
+                    ),
+                  ),
+                ],
+              ),
+              content: workspaceDialogContent(
+                dialogContext,
+                maxWidth: 760,
+                maxHeight: 540,
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: AppColors.blush,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                              color: AppColors.pink.withValues(alpha: 0.25)),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                const Icon(Icons.sync,
+                                    size: 15, color: AppColors.pink),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    rawAllowedCount == 0
+                                        ? tr('当前未勾选气泡，已回落并同步默认「对话气泡」到下方提示词')
+                                        : trArgs(
+                                            '已自动同步 {count} 种可选气泡到下方提示词（含自定义气泡与说明）',
+                                            {'count': effectiveCount},
+                                          ),
+                                    style: normalizeAppFontStyle(const TextStyle(
+                                      color: AppColors.pink,
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w700,
+                                    )),
+                                  ),
+                                ),
+                                if (_settings.aiBubblePolicy.enforceStrict)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: AppColors.pink,
+                                      borderRadius: BorderRadius.circular(999),
+                                    ),
+                                    child: LText(
+                                      '严格拦截',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                for (final label in allowedLabels)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 8, vertical: 3),
+                                    decoration: BoxDecoration(
+                                      color: label.endsWith('（自定义）')
+                                          ? AppColors.pink
+                                              .withValues(alpha: 0.14)
+                                          : AppColors.panel,
+                                      borderRadius: BorderRadius.circular(999),
+                                      border: Border.all(
+                                        color: label.endsWith('（自定义）')
+                                            ? AppColors.pink
+                                                .withValues(alpha: 0.45)
+                                            : AppColors.line,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      label,
+                                      style: const TextStyle(
+                                        fontSize: 11.5,
+                                        color: AppColors.ink,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      LText(
+                        '以下提示词已按你勾选的气泡清单实时同步，并在末尾附加当前项目的真实顺序、原图尺寸及完整模板，可直接复制给 AI。',
+                        style: const TextStyle(
+                          color: AppColors.muted,
+                          fontSize: 12.5,
+                          height: 1.45,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      SelectableText(
+                        prompt,
+                        style: const TextStyle(
+                          fontFamily: 'monospace',
+                          fontFamilyFallback: appUiFontFamilyFallback,
+                          height: 1.5,
+                        ),
+                        contextMenuBuilder: buildAppTextContextMenu,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogContext),
+                  child: LText('关闭'),
+                ),
+                FilledButton.icon(
                   onPressed: () async {
-                    final updated =
-                        await showAiBubblePolicyDialog(dialogContext, _settings);
-                    if (updated != null && mounted) {
-                      setState(() => _settings = updated);
-                      setDialogState(() {});
+                    await Clipboard.setData(ClipboardData(text: prompt));
+                    if (dialogContext.mounted) {
+                      ScaffoldMessenger.of(dialogContext).showSnackBar(
+                        _quickFeedback('已复制含同步气泡清单的完整规范与当前模板'),
+                      );
                     }
                   },
-                  icon: const Icon(Icons.checklist_rtl, size: 16),
-                  label: Text('AI 可选气泡 ($allowedCount)'),
+                  icon: const Icon(Icons.copy_all_outlined),
+                  label: LText('复制精确规范 + 当前模板'),
                 ),
               ],
-            ),
-            content: workspaceDialogContent(
-              dialogContext,
-              maxWidth: 760,
-              maxHeight: 520,
-              child: SingleChildScrollView(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    LText(
-                      '以下内容使用当前界面的 AI 指南语言，并在末尾附加当前项目的真实顺序、原图尺寸、AI 允许使用的气泡清单及完整模板。',
-                      style: TextStyle(
-                        color: AppColors.pink,
-                        fontWeight: FontWeight.w700,
-                        height: 1.45,
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    SelectableText(
-                      prompt,
-                      style: const TextStyle(
-                          fontFamily: 'monospace', height: 1.5),
-                      contextMenuBuilder: buildAppTextContextMenu,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dialogContext),
-                child: LText('关闭'),
-              ),
-              FilledButton.icon(
-                onPressed: () async {
-                  await Clipboard.setData(ClipboardData(text: prompt));
-                  if (dialogContext.mounted) {
-                    ScaffoldMessenger.of(dialogContext).showSnackBar(
-                      _quickFeedback('完整规范、气泡白名单、图片顺序和当前模板已复制'),
-                    );
-                  }
-                },
-                icon: const Icon(Icons.copy_all_outlined),
-                label: LText('复制精确规范 + 当前模板'),
-              ),
-            ],
-          );
-        },
+            );
+          },
+        ),
       ),
     );
   }
@@ -6957,6 +7919,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   void _showHelp() => showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
+          scrollable: true,
           title: Row(
             children: [
               const Icon(Icons.menu_book_outlined, color: AppColors.pink),
@@ -6993,28 +7956,49 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final layoutMode = workspaceLayoutModeFor(MediaQuery.sizeOf(context));
     final desktop = layoutMode == WorkspaceLayoutMode.desktop;
     final portrait = layoutMode == WorkspaceLayoutMode.mobilePortrait;
-    return CallbackShortcuts(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          unawaited(_returnToProjects());
+        }
+      },
+      child: CallbackShortcuts(
       bindings: {
-        const SingleActivator(LogicalKeyboardKey.keyS, control: true):
-            _saveProject,
-        const SingleActivator(LogicalKeyboardKey.keyO, control: true):
-            _openProject,
-        const SingleActivator(LogicalKeyboardKey.keyZ, control: true): _undo,
-        const SingleActivator(LogicalKeyboardKey.keyY, control: true): _redo,
+        const SingleActivator(LogicalKeyboardKey.keyS, control: true): () {
+          if (!_processing && !_exporting) _saveProject();
+        },
+        const SingleActivator(LogicalKeyboardKey.keyO, control: true): () {
+          if (!_processing && !_exporting) _openProject();
+        },
+        const SingleActivator(LogicalKeyboardKey.keyZ, control: true): () {
+          if (!_processing && !_exporting && !_isTextInputFocused()) _undo();
+        },
+        const SingleActivator(LogicalKeyboardKey.keyY, control: true): () {
+          if (!_processing && !_exporting && !_isTextInputFocused()) _redo();
+        },
         const SingleActivator(LogicalKeyboardKey.keyD, control: true): () {
-          if (!_isTextInputFocused()) _duplicateSelection();
+          if (!_processing && !_exporting && !_isTextInputFocused()) {
+            _duplicateSelection();
+          }
         },
         const SingleActivator(LogicalKeyboardKey.delete): () {
-          if (!_isTextInputFocused()) _deleteSelection();
+          if (!_processing && !_exporting && !_isTextInputFocused()) {
+            _deleteSelection();
+          }
         },
         const SingleActivator(LogicalKeyboardKey.escape): () {
           if (_tailEditMode && !_isTextInputFocused()) {
             _setTailEditMode(false);
           }
         },
-        const SingleActivator(LogicalKeyboardKey.keyZ, meta: true): _undo,
+        const SingleActivator(LogicalKeyboardKey.keyZ, meta: true): () {
+          if (!_processing && !_exporting && !_isTextInputFocused()) _undo();
+        },
         const SingleActivator(LogicalKeyboardKey.keyZ,
-            control: true, shift: true): _redo,
+            control: true, shift: true): () {
+          if (!_processing && !_exporting && !_isTextInputFocused()) _redo();
+        },
       },
       child: Focus(
         focusNode: _commandFocus,
@@ -7043,6 +8027,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ),
         ),
       ),
+    ),
     );
   }
 
@@ -7633,10 +8618,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           minChildSize: .38,
           maxChildSize: .94,
           expand: false,
-          builder: (context, controller) => _mobileSheet(
-            child: _mobilePagePanel(
-              controller: controller,
-              onPageSelected: () => Navigator.pop(sheetContext),
+          builder: (context, controller) => ListenableBuilder(
+            listenable: _canvasRevision,
+            builder: (context, _) => _mobileSheet(
+              child: _mobilePagePanel(
+                controller: controller,
+                onPageSelected: () => Navigator.pop(sheetContext),
+              ),
             ),
           ),
         ),
@@ -7954,8 +8942,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             child: Row(
               children: [
                 Expanded(
-                  child: LText(
-                    '章节：第01话 初遇',
+                  child: Text(
+                    _projectName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontWeight: FontWeight.w800),
                   ),
                 ),
@@ -8465,8 +9455,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       child: Row(
                         children: [
                           Expanded(
-                            child: LText(
-                              '当前：第01话 · ${page.name}',
+                            child: Text(
+                              '$_projectName · ${page.name}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
@@ -9129,40 +10119,43 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   panEnabled: true,
                   scaleEnabled: true,
                   child: Center(
-                    child: ValueListenableBuilder<MouseCursor>(
-                      valueListenable: _canvasCursor,
-                      builder: (context, cursor, child) => MouseRegion(
-                        cursor: cursor,
-                        onHover: (event) {
-                          if (_dragMode != null) return;
-                          final nowMicros = DateTime.now().microsecondsSinceEpoch;
-                          if (nowMicros - _lastHoverMicros < 16000) return;
-                          _lastHoverMicros = nowMicros;
-                          final mode = interactionAt(event.localPosition)?.$3;
-                          if (mode != _hoverMode) {
-                            _hoverMode = mode;
-                            updateCanvasCursor();
-                          }
-                        },
-                        onExit: (_) {
-                          if (_dragMode == null && _hoverMode != null) {
-                            _hoverMode = null;
-                            updateCanvasCursor();
-                          }
-                        },
-                        child: child,
-                      ),
-                      child: Stack(
-                        clipBehavior: Clip.none,
-                        children: [
-                          DecoratedBox(
-                            decoration: BoxDecoration(
-                              border:
-                                  Border.all(color: AppColors.ink, width: 2),
-                              color: Colors.white,
-                            ),
-                            child: Padding(
-                              padding: const EdgeInsets.all(2),
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        DecoratedBox(
+                          decoration: BoxDecoration(
+                            border: Border.all(color: AppColors.ink, width: 2),
+                            color: Colors.white,
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.all(2),
+                            child: ValueListenableBuilder<MouseCursor>(
+                              valueListenable: _canvasCursor,
+                              builder: (context, cursor, child) => MouseRegion(
+                                cursor: cursor,
+                                onHover: (event) {
+                                  if (_dragMode != null) return;
+                                  final nowMicros =
+                                      DateTime.now().microsecondsSinceEpoch;
+                                  if (nowMicros - _lastHoverMicros < 16000) {
+                                    return;
+                                  }
+                                  _lastHoverMicros = nowMicros;
+                                  final mode =
+                                      interactionAt(event.localPosition)?.$3;
+                                  if (mode != _hoverMode) {
+                                    _hoverMode = mode;
+                                    updateCanvasCursor();
+                                  }
+                                },
+                                onExit: (_) {
+                                  if (_dragMode == null && _hoverMode != null) {
+                                    _hoverMode = null;
+                                    updateCanvasCursor();
+                                  }
+                                },
+                                child: child,
+                              ),
                               child: Listener(
                             behavior: HitTestBehavior.opaque,
                             onPointerDown: (event) {
@@ -9270,13 +10263,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                   details.localPosition.dx / sx,
                                   details.localPosition.dy / sy,
                                 );
+                                final rawAngle = math.atan2(
+                                      point.dy - center.dy,
+                                      point.dx - center.dx,
+                                    ) +
+                                    math.pi / 2;
+                                final normalizedAngle = rawAngle > math.pi
+                                    ? rawAngle - 2 * math.pi
+                                    : rawAngle;
                                 _replacePlacedImageDuringDrag(
                                   image.copyWith(
-                                    rotation: math.atan2(
-                                          point.dy - center.dy,
-                                          point.dx - center.dx,
-                                        ) +
-                                        math.pi / 2,
+                                    rotation: normalizedAngle,
                                   ),
                                 );
                                 return;
@@ -9683,6 +10680,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                 RepaintBoundary(
                                   child: ManagedPagePaint(
                                     key: ValueKey(page.pageId),
+                                    staticSliceRepaint: _staticSliceRevision,
                                     painter: PagePainter(
                                       page: page,
                                       paintBackground: false,
@@ -9764,9 +10762,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                         ),
                       ),
                     ),
+                        ),
                         ],
                       ),
-                    ),
                   ),
                 );
               },
@@ -11502,6 +12500,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 title: Text(label),
                 content: TextField(
                   controller: ctrl,
+                  contextMenuBuilder: buildAppTextContextMenu,
                   keyboardType: const TextInputType.numberWithOptions(
                     decimal: true,
                     signed: true,
@@ -12492,6 +13491,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               title: Text(label),
               content: TextField(
                 controller: controller,
+                contextMenuBuilder: buildAppTextContextMenu,
                 keyboardType: const TextInputType.numberWithOptions(
                   decimal: true,
                   signed: true,

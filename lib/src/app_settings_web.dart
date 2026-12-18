@@ -50,11 +50,15 @@ Future<void> saveAppSettings(AppSettings settings) async {
         )
         .toDart;
   } else {
+    final storage = _storage;
+    if (storage == null) {
+      throw StateError('浏览器本地存储不可用，无法保存设置');
+    }
     try {
-      _storage?.callMethod<JSAny?>(
+      storage.callMethod<JSAny?>(
           'setItem'.toJS, 'bcs-settings'.toJS, raw.toJS);
-    } catch (_) {
-      // Ignore private-browsing / quota storage errors.
+    } catch (error) {
+      throw StateError('浏览器本地存储写入失败（可能处于无痕模式或配额已满）：$error');
     }
   }
 }

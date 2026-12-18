@@ -4,9 +4,12 @@ import 'package:flutter/material.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import 'agent_activity_dialog.dart';
+import 'ai_bubble_policy.dart';
 import 'app_settings.dart';
 import 'app_localization.dart';
+import 'export_naming.dart';
 import 'models.dart';
+import 'text_context_menu.dart';
 import 'update_service.dart';
 
 /// A saved preference and an explicit, one-shot project edit request.
@@ -25,9 +28,11 @@ Future<AppSettingsDialogResult?> showAppSettingsDialog(
   BuildContext context,
   AppSettings initial, {
   bool canApplyTextSizeModeToCurrentProject = false,
+  void Function(AiBubblePolicy policy)? onAiBubblePolicySaved,
 }) async {
   var settings = initial;
   var applyToCurrentProject = false;
+  var exportNamingTouched = false;
   var saving = false;
   String? saveError;
   final formKey = GlobalKey<FormState>();
@@ -149,6 +154,7 @@ Future<AppSettingsDialogResult?> showAppSettingsDialog(
                             ? settings.defaultManualFontSize.toInt().toString()
                             : settings.defaultManualFontSize.toString(),
                         enabled: !saving,
+                        contextMenuBuilder: buildAppTextContextMenu,
                         keyboardType: const TextInputType.numberWithOptions(
                             decimal: true),
                         decoration: InputDecoration(
@@ -251,20 +257,96 @@ Future<AppSettingsDialogResult?> showAppSettingsDialog(
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       title: LText('导出文件添加 0001、0002 序号'),
-                      subtitle: LText('关闭后保留原文件名；同名图片会在覆盖前询问'),
+                      subtitle: LText('关闭后保留原文件名；也可在「批量导出」弹窗自定义命名格式与预设'),
                       value: settings.numberedExportNames,
                       onChanged: saving
                           ? null
                           : (value) => setDialogState(() {
+                                final targetPresetId = value
+                                    ? 'builtin-numbered'
+                                    : 'builtin-original';
+                                final targetRule = value
+                                    ? ExportNamingRule.defaultNumbered
+                                    : ExportNamingRule.defaultOriginal;
+                                exportNamingTouched = true;
                                 settings = settings.copyWith(
-                                    numberedExportNames: value);
+                                  numberedExportNames: value,
+                                  exportNaming: settings.exportNaming.copyWith(
+                                    activePresetId: targetPresetId,
+                                    activeRule: targetRule,
+                                  ),
+                                );
                               }),
+                    ),
+                    const SizedBox(height: 6),
+                    Builder(
+                      builder: (context) {
+                        final activePresetId = settings.exportNaming
+                            .effectivePresetId(
+                              fallbackNumbered: settings.numberedExportNames,
+                            );
+                        return DropdownButtonFormField<String>(
+                          key: ValueKey(
+                              'settings-export-preset-$activePresetId'),
+                          initialValue:
+                              activePresetId.isEmpty ? null : activePresetId,
+                          isExpanded: true,
+                          decoration: InputDecoration(
+                            labelText: tr('默认导出命名预设'),
+                            helperText: tr('可在批量导出弹窗新建/保存更多预设'),
+                            hintText: tr('当前使用自定义命名格式'),
+                          ),
+                          items: [
+                            for (final preset
+                                in settings.exportNaming.allPresets)
+                              DropdownMenuItem<String>(
+                                value: preset.id,
+                                child: Text(
+                                  preset.builtIn
+                                      ? preset.name
+                                      : '★ ${preset.name}',
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                          ],
+                          onChanged: saving
+                              ? null
+                              : (presetId) {
+                                  if (presetId == null) return;
+                                  final chosen = settings
+                                      .exportNaming.allPresets
+                                      .where((p) => p.id == presetId)
+                                      .firstOrNull;
+                                  if (chosen == null) return;
+                                  setDialogState(() {
+                                    final nextNumbered =
+                                        chosen.id == 'builtin-original'
+                                            ? false
+                                            : chosen.id == 'builtin-numbered'
+                                                ? true
+                                                : settings.numberedExportNames;
+                                    exportNamingTouched = true;
+                                    settings = settings.copyWith(
+                                      numberedExportNames: nextNumbered,
+                                      exportNaming:
+                                          settings.exportNaming.copyWith(
+                                        activePresetId: chosen.id,
+                                        activeRule: chosen.rule,
+                                      ),
+                                    );
+                                  });
+                                },
+                        );
+                      },
                     ),
                     const Divider(height: 28),
                     McpSettingsSection(
-                      onAiBubblePolicyChanged: (policy) => setDialogState(() {
-                        settings = settings.copyWith(aiBubblePolicy: policy);
-                      }),
+                      onAiBubblePolicyChanged: (policy) {
+                        onAiBubblePolicySaved?.call(policy);
+                        setDialogState(() {
+                          settings = settings.copyWith(aiBubblePolicy: policy);
+                        });
+                      },
                     ),
                     const Divider(height: 28),
                     const _UpdateSettingsSection(),
@@ -290,14 +372,37 @@ Future<AppSettingsDialogResult?> showAppSettingsDialog(
                         saveError = null;
                       });
                       try {
-                        await saveAppSettings(settings);
+                        // Re-read latest persisted settings so concurrent MCP
+                        // changes (e.g. aiBubblePolicy or user naming presets)
+                        // are never clobbered by stale dialog state.
+                        final latest = await loadAppSettings();
+                        final mergedExportNaming = exportNamingTouched
+                            ? latest.exportNaming.copyWith(
+                                activePresetId:
+                                    settings.exportNaming.activePresetId,
+                                clearActivePresetId:
+                                    settings.exportNaming.activePresetId ==
+                                        null,
+                                activeRule: settings.exportNaming.activeRule,
+                              )
+                            : latest.exportNaming;
+                        final toSave = latest.copyWith(
+                          languageCode: settings.languageCode,
+                          defaultTextSizeMode: settings.defaultTextSizeMode,
+                          defaultManualFontSize: settings.defaultManualFontSize,
+                          exportDirectory: settings.exportDirectory,
+                          askExportLocation: settings.askExportLocation,
+                          numberedExportNames: settings.numberedExportNames,
+                          exportNaming: mergedExportNaming,
+                        );
+                        await saveAppSettings(toSave);
                         AppLocaleController.instance
-                            .setLanguage(settings.languageCode);
+                            .setLanguage(toSave.languageCode);
                         if (context.mounted) {
                           Navigator.pop(
                             context,
                             AppSettingsDialogResult(
-                              settings: settings,
+                              settings: toSave,
                               applyTextSizeModeToCurrentProject:
                                   canApplyTextSizeModeToCurrentProject &&
                                       applyToCurrentProject,

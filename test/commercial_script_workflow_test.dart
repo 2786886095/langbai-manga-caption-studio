@@ -120,6 +120,14 @@ void main() {
     await _expectBoundImage(tester, firstPage, x: 120, y: 120);
     await tester.tap(find.text('返回修改'));
     await _drive(tester);
+    // Script editor stays open with the user's edited draft intact for fixing.
+    expect(find.text('当前字幕 / 导入草稿'), findsOneWidget);
+    expect(
+      tester.widget<TextField>(editor).controller!.text,
+      contains('MUST_NOT_APPLY'),
+    );
+    await tester.tap(find.text('取消'));
+    await _drive(tester);
 
     final reopened = await _openDraft(tester);
     // The draft regenerated from every live page must be byte-for-byte unchanged.

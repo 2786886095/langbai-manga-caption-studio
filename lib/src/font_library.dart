@@ -157,6 +157,7 @@ class FontLibrary extends ChangeNotifier {
   final Map<String, Future<void>> _registrations = {};
   final Map<String, String> _runtimeContent = {};
   final Map<String, Map<String, dynamic>> _preferences = {};
+  final Set<String> _pendingLegacyMigrationIds = {};
   bool _loaded = false;
   bool _fallbackFontsLoaded = false;
   Future<void>? _loading;
@@ -231,6 +232,9 @@ class FontLibrary extends ChangeNotifier {
             fileName: raw['fileName'] as String?, precomputedHash: hash);
         imported[id] = record;
         _assets[id] = FontAsset(record, bytes, metadata);
+        if (_storage.storesSeparateAssets) {
+          _pendingLegacyMigrationIds.add(id);
+        }
       } else {
         imported[id] = FontRecord(
             id: id,
@@ -453,13 +457,15 @@ class FontLibrary extends ChangeNotifier {
           records,
           assets,
           _preferences,
-          includeAssetIds:
-              _storage.storesSeparateAssets ? {id} : null,
+          includeAssetIds: _storage.storesSeparateAssets
+              ? {id, ..._pendingLegacyMigrationIds}
+              : null,
         ));
       } catch (_) {
         _registered.remove(record.runtimeFamily);
         rethrow;
       }
+      _pendingLegacyMigrationIds.clear();
       _records[id] = record;
       _assets[id] = asset;
       _indexRecord(record);
@@ -529,8 +535,11 @@ class FontLibrary extends ChangeNotifier {
         _records,
         _assets,
         prefs,
-        includeAssetIds: _storage.storesSeparateAssets ? const <String>{} : null,
+        includeAssetIds: _storage.storesSeparateAssets
+            ? Set<String>.of(_pendingLegacyMigrationIds)
+            : null,
       ));
+      _pendingLegacyMigrationIds.clear();
       _preferences[id] = prefs[id]!;
       final updatedRecord = record.copyWith(favorite: favorite, lastUsedAt: usedAt);
       _records[id] = updatedRecord;
@@ -547,24 +556,27 @@ class FontLibrary extends ChangeNotifier {
 
   Future<void> _loadFallbackFonts() async {
     await load();
+    final noto = recordFor(defaultBubbleFontFamily);
     final targets = <FontRecord>[
-      if (recordFor(defaultBubbleFontFamily) case final noto?) noto,
+      if (noto != null) noto,
       ..._fallbackRecords,
     ];
     var changed = false;
+    var allLoaded = targets.isNotEmpty;
     await Future.wait([
       for (final record in targets)
         () async {
           try {
-            final existing = _assets[record.id];
-            if (existing != null) {
-              if (!_registered.contains(record.runtimeFamily)) {
-                await _ensureRegistered(
-                    record.runtimeFamily, existing.bytes, record.id);
-                changed = true;
+            // Reuse getAsset() for primary bundled records (e.g. 17.7MB Noto Sans SC)
+            // so bytes are never double-loaded, double-hashed, or left out of _assets.
+            if (_records.containsKey(record.id)) {
+              final asset = await getAsset(record.id);
+              if (asset == null) {
+                allLoaded = false;
+                return;
               }
               if (_fallbackMetadata[record.runtimeFamily] == null) {
-                _fallbackMetadata[record.runtimeFamily] = existing.metadata;
+                _fallbackMetadata[record.runtimeFamily] = asset.metadata;
                 changed = true;
               }
               return;
@@ -574,7 +586,10 @@ class FontLibrary extends ChangeNotifier {
               return;
             }
             final path = record.assetPath;
-            if (path == null) return;
+            if (path == null) {
+              allLoaded = false;
+              return;
+            }
             final data = await _bundle.load(path);
             final bytes = data.buffer
                 .asUint8List(data.offsetInBytes, data.lengthInBytes)
@@ -587,11 +602,14 @@ class FontLibrary extends ChangeNotifier {
             _fallbackMetadata[record.runtimeFamily] = metadata;
             changed = true;
           } catch (_) {
-            // Fallback font registration is best-effort in stripped tests.
+            // Allow subsequent calls (e.g. export) to retry transient failures.
+            allLoaded = false;
           }
         }(),
     ]);
-    _fallbackFontsLoaded = true;
+    if (allLoaded) {
+      _fallbackFontsLoaded = true;
+    }
     if (changed) {
       _resolutionCache.clear();
       clearTextLayoutCache();
@@ -648,7 +666,9 @@ class FontLibrary extends ChangeNotifier {
       );
     }
     final asset = _assets[record.id];
-    if (asset == null) return null;
+    if (asset == null || !_registered.contains(record.runtimeFamily)) {
+      return null;
+    }
     final cacheKey = (record.id, text);
     final cached = _resolutionCache.remove(cacheKey);
     if (cached != null) {

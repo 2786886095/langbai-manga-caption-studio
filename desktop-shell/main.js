@@ -1,6 +1,7 @@
 const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
 const fs = require('fs/promises');
 const path = require('path');
+const { fileURLToPath } = require('node:url');
 const { createMcpBridge } = require('./mcp-bridge');
 
 const releasePageUrl = 'https://github.com/2786886095/langbai-manga-caption-studio/releases/latest';
@@ -12,6 +13,34 @@ let rendererMcpReady = false;
 let rendererReadyWaiters = [];
 let isQuitting = false;
 const approvedImagePaths = new Set();
+const approvedExportDirs = new Set();
+const deletedProjectIds = new Set();
+let settingsWriteQueue = Promise.resolve();
+
+function queueSettingsOp(task) {
+  const run = settingsWriteQueue.then(task, task);
+  settingsWriteQueue = run.then(() => {}, () => {});
+  return run;
+}
+
+function authorizeExportDirectory(dirPath) {
+  if (!dirPath || !path.isAbsolute(dirPath)) return;
+  approvedExportDirs.add(path.resolve(dirPath).toLowerCase());
+}
+
+async function isApprovedExportDirectory(dirPath) {
+  const resolved = path.resolve(dirPath).toLowerCase();
+  if (approvedExportDirs.has(resolved)) return true;
+  const settings = await readSettings();
+  if (settings.exportDirectory && path.isAbsolute(settings.exportDirectory)) {
+    const configured = path.resolve(settings.exportDirectory).toLowerCase();
+    if (resolved === configured) {
+      approvedExportDirs.add(configured);
+      return true;
+    }
+  }
+  return false;
+}
 
 function markRendererMcpReady(ready) {
   rendererMcpReady = Boolean(ready);
@@ -185,13 +214,14 @@ async function migrateInlineThumbnailsIfNeeded(directory, entries) {
       ...(item.thumbnailVersion ? { thumbnailVersion: item.thumbnailVersion } : {}),
     };
     if (typeof item.thumbnailBase64 === 'string' && item.thumbnailBase64.length > 0 && next.id) {
-      migrated = true;
       try {
         await writeProjectThumbnailFile(directory, next.id, item.thumbnailBase64);
         next.hasThumbnail = true;
         next.thumbnailVersion = next.thumbnailVersion || String(Date.now());
+        migrated = true;
       } catch {
-        // Keep entry readable even if thumbnail migration fails for one project.
+        // Keep inline thumbnail intact if migration fails so no thumbnail is lost.
+        next.thumbnailBase64 = item.thumbnailBase64;
       }
     }
     cleaned.push(next);
@@ -273,22 +303,40 @@ async function readSettings() {
   return {};
 }
 
+async function cleanStaleTempFilesInDir(dirPath, now) {
+  let entries;
+  try {
+    entries = await fs.readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.isFile() && /\.tmp-\d+-\d+(?:-\d+)?$/.test(entry.name)) {
+      const full = path.join(dirPath, entry.name);
+      try {
+        const st = await fs.stat(full);
+        if (now - st.mtimeMs > 60_000) await fs.rm(full, { force: true });
+      } catch {
+        // Ignore transient race.
+      }
+    }
+  }
+}
+
 async function runStartupStorageHousekeeping() {
   try {
     const directory = await projectDirectory();
     const now = Date.now();
+    await cleanStaleTempFilesInDir(app.getPath('userData'), now);
+    await cleanStaleTempFilesInDir(directory, now);
     const rootEntries = await fs.readdir(directory, { withFileTypes: true });
     for (const entry of rootEntries) {
-      if (entry.isFile() && /\.tmp-\d+-\d+(?:-\d+)?$/.test(entry.name)) {
-        const full = path.join(directory, entry.name);
-        try {
-          const st = await fs.stat(full);
-          if (now - st.mtimeMs > 60_000) await fs.rm(full, { force: true });
-        } catch {
-          // Ignore transient race.
-        }
-      } else if (entry.isDirectory()) {
-        const assetsDir = path.join(directory, entry.name, 'assets');
+      if (entry.isDirectory()) {
+        const projDir = path.join(directory, entry.name);
+        await cleanStaleTempFilesInDir(projDir, now);
+        const assetsDir = path.join(projDir, 'assets');
+        await cleanStaleTempFilesInDir(assetsDir, now);
+        await cleanStaleTempFilesInDir(path.join(projDir, 'images'), now);
         try {
           const assetEntries = await fs.readdir(assetsDir, { withFileTypes: true });
           const historyFiles = assetEntries
@@ -302,7 +350,11 @@ async function runStartupStorageHousekeeping() {
               if (raw && Array.isArray(raw.versions)) {
                 for (const v of raw.versions) {
                   if (v && typeof v.id === 'string' && v.id) {
-                    keep.add(`history-version-${storageName(v.id)}.bin`);
+                    const cleanId = storageName(v.id);
+                    const fileName = cleanId.startsWith('version-')
+                      ? `history-${cleanId}.bin`
+                      : `history-version-${cleanId}.bin`;
+                    keep.add(fileName);
                   }
                 }
               }
@@ -311,6 +363,10 @@ async function runStartupStorageHousekeeping() {
             }
           }
           if (keep.size === 0) continue;
+          // Defensive invariant: if valid catalog entries do not intersect any
+          // on-disk history file at all, abort cleanup rather than wiping history.
+          const hasIntersection = historyFiles.some((fileName) => keep.has(fileName));
+          if (!hasIntersection) continue;
           for (const fileName of historyFiles) {
             if (!keep.has(fileName)) {
               await fs.rm(path.join(assetsDir, fileName), { force: true }).catch(() => {});
@@ -444,6 +500,29 @@ function requestBuffer(request) {
   return Buffer.from(request.base64 || '', 'base64');
 }
 
+async function atomicWriteFile(filePath, bytes) {
+  return queuePathWrite(filePath, async () => {
+    atomicWriteSeq = (atomicWriteSeq + 1) % 1000000;
+    const temporaryPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${atomicWriteSeq}`;
+    try {
+      await fs.writeFile(temporaryPath, bytes);
+      await retryWindowsFs(() => fs.rename(temporaryPath, filePath));
+    } catch (error) {
+      await fs.rm(temporaryPath, { force: true }).catch(() => {});
+      throw error;
+    }
+  });
+}
+
+async function waitForPendingDiskWrites(timeoutMs = 5000) {
+  const pending = [catalogMutationQueue, settingsWriteQueue, ...pathWriteQueues.values()];
+  if (pending.length === 0) return;
+  await Promise.race([
+    Promise.allSettled(pending),
+    new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
 async function atomicWriteWithBackup(filePath, bytes) {
   return queuePathWrite(filePath, async () => {
     atomicWriteSeq = (atomicWriteSeq + 1) % 1000000;
@@ -538,7 +617,7 @@ async function createWindow() {
     let targetPath = '';
     try {
       if (url.startsWith('file://')) {
-        targetPath = path.resolve(new URL(url).pathname.replace(/^\/([A-Za-z]:)/, '$1')).toLowerCase();
+        targetPath = path.resolve(fileURLToPath(url)).toLowerCase();
       }
     } catch {
       targetPath = '';
@@ -581,9 +660,16 @@ function sanitizeFileName(rawName, fallback = 'export') {
     !cleaned
     || cleaned === '.'
     || cleaned === '..'
-    || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(cleaned)
+    || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\s*\.|$)/i.test(cleaned)
   ) {
     return fallback;
+  }
+  if (cleaned.length > 180) {
+    const ext = path.extname(cleaned);
+    if (ext && ext.length <= 12) {
+      return `${cleaned.slice(0, 180 - ext.length)}${ext}`;
+    }
+    return cleaned.slice(0, 180);
   }
   return cleaned;
 }
@@ -919,33 +1005,47 @@ ipcMain.handle('desktop:delete-project-asset', async (_event, request) => {
 });
 
 ipcMain.handle('desktop:save-project-image', async (_event, request) => {
+  if (deletedProjectIds.has(String(request.id))) return 'deleted';
   const directory = await projectDirectory();
   const imageDirectory = safeChildPath(directory, storageName(request.id), 'images');
   await fs.mkdir(imageDirectory, { recursive: true });
-  await fs.writeFile(
-    safeChildPath(imageDirectory, `${storageName(request.pageId)}.bin`),
-    requestBuffer(request),
-  );
+  const target = safeChildPath(imageDirectory, `${storageName(request.pageId)}.bin`);
+  const payload = requestBuffer(request);
+  try {
+    const existing = await fs.readFile(target);
+    if (existing.equals(payload)) return 'ok';
+    throw new Error(`项目原图 ${request.pageId} 不可变内容不一致，已拒绝覆盖`);
+  } catch (error) {
+    if (error && error.code !== 'ENOENT') throw error;
+  }
+  await atomicWriteFile(target, payload);
   return 'ok';
 });
 
 ipcMain.handle('desktop:save-project-asset', async (_event, request) => {
+  if (deletedProjectIds.has(String(request.id))) return 'deleted';
   const directory = await projectDirectory();
   const assetDirectory = safeChildPath(directory, storageName(request.id), 'assets');
   await fs.mkdir(assetDirectory, { recursive: true });
-  await fs.writeFile(
-    safeChildPath(assetDirectory, `${storageName(request.assetId)}.bin`),
-    requestBuffer(request),
-  );
+  const safeAssetId = storageName(request.assetId);
+  const target = safeChildPath(assetDirectory, `${safeAssetId}.bin`);
+  const payload = requestBuffer(request);
+  if (safeAssetId.includes('history-catalog')) {
+    await atomicWriteWithBackup(target, payload);
+  } else {
+    await atomicWriteFile(target, payload);
+  }
   return 'ok';
 });
 
 async function updateProjectCatalogAfterSave(directory, request, { coalesceRecentEdits = false } = {}) {
+  if (deletedProjectIds.has(String(request.id))) return;
   const hasNewThumb = typeof request.thumbnailBase64 === 'string' && request.thumbnailBase64.length > 0;
   if (hasNewThumb) {
     await writeProjectThumbnailFile(directory, request.id, request.thumbnailBase64);
   }
   await mutateProjectCatalog((catalog) => {
+    if (deletedProjectIds.has(String(request.id))) return null;
     const previous = catalog.find((project) => project.id === request.id);
     if (
       coalesceRecentEdits
@@ -971,6 +1071,7 @@ async function updateProjectCatalogAfterSave(directory, request, { coalesceRecen
 }
 
 ipcMain.handle('desktop:save-project-manifest', async (_event, request) => {
+  if (deletedProjectIds.has(String(request.id))) return 'deleted';
   const directory = await projectDirectory();
   const safeId = storageName(request.id);
   const projectPath = safeChildPath(directory, safeId);
@@ -984,6 +1085,7 @@ ipcMain.handle('desktop:save-project-manifest', async (_event, request) => {
 });
 
 ipcMain.handle('desktop:save-project-data', async (_event, request) => {
+  if (deletedProjectIds.has(String(request.id))) return 'deleted';
   const directory = await projectDirectory();
   const safeId = storageName(request.id);
   await atomicWriteWithBackup(
@@ -1007,6 +1109,7 @@ ipcMain.handle('desktop:load-project-edits', async (_event, request) => {
 });
 
 ipcMain.handle('desktop:save-project-edits', async (_event, request) => {
+  if (deletedProjectIds.has(String(request.id))) return 'deleted';
   const directory = await projectDirectory();
   const safeId = storageName(request.id);
   await atomicWriteWithBackup(
@@ -1018,20 +1121,22 @@ ipcMain.handle('desktop:save-project-edits', async (_event, request) => {
 });
 
 ipcMain.handle('desktop:delete-project', async (_event, request) => {
+  const projectId = String(request.id || '');
+  deletedProjectIds.add(projectId);
   const directory = await projectDirectory();
-  const safeId = storageName(request.id);
-  await mutateProjectCatalog((catalog) => catalog.filter((project) => project.id !== request.id));
-  await fs.rm(safeChildPath(directory, `${safeId}.bcs.json`), { force: true });
-  await fs.rm(safeChildPath(directory, `${safeId}.bcs.json.bak`), { force: true });
-  await fs.rm(safeChildPath(directory, `${safeId}.edits.json`), { force: true });
-  await fs.rm(safeChildPath(directory, `${safeId}.edits.json.bak`), { force: true });
-  await fs.rm(safeChildPath(directory, safeId), { recursive: true, force: true });
+  const safeId = storageName(projectId);
+  await mutateProjectCatalog((catalog) => catalog.filter((project) => project.id !== projectId));
+  await retryWindowsFs(() => fs.rm(safeChildPath(directory, `${safeId}.bcs.json`), { force: true }));
+  await retryWindowsFs(() => fs.rm(safeChildPath(directory, `${safeId}.bcs.json.bak`), { force: true }));
+  await retryWindowsFs(() => fs.rm(safeChildPath(directory, `${safeId}.edits.json`), { force: true }));
+  await retryWindowsFs(() => fs.rm(safeChildPath(directory, `${safeId}.edits.json.bak`), { force: true }));
+  await retryWindowsFs(() => fs.rm(safeChildPath(directory, safeId), { recursive: true, force: true }));
   return 'ok';
 });
 
 ipcMain.handle('desktop:get-settings', async () => JSON.stringify(await readSettings()));
 
-ipcMain.handle('desktop:save-settings', async (_event, request) => {
+ipcMain.handle('desktop:save-settings', async (_event, request) => queueSettingsOp(async () => {
   const existing = await readSettings();
   let incoming = {};
   try {
@@ -1051,12 +1156,15 @@ ipcMain.handle('desktop:save-settings', async (_event, request) => {
       ? { mcpPort: existing.mcpPort }
       : {}),
   };
+  if (merged.exportDirectory && path.isAbsolute(merged.exportDirectory)) {
+    authorizeExportDirectory(merged.exportDirectory);
+  }
   await atomicWriteWithBackup(
     path.join(app.getPath('userData'), 'settings.json'),
     Buffer.from(JSON.stringify(merged, null, 2), 'utf8'),
   );
   return 'ok';
-});
+}));
 
 ipcMain.handle('desktop:choose-export-directory', async () => {
   const t = await desktopTranslator();
@@ -1064,13 +1172,18 @@ ipcMain.handle('desktop:choose-export-directory', async () => {
     title: t('chooseDefaultFolder'),
     properties: ['openDirectory', 'createDirectory'],
   });
-  return result.canceled ? null : result.filePaths[0];
+  if (result.canceled || !result.filePaths[0]) return null;
+  authorizeExportDirectory(result.filePaths[0]);
+  return result.filePaths[0];
 });
 
 function safeExportTarget(directory, fileName) {
   if (!directory || !path.isAbsolute(directory)) throw new Error('导出目录无效');
   const safeName = sanitizeFileName(fileName, '');
   if (!safeName) throw new Error(`无效的导出文件名：${fileName}`);
+  if (!/\.png$/i.test(safeName)) {
+    throw new Error(`导出图片文件名必须以 .png 结尾：${fileName}`);
+  }
   return safeChildPath(directory, safeName);
 }
 
@@ -1082,6 +1195,7 @@ ipcMain.handle('desktop:choose-image-export-directory', async (_event, request =
     : null;
   if (configured && settings.askExportLocation === false) {
     await fs.mkdir(configured, { recursive: true });
+    authorizeExportDirectory(configured);
     return configured;
   }
   const initialDirectory = request.initialDirectory && path.isAbsolute(request.initialDirectory)
@@ -1092,11 +1206,14 @@ ipcMain.handle('desktop:choose-image-export-directory', async (_event, request =
     defaultPath: initialDirectory || undefined,
     properties: ['openDirectory', 'createDirectory'],
   });
-  return result.canceled ? null : result.filePaths[0];
+  if (result.canceled || !result.filePaths[0]) return null;
+  authorizeExportDirectory(result.filePaths[0]);
+  return result.filePaths[0];
 });
 
 ipcMain.handle('desktop:export-image-exists', async (_event, request) => {
   try {
+    if (!(await isApprovedExportDirectory(request.directory))) return false;
     await fs.access(safeExportTarget(request.directory, request.fileName));
     return true;
   } catch {
@@ -1105,6 +1222,9 @@ ipcMain.handle('desktop:export-image-exists', async (_event, request) => {
 });
 
 ipcMain.handle('desktop:write-export-image', async (_event, request) => {
+  if (!(await isApprovedExportDirectory(request.directory))) {
+    throw new Error('目标导出目录未经授权，请重新选择导出文件夹');
+  }
   const target = safeExportTarget(request.directory, request.fileName);
   await fs.mkdir(path.dirname(target), { recursive: true });
   if (!request.overwrite) {
@@ -1116,7 +1236,7 @@ ipcMain.handle('desktop:write-export-image', async (_event, request) => {
       throw error;
     }
   }
-  await fs.writeFile(target, requestBuffer(request));
+  await atomicWriteFile(target, requestBuffer(request));
   return target;
 });
 
@@ -1202,12 +1322,15 @@ if (!hasSingleInstanceLock) {
         }
       },
       readSettings,
-      saveSettings: async (nextSettings) => {
+      authorizeExportDirectory,
+      saveSettings: async (nextSettings) => queueSettingsOp(async () => {
+        const existing = await readSettings();
+        const merged = { ...existing, ...nextSettings };
         await atomicWriteWithBackup(
           path.join(app.getPath('userData'), 'settings.json'),
-          Buffer.from(JSON.stringify(nextSettings, null, 2), 'utf8'),
+          Buffer.from(JSON.stringify(merged, null, 2), 'utf8'),
         );
-      },
+      }),
     });
     void mcpBridge.start();
     void createWindow();
@@ -1218,11 +1341,12 @@ if (!hasSingleInstanceLock) {
   });
 
   app.on('before-quit', (event) => {
-    if (isQuitting || !mcpBridge) return;
+    if (isQuitting) return;
     isQuitting = true;
     event.preventDefault();
-    mcpBridge.stop().catch(() => {}).finally(() => {
-      app.exit(0);
+    const stopBridge = mcpBridge ? mcpBridge.stop().catch(() => {}) : Promise.resolve();
+    Promise.allSettled([stopBridge, waitForPendingDiskWrites(5000)]).finally(() => {
+      app.quit();
     });
   });
 

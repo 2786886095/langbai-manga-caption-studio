@@ -44,6 +44,9 @@ Future<String?> chooseImageExportDirectory({String? initialDirectory}) =>
       initialDirectory: initialDirectory,
     );
 
+Future<bool> canReuseExportDirectory(String directory) =>
+    implementation.canReuseExportDirectory(directory);
+
 /// Browser fallback acknowledges starting individual downloads, not disk writes.
 bool isBrowserDownloadExport(String target) =>
     target.startsWith('browser-download:');

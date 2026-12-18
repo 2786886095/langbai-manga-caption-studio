@@ -1024,7 +1024,11 @@ const MCP_TOOLS = [
           description: '可选：仅导出指定的 0-based 页面索引；省略则导出全部页面',
         },
         overwrite: { type: 'boolean', description: '是否覆盖同名已有图片（默认 true）' },
-        numbered: { type: 'boolean', description: '是否在文件名前加序号前缀 0001-（默认 true）' },
+        numbered: { type: 'boolean', description: '是否在文件名前加序号前缀 0001-（默认遵循用户设置或 true）' },
+        namingTemplate: { type: 'string', description: '可选：自定义导出文件名模板（如 "{1}{S}"、"P{01}{S}"、"{P}_{zN}{S}"）' },
+        presetId: { type: 'string', description: '可选：使用本机已保存的导出命名预设 ID 或名称' },
+        startNumber: { type: 'integer', description: '可选：配合 namingTemplate 时的起始序号（默认 1）' },
+        reverseOrder: { type: 'boolean', description: '可选：配合 namingTemplate 时是否倒序编号（默认 false）' },
       },
     },
   },
@@ -1181,6 +1185,7 @@ function createMcpBridge({
   onStatusUpdate,
   readSettings,
   saveSettings,
+  authorizeExportDirectory,
 }) {
   let server = null;
   let running = false;
@@ -1240,6 +1245,21 @@ function createMcpBridge({
   let activityPersistInFlight = null;
   let activityPersistDirty = false;
 
+  async function retryRenameWin(src, dst, attempts = 5) {
+    let delayMs = 20;
+    for (let i = 0; i < attempts; i++) {
+      try {
+        await fs.rename(src, dst);
+        return;
+      } catch (error) {
+        const retryable = error && (error.code === 'EPERM' || error.code === 'EBUSY' || error.code === 'EACCES');
+        if (!retryable || i === attempts - 1) throw error;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        delayMs = Math.min(200, delayMs * 2);
+      }
+    }
+  }
+
   async function persistActivitiesNow() {
     activityPersistSeq = (activityPersistSeq + 1) % 1000000;
     const payload = JSON.stringify({
@@ -1252,9 +1272,9 @@ function createMcpBridge({
     await fs.mkdir(path.dirname(activityLogPath), { recursive: true });
     await fs.writeFile(tmp, payload, 'utf8');
     try {
-      await fs.rename(tmp, activityLogPath);
+      await retryRenameWin(tmp, activityLogPath);
     } catch (error) {
-      await fs.rm(tmp, { force: true });
+      await fs.rm(tmp, { force: true }).catch(() => {});
       throw error;
     }
   }
@@ -1508,13 +1528,17 @@ function createMcpBridge({
         const resolved = requireAbsolutePath(args.filePath, '字幕脚本文件');
         const stat = await fs.stat(resolved);
         if (stat.size > MAX_IMPORT_SCRIPT_BYTES) throw new Error('字幕脚本文件过大');
-        args.script = await fs.readFile(resolved, 'utf8');
+        const rawText = await fs.readFile(resolved, 'utf8');
+        args.script = rawText.startsWith('\ufeff') ? rawText.slice(1) : rawText;
       }
       if (!args.script || !String(args.script).trim()) {
         throw new Error('请提供 script 文本或有效的 filePath');
       }
     } else if (tool === 'export_rendered_pages') {
       args.outputDir = requireAbsolutePath(args.outputDir, 'outputDir');
+      if (typeof authorizeExportDirectory === 'function') {
+        authorizeExportDirectory(args.outputDir);
+      }
     } else if (
       (tool === 'export_bcs_script'
         || tool === 'export_custom_bubble_pack'
@@ -1560,8 +1584,19 @@ function createMcpBridge({
       await fs.writeFile(target, Buffer.from(result.pngBase64, 'base64'));
       result.savedPath = target;
     } else if (tool === 'export_rendered_pages' && result.alreadyWritten === true) {
-      result.outputDir = requireAbsolutePath(rawArgs?.outputDir, 'outputDir');
-      result.exportedCount = Array.isArray(result.files) ? result.files.length : (result.exportedCount || 0);
+      const outDir = requireAbsolutePath(rawArgs?.outputDir, 'outputDir');
+      const rendered = Array.isArray(result.renderedFiles) ? result.renderedFiles : [];
+      result.outputDir = outDir;
+      result.files = Array.isArray(result.files)
+        ? result.files
+        : rendered.map((item) => ({
+            pageIndex: item.pageIndex,
+            pageId: item.pageId,
+            fileName: item.fileName,
+            path: path.join(outDir, path.basename(String(item.fileName || 'page.png'))),
+            sizeBytes: item.sizeBytes,
+          }));
+      result.exportedCount = result.files.length;
       delete result.alreadyWritten;
       delete result.renderedFiles;
     } else if (tool === 'export_rendered_pages' && Array.isArray(result.renderedFiles)) {
@@ -1575,7 +1610,7 @@ function createMcpBridge({
         let safeName = path.basename(String(item.fileName || 'page.png'))
           .replace(/[\x00-\x1f<>:"/\\|?*]/g, '_')
           .replace(/[. ]+$/g, '');
-        if (!safeName || safeName === '.' || safeName === '..' || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(safeName)) {
+        if (!safeName || safeName === '.' || safeName === '..' || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\s*\.|$)/i.test(safeName)) {
           safeName = `page_${written.length + 1}.png`;
         }
         const target = path.resolve(resolvedRoot, safeName);
@@ -1850,7 +1885,7 @@ function createMcpBridge({
       const timer = setTimeout(() => {
         const err = new Error('Request body timeout');
         err.statusCode = 408;
-        req.destroy();
+        req.pause();
         finish(err);
       }, 30000);
       req.on('data', (chunk) => {
@@ -1859,7 +1894,7 @@ function createMcpBridge({
         if (total > MAX_REQUEST_BODY_BYTES) {
           const err = new Error('Request payload too large');
           err.statusCode = 413;
-          req.destroy();
+          req.pause();
           finish(err);
           return;
         }
@@ -1958,6 +1993,7 @@ function createMcpBridge({
           raw = await readRequestBody(req);
         } catch (error) {
           const status = error?.statusCode === 413 ? 413 : error?.statusCode === 408 ? 408 : 400;
+          res.setHeader('Connection', 'close');
           return sendJson(res, status, {
             jsonrpc: '2.0',
             id: null,

@@ -27,17 +27,38 @@ class RevisionSaveQueue {
   bool get isDirty => _persistedRevision < _requestedRevision;
   Object? get lastError => _lastError;
 
-  Future<int> enqueue(int revision, RevisionWriter write) {
+  int _forceSeq = 0;
+  int _completedForceSeq = 0;
+
+  Future<int> enqueue(
+    int revision,
+    RevisionWriter write, {
+    bool force = false,
+  }) {
     if (revision < 0) throw ArgumentError.value(revision, 'revision');
-    if (revision <= _persistedRevision) {
+    if (!force && revision <= _persistedRevision) {
       return Future.value(_persistedRevision);
     }
     if (revision > _requestedRevision) _requestedRevision = revision;
-    final waiter = _RevisionWaiter(revision);
+    final token = force ? ++_forceSeq : 0;
+    final waiter = _RevisionWaiter(revision, forceToken: token);
     _waiters.add(waiter);
-    if ((_activeRevision == null || revision > _activeRevision!) &&
-        (_pending == null || revision >= _pending!.revision)) {
-      _pending = _PendingWrite(revision, write);
+    final shouldReplacePending = force ||
+        ((_activeRevision == null || revision > _activeRevision!) &&
+            (_pending == null ||
+                (!_pending!.force && revision >= _pending!.revision) ||
+                revision > _pending!.revision));
+    if (shouldReplacePending) {
+      final prev = _pending;
+      final effectiveForce = force || (prev?.force ?? false);
+      final effectiveForceToken =
+          prev != null && prev.forceToken > token ? prev.forceToken : token;
+      _pending = _PendingWrite(
+        revision,
+        write,
+        force: effectiveForce,
+        forceToken: effectiveForceToken,
+      );
     }
     _schedule();
     onStateChanged?.call();
@@ -45,14 +66,16 @@ class RevisionSaveQueue {
   }
 
   Future<int> flush() {
-    if (!isDirty) return Future.value(_persistedRevision);
+    if (!isDirty && _completedForceSeq >= _forceSeq && !_writing && !_scheduled && _pending == null) {
+      return Future.value(_persistedRevision);
+    }
     if (!_writing && !_scheduled && _pending == null) {
       return Future<int>.error(
         _lastError ?? StateError('Requested revision has not been persisted'),
         _lastErrorStack,
       );
     }
-    final waiter = _RevisionWaiter(_requestedRevision);
+    final waiter = _RevisionWaiter(_requestedRevision, forceToken: _forceSeq);
     _waiters.add(waiter);
     _schedule();
     return waiter.completer.future;
@@ -81,13 +104,16 @@ class RevisionSaveQueue {
           if (task.revision > _persistedRevision) {
             _persistedRevision = task.revision;
           }
+          if (task.forceToken > _completedForceSeq) {
+            _completedForceSeq = task.forceToken;
+          }
           _lastError = null;
           _lastErrorStack = null;
-          _completeThrough(_persistedRevision);
+          _completeThrough(_persistedRevision, _completedForceSeq);
         } catch (error, stack) {
           _lastError = error;
           _lastErrorStack = stack;
-          _failThrough(task.revision, error, stack);
+          _failThrough(task.revision, task.forceToken, error, stack);
         }
         _activeRevision = null;
         onStateChanged?.call();
@@ -102,7 +128,8 @@ class RevisionSaveQueue {
             StateError('Requested revision has not been persisted');
         final stack = _lastErrorStack ?? StackTrace.current;
         for (final waiter in orphaned) {
-          if (waiter.revision <= _persistedRevision) {
+          if (waiter.revision <= _persistedRevision &&
+              waiter.forceToken <= _completedForceSeq) {
             waiter.completer.complete(_persistedRevision);
           } else {
             waiter.completer.completeError(err, stack);
@@ -114,17 +141,32 @@ class RevisionSaveQueue {
     }
   }
 
-  void _completeThrough(int revision) {
-    final completed = _waiters.where((w) => w.revision <= revision).toList();
-    _waiters.removeWhere((w) => w.revision <= revision);
+  void _completeThrough(int revision, int completedForceSeq) {
+    final completed = _waiters
+        .where((w) =>
+            w.revision <= revision && w.forceToken <= completedForceSeq)
+        .toList();
+    _waiters.removeWhere(
+        (w) => w.revision <= revision && w.forceToken <= completedForceSeq);
     for (final waiter in completed) {
       waiter.completer.complete(revision);
     }
   }
 
-  void _failThrough(int revision, Object error, StackTrace stack) {
-    final failed = _waiters.where((w) => w.revision <= revision).toList();
-    _waiters.removeWhere((w) => w.revision <= revision);
+  void _failThrough(
+    int revision,
+    int forceToken,
+    Object error,
+    StackTrace stack,
+  ) {
+    final failed = _waiters
+        .where((w) =>
+            w.revision <= revision &&
+            (w.forceToken == 0 || w.forceToken <= forceToken))
+        .toList();
+    _waiters.removeWhere((w) =>
+        w.revision <= revision &&
+        (w.forceToken == 0 || w.forceToken <= forceToken));
     for (final waiter in failed) {
       waiter.completer.completeError(error, stack);
     }
@@ -132,13 +174,21 @@ class RevisionSaveQueue {
 }
 
 class _PendingWrite {
-  const _PendingWrite(this.revision, this.write);
+  const _PendingWrite(
+    this.revision,
+    this.write, {
+    this.force = false,
+    this.forceToken = 0,
+  });
   final int revision;
   final RevisionWriter write;
+  final bool force;
+  final int forceToken;
 }
 
 class _RevisionWaiter {
-  _RevisionWaiter(this.revision);
+  _RevisionWaiter(this.revision, {this.forceToken = 0});
   final int revision;
+  final int forceToken;
   final completer = Completer<int>();
 }

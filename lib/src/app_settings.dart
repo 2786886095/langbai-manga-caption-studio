@@ -1,4 +1,5 @@
 import 'ai_bubble_policy.dart';
+import 'export_naming.dart';
 import 'models.dart' show TextSizeMode, TextStyleLimits;
 
 import 'app_settings_io.dart'
@@ -13,6 +14,7 @@ class AppSettings {
     this.defaultTextSizeMode = TextSizeMode.fit,
     this.defaultManualFontSize = 34,
     this.aiBubblePolicy = const AiBubblePolicy(),
+    this.exportNaming = const ExportNamingSettings(),
   });
 
   final String exportDirectory;
@@ -24,6 +26,7 @@ class AppSettings {
   final TextSizeMode defaultTextSizeMode;
   final double defaultManualFontSize;
   final AiBubblePolicy aiBubblePolicy;
+  final ExportNamingSettings exportNaming;
 
   AppSettings copyWith({
     String? exportDirectory,
@@ -33,6 +36,7 @@ class AppSettings {
     TextSizeMode? defaultTextSizeMode,
     double? defaultManualFontSize,
     AiBubblePolicy? aiBubblePolicy,
+    ExportNamingSettings? exportNaming,
   }) =>
       AppSettings(
         exportDirectory: exportDirectory ?? this.exportDirectory,
@@ -44,6 +48,7 @@ class AppSettings {
             ? this.defaultManualFontSize
             : _readManualFontSize(defaultManualFontSize),
         aiBubblePolicy: aiBubblePolicy ?? this.aiBubblePolicy,
+        exportNaming: exportNaming ?? this.exportNaming,
       );
 
   factory AppSettings.fromJson(Map<String, dynamic> json) => AppSettings(
@@ -68,6 +73,15 @@ class AppSettings {
                     Map<String, dynamic>.from(json['aiBubblePolicy'] as Map),
                   )
                 : const AiBubblePolicy(),
+        exportNaming: json['exportNaming'] is Map<String, dynamic>
+            ? ExportNamingSettings.fromJson(
+                json['exportNaming'] as Map<String, dynamic>,
+              )
+            : json['exportNaming'] is Map
+                ? ExportNamingSettings.fromJson(
+                    Map<String, dynamic>.from(json['exportNaming'] as Map),
+                  )
+                : const ExportNamingSettings(),
       );
 
   Map<String, Object?> toJson() => {
@@ -79,6 +93,7 @@ class AppSettings {
         'defaultManualFontSize': defaultManualFontSize,
         if (aiBubblePolicy.isCustomized)
           'aiBubblePolicy': aiBubblePolicy.toJson(),
+        if (exportNaming.isCustomized) 'exportNaming': exportNaming.toJson(),
       };
 }
 

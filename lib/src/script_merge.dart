@@ -10,9 +10,17 @@ class ScriptImportOptions {
 
 /// Three-way field merge. Unchanged draft fields must never overwrite a newer
 /// document or round hand-adjusted coordinates to exported integers.
-List<BubblePlacement> mergeScriptPlacements(List<BubblePlacement> current,
-    List<BubblePlacement> generated, List<CaptionLine> baseline,
-    {ScriptImportOptions options = const ScriptImportOptions()}) {
+List<BubblePlacement> mergeScriptPlacements(
+  List<BubblePlacement> current,
+  List<BubblePlacement> generated,
+  List<CaptionLine> baseline, {
+  ScriptImportOptions options = const ScriptImportOptions(),
+  int scriptVersion = 3,
+  Map<String, BubblePlacement>? globalCurrentById,
+  Map<String, CaptionLine>? globalBaselineById,
+  Set<String>? globalIncomingIds,
+}) {
+  final isV3OrNewer = scriptVersion >= 3;
   final byId = {
     for (final b in current)
       if (b.caption.bubbleId.isNotEmpty) b.caption.bubbleId: b
@@ -21,17 +29,14 @@ List<BubblePlacement> mergeScriptPlacements(List<BubblePlacement> current,
     for (final c in baseline)
       if (c.bubbleId.isNotEmpty) c.bubbleId: c
   };
-  final result = <BubblePlacement>[];
   T pick<T>(T old, T incoming, T? original, bool enabled) =>
       enabled && incoming != original ? incoming : old;
-  for (final incoming in generated) {
-    final old =
-        incoming.caption.bubbleId.isEmpty ? null : byId[incoming.caption.bubbleId];
-    if (old == null) {
-      if (options.text) result.add(incoming);
-      continue;
-    }
-    final before = originals[incoming.caption.bubbleId];
+
+  BubblePlacement mergeOne(
+    BubblePlacement old,
+    BubblePlacement incoming,
+    CaptionLine? before,
+  ) {
     final spec = incoming.caption.layout;
     final initial = before?.layout;
     final fontChanged = options.style &&
@@ -77,7 +82,7 @@ List<BubblePlacement> mergeScriptPlacements(List<BubblePlacement> current,
         ((spec?.y != null && spec?.y != initial?.y) ||
             (spec?.yPercent != null && spec?.yPercent != initial?.yPercent) ||
             (preset != null && preset != initial?.positionPreset));
-    result.add(old.copyWith(
+    return old.copyWith(
       caption: old.caption.copyWith(
           speaker: pick(old.caption.speaker, incoming.caption.speaker,
               before?.speaker, options.text),
@@ -95,13 +100,14 @@ List<BubblePlacement> mergeScriptPlacements(List<BubblePlacement> current,
           : pick(old.tailDirection, incoming.tailDirection,
               initial?.tailDirection, options.style),
       tailStyle: spec?.tailStyle == null
-          ? (options.style && initial?.tailStyle != null
+          ? (isV3OrNewer && options.style && initial?.tailStyle != null
               ? TailStyle.auto
               : old.tailStyle)
           : pick(old.tailStyle, incoming.tailStyle, initial?.tailStyle,
               options.style),
       customTailStyleId: spec?.customTailStyleId == null
-          ? (options.style &&
+          ? (isV3OrNewer &&
+                  options.style &&
                   (initial?.customTailStyleId != null ||
                       (spec?.tailStyle != null &&
                           spec!.tailStyle != TailStyle.custom &&
@@ -111,44 +117,44 @@ List<BubblePlacement> mergeScriptPlacements(List<BubblePlacement> current,
           : pick(old.customTailStyleId, incoming.customTailStyleId,
               initial?.customTailStyleId, options.style),
       tailLength: spec?.tailLength == null
-          ? (options.style && initial?.tailLength != null
+          ? (isV3OrNewer && options.style && initial?.tailLength != null
               ? TextStyleLimits.defaultTailLength
               : old.tailLength)
           : pick(old.tailLength, incoming.tailLength, initial?.tailLength,
               options.style),
       tailTipOffsetX: spec?.tailTipOffsetX == null
-          ? (options.geometry && initial?.tailTipOffsetX != null
+          ? (isV3OrNewer && options.geometry && initial?.tailTipOffsetX != null
               ? null
               : old.tailTipOffsetX)
           : pick(old.tailTipOffsetX, incoming.tailTipOffsetX,
               initial?.tailTipOffsetX, options.geometry),
       tailTipOffsetY: spec?.tailTipOffsetY == null
-          ? (options.geometry && initial?.tailTipOffsetY != null
+          ? (isV3OrNewer && options.geometry && initial?.tailTipOffsetY != null
               ? null
               : old.tailTipOffsetY)
           : pick(old.tailTipOffsetY, incoming.tailTipOffsetY,
               initial?.tailTipOffsetY, options.geometry),
       tailBaseAngle: spec?.tailBaseAngle == null
-          ? (options.geometry && initial?.tailBaseAngle != null
+          ? (isV3OrNewer && options.geometry && initial?.tailBaseAngle != null
               ? null
               : old.tailBaseAngle)
           : pick(old.tailBaseAngle, incoming.tailBaseAngle,
               initial?.tailBaseAngle, options.geometry),
       tailBend: spec?.tailBend == null
-          ? (options.style && initial?.tailBend != null
+          ? (isV3OrNewer && options.style && initial?.tailBend != null
               ? TextStyleLimits.defaultTailBend
               : old.tailBend)
           : pick(old.tailBend, incoming.tailBend, initial?.tailBend,
               options.style),
       tailWidth: spec?.tailWidth == null
-          ? (options.style && initial?.tailWidth != null
+          ? (isV3OrNewer && options.style && initial?.tailWidth != null
               ? TextStyleLimits.defaultTailWidth
               : old.tailWidth)
           : pick(old.tailWidth, incoming.tailWidth, initial?.tailWidth,
               options.style),
       customBubbleStyleId: spec?.customBubbleStyleId == null
           ? (options.style &&
-                  (initial?.customBubbleStyleId != null ||
+                  ((isV3OrNewer && initial?.customBubbleStyleId != null) ||
                       (spec?.shape != null &&
                           spec!.shape != BubbleShape.custom &&
                           spec.shape != initial?.shape))
@@ -208,14 +214,70 @@ List<BubblePlacement> mergeScriptPlacements(List<BubblePlacement> current,
           : pick(old.textAlign, incoming.textAlign, initial?.textAlign,
               options.style),
       styleId: spec?.styleId == null
-          ? (options.style && initial?.styleId != null ? null : old.styleId)
+          ? (isV3OrNewer && options.style && initial?.styleId != null
+              ? null
+              : old.styleId)
           : pick(
               old.styleId, incoming.styleId, initial?.styleId, options.style),
-    ));
+    );
   }
+
+  // When text/membership import is disabled, never add, remove, or migrate
+  // bubbles across pages — only patch style/geometry of bubbles already on
+  // this page in their existing order.
   if (!options.text) {
-    final ids = result.map((b) => b.caption.bubbleId).toSet();
-    result.addAll(current.where((b) => !ids.contains(b.caption.bubbleId)));
+    final generatedById = {
+      for (final inc in generated)
+        if (inc.caption.bubbleId.isNotEmpty) inc.caption.bubbleId: inc,
+    };
+    return [
+      for (final old in current)
+        if (generatedById[old.caption.bubbleId] case final incoming?)
+          mergeOne(
+            old,
+            incoming,
+            originals[old.caption.bubbleId] ??
+                globalBaselineById?[old.caption.bubbleId],
+          )
+        else
+          old,
+    ];
+  }
+
+  final result = <BubblePlacement>[];
+  for (final incoming in generated) {
+    final id = incoming.caption.bubbleId;
+    final old = id.isEmpty ? null : (byId[id] ?? globalCurrentById?[id]);
+    final before =
+        id.isEmpty ? null : (originals[id] ?? globalBaselineById?[id]);
+    if (old == null) {
+      // If a bubble existed in the draft baseline, was deleted concurrently in
+      // `current`, and was left unchanged in the draft, do not resurrect it.
+      if (before != null &&
+          incoming.caption.text == before.text &&
+          incoming.caption.speaker == before.speaker) {
+        continue;
+      }
+      result.add(incoming);
+      continue;
+    }
+    result.add(mergeOne(old, incoming, before));
+  }
+  final resultIds = result.map((b) => b.caption.bubbleId).toSet();
+  final baselineIds = <String>{
+    for (final c in baseline)
+      if (c.bubbleId.isNotEmpty) c.bubbleId,
+    if (globalBaselineById != null) ...globalBaselineById.keys,
+  };
+  for (final b in current) {
+    final id = b.caption.bubbleId;
+    if (id.isNotEmpty &&
+        !resultIds.contains(id) &&
+        !baselineIds.contains(id) &&
+        !(globalIncomingIds?.contains(id) ?? false)) {
+      result.add(b);
+      resultIds.add(id);
+    }
   }
   return result;
 }

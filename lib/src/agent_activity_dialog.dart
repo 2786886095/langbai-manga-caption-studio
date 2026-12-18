@@ -12,6 +12,8 @@ import 'app_theme.dart';
 import 'custom_bubble_library.dart';
 import 'file_gateway.dart';
 import 'mcp_bridge.dart';
+import 'models.dart';
+import 'text_context_menu.dart';
 
 /// Builds a ready-to-paste onboarding prompt + MCP connection protocol
 /// snippet that users can hand directly to any external AI Agent.
@@ -199,11 +201,50 @@ class _AgentActivityDialogState extends State<_AgentActivityDialog> {
   bool _actionBannerError = false;
   bool _actionBusy = false;
 
-  Future<void> _runTimelineAction(Future<String?> Function() action) async {
+  Future<void> _runTimelineAction(
+    Future<String?> Function({bool forceOverwrite}) action,
+  ) async {
     if (_actionBusy) return;
     setState(() => _actionBusy = true);
     try {
-      final msg = await action();
+      String? msg;
+      try {
+        msg = await action(forceOverwrite: false);
+      } on AgentTimelineConflictException catch (conflict) {
+        if (!mounted) return;
+        final confirm = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: LText('检测到后续人工修改'),
+            content: SingleChildScrollView(
+              child: Text(
+                '${conflict.message}\n\n继续覆盖会恢复到该 AI 操作节点的整份快照（覆盖后仍可用 Ctrl+Z 撤销）。是否继续？',
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: LText('取消'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(backgroundColor: AppColors.warning),
+                onPressed: () => Navigator.pop(ctx, true),
+                child: LText('仍要覆盖恢复'),
+              ),
+            ],
+          ),
+        );
+        if (confirm != true || !mounted) return;
+        final lockedId = conflict.activityId;
+        if (lockedId != null && lockedId.isNotEmpty) {
+          final controller = McpBridgeController.instance;
+          msg = conflict.isRevert
+              ? await controller.revertActivity(lockedId, forceOverwrite: true)
+              : await controller.restoreActivity(lockedId, forceOverwrite: true);
+        } else {
+          msg = await action(forceOverwrite: true);
+        }
+      }
       if (mounted && msg != null && msg.isNotEmpty) {
         setState(() {
           _actionBanner = msg;
@@ -222,14 +263,40 @@ class _AgentActivityDialogState extends State<_AgentActivityDialog> {
     }
   }
 
-  @override
-  void initState() {
-    super.initState();
+  void _onPolicyRevisionChanged() {
+    final latest = McpBridgeController.instance.latestPolicy;
+    if (latest != null && mounted) {
+      setState(() => _policy = latest);
+      return;
+    }
     loadAppSettings().then((settings) {
       if (mounted) {
         setState(() => _policy = settings.aiBubblePolicy);
       }
     });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    McpBridgeController.instance.policyRevision
+        .addListener(_onPolicyRevisionChanged);
+    final cached = McpBridgeController.instance.latestPolicy;
+    if (cached != null) {
+      _policy = cached;
+    }
+    loadAppSettings().then((settings) {
+      if (mounted) {
+        setState(() => _policy = settings.aiBubblePolicy);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    McpBridgeController.instance.policyRevision
+        .removeListener(_onPolicyRevisionChanged);
+    super.dispose();
   }
 
   Future<void> _copyText(String text, String label) async {
@@ -670,8 +737,12 @@ class _AgentActivityDialogState extends State<_AgentActivityDialog> {
                                   child: SingleChildScrollView(
                                     child: SelectableText(
                                       previewText,
+                                      contextMenuBuilder:
+                                          buildAppTextContextMenu,
                                       style: const TextStyle(
                                         fontFamily: 'monospace',
+                                        fontFamilyFallback:
+                                            appUiFontFamilyFallback,
                                         fontSize: 11,
                                         height: 1.35,
                                       ),
@@ -715,6 +786,7 @@ class _AgentActivityDialogState extends State<_AgentActivityDialog> {
                       height: 36,
                       child: TextField(
                         onChanged: (v) => setState(() => _query = v.trim()),
+                        contextMenuBuilder: buildAppTextContextMenu,
                         style: const TextStyle(fontSize: 12),
                         decoration: InputDecoration(
                           isDense: true,
@@ -1025,9 +1097,12 @@ class _AgentActivityDialogState extends State<_AgentActivityDialog> {
                                                 onPressed: _actionBusy
                                                     ? null
                                                     : () => _runTimelineAction(
-                                                          () => controller
-                                                              .revertActivity(
+                                                          ({bool forceOverwrite = false}) =>
+                                                              controller
+                                                                  .revertActivity(
                                                             entry.id,
+                                                            forceOverwrite:
+                                                                forceOverwrite,
                                                           ),
                                                         ),
                                                 icon: const Icon(
@@ -1060,9 +1135,12 @@ class _AgentActivityDialogState extends State<_AgentActivityDialog> {
                                                   onPressed: _actionBusy
                                                       ? null
                                                       : () => _runTimelineAction(
-                                                            () => controller
-                                                                .restoreActivity(
+                                                            ({bool forceOverwrite = false}) =>
+                                                                controller
+                                                                    .restoreActivity(
                                                               entry.id,
+                                                              forceOverwrite:
+                                                                  forceOverwrite,
                                                             ),
                                                           ),
                                                   icon: const Icon(
@@ -1096,9 +1174,12 @@ class _AgentActivityDialogState extends State<_AgentActivityDialog> {
                                                   onPressed: _actionBusy
                                                       ? null
                                                       : () => _runTimelineAction(
-                                                            () => controller
-                                                                .restoreActivity(
+                                                            ({bool forceOverwrite = false}) =>
+                                                                controller
+                                                                    .restoreActivity(
                                                               entry.id,
+                                                              forceOverwrite:
+                                                                  forceOverwrite,
                                                             ),
                                                           ),
                                                   icon: const Icon(
@@ -1144,8 +1225,12 @@ class _AgentActivityDialogState extends State<_AgentActivityDialog> {
                                             child: SelectableText(
                                               const JsonEncoder.withIndent('  ')
                                                   .convert(entry.args),
+                                              contextMenuBuilder:
+                                                  buildAppTextContextMenu,
                                               style: const TextStyle(
                                                 fontFamily: 'monospace',
+                                                fontFamilyFallback:
+                                                    appUiFontFamilyFallback,
                                                 fontSize: 11,
                                               ),
                                             ),
@@ -1192,7 +1277,10 @@ class _AgentActivityDialogState extends State<_AgentActivityDialog> {
                     onPressed: !canUndo || _actionBusy
                         ? null
                         : () => _runTimelineAction(
-                              () => controller.performAiUndo(),
+                              ({bool forceOverwrite = false}) =>
+                                  controller.performAiUndo(
+                                forceOverwrite: forceOverwrite,
+                              ),
                             ),
                     icon: const Icon(Icons.undo, size: 16),
                     label: LText(
@@ -1207,7 +1295,10 @@ class _AgentActivityDialogState extends State<_AgentActivityDialog> {
                     onPressed: !canRedo || _actionBusy
                         ? null
                         : () => _runTimelineAction(
-                              () => controller.performAiRedo(),
+                              ({bool forceOverwrite = false}) =>
+                                  controller.performAiRedo(
+                                forceOverwrite: forceOverwrite,
+                              ),
                             ),
                     icon: const Icon(Icons.redo, size: 16),
                     label: LText(
@@ -1423,6 +1514,7 @@ class _McpSettingsSectionState extends State<McpSettingsSection> {
                     child: TextField(
                       controller: _portController,
                       enabled: !_busy,
+                      contextMenuBuilder: buildAppTextContextMenu,
                       keyboardType: TextInputType.number,
                       decoration: InputDecoration(
                         isDense: true,
@@ -1475,7 +1567,12 @@ class _McpSettingsSectionState extends State<McpSettingsSection> {
                   _showHttpSnippet
                       ? status.httpConfigSnippet
                       : status.stdioConfigSnippet,
-                  style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
+                  contextMenuBuilder: buildAppTextContextMenu,
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontFamilyFallback: appUiFontFamilyFallback,
+                    fontSize: 11,
+                  ),
                 ),
               ),
               const SizedBox(height: 8),

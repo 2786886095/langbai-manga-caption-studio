@@ -26,11 +26,28 @@ String _errorName(Object error) {
   }
 }
 
+final RegExp _reservedWindowsFileName = RegExp(
+  r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\s*\.|$)',
+  caseSensitive: false,
+);
+
 String _safeFileName(String name) {
-  final cleaned = name
+  var cleaned = name
       .replaceAll(RegExp(r'[\x00-\x1f\\/:*?"<>|]'), '_')
-      .replaceAll(RegExp(r'[. ]+$'), '');
+      .replaceAll(RegExp(r'^[. ]+|[. ]+$'), '');
   if (cleaned.isEmpty || cleaned == '.' || cleaned == '..') return 'export';
+  if (_reservedWindowsFileName.hasMatch(cleaned)) {
+    cleaned = '_$cleaned';
+  }
+  if (cleaned.length > 180) {
+    final dot = cleaned.lastIndexOf('.');
+    if (dot > 0 && cleaned.length - dot <= 12) {
+      final ext = cleaned.substring(dot);
+      cleaned = '${cleaned.substring(0, 180 - ext.length)}$ext';
+    } else {
+      cleaned = cleaned.substring(0, 180);
+    }
+  }
   return cleaned;
 }
 
@@ -219,6 +236,9 @@ Future<String?> chooseImageExportDirectory({String? initialDirectory}) async {
       final token =
           'browser-directory:${++_directorySequence}:${Uri.encodeComponent(name)}';
       _directoryHandles[token] = handle;
+      while (_directoryHandles.length > 16) {
+        _directoryHandles.remove(_directoryHandles.keys.first);
+      }
       return token;
     } catch (error) {
       if (_errorName(error) == 'AbortError') return null;
@@ -256,7 +276,7 @@ Future<bool> exportImageExists(String directory, String fileName) async {
   }
   final request = <String, Object>{
     'directory': directory,
-    'fileName': fileName,
+    'fileName': _safeFileName(fileName),
   }.jsify()!;
   final promise = bridge.callMethod<JSPromise<JSAny?>>(
     'exportImageExists'.toJS,
@@ -341,3 +361,11 @@ Future<List<String>> listBrowserExportFiles(String target) async {
 }
 
 bool get supportsIndividualBrowserDownloads => _desktopBridge == null;
+
+Future<bool> canReuseExportDirectory(String directory) async {
+  final trimmed = directory.trim();
+  if (trimmed.isEmpty) return false;
+  // On Electron desktop web, configured exportDirectory is auto-authorized by
+  // isApprovedExportDirectory; plain browsers require File System Access pick.
+  return _desktopBridge != null;
+}

@@ -36,7 +36,7 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
   Timer? _updatePoll;
   final Map<String, ({String key, Uint8List bytes})> _thumbnailCache = {};
   final Set<String> _thumbnailLoading = <String>{};
-  final Set<String> _thumbnailMissing = <String>{};
+  final Map<String, String> _thumbnailMissing = <String, String>{};
 
   @override
   void initState() {
@@ -101,8 +101,18 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
         await _refresh();
         if (open && mounted) {
           if (Navigator.of(context).canPop()) {
+            await McpBridgeController.instance
+                .flushActiveWorkspaceBeforeSwitch();
+            if (!mounted) {
+              return {
+                'projectId': project.id,
+                'projectName': project.name,
+                'opened': false,
+                'summary': '已新建工程「${project.name}」',
+              };
+            }
             Navigator.of(context).popUntil((route) => route.isFirst);
-            await Future<void>.delayed(const Duration(milliseconds: 120));
+            await McpBridgeController.instance.waitForWorkspaceDisposed();
           }
           if (mounted) {
             unawaited(_openProject(project));
@@ -147,8 +157,17 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
         }
         if (mounted) {
           if (Navigator.of(context).canPop()) {
+            await McpBridgeController.instance
+                .flushActiveWorkspaceBeforeSwitch();
+            if (!mounted) {
+              return {
+                'projectId': matched.id,
+                'projectName': matched.name,
+                'summary': '已打开工程「${matched.name}」',
+              };
+            }
             Navigator.of(context).popUntil((route) => route.isFirst);
-            await Future<void>.delayed(const Duration(milliseconds: 120));
+            await McpBridgeController.instance.waitForWorkspaceDisposed();
           }
           if (mounted) {
             unawaited(_openProject(matched));
@@ -409,7 +428,15 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
       _showSettingsLoadError(error);
     }
     if (!mounted) return;
-    final result = await showAppSettingsDialog(context, _settings);
+    final result = await showAppSettingsDialog(
+      context,
+      _settings,
+      onAiBubblePolicySaved: (policy) {
+        if (mounted) {
+          setState(() => _settings = _settings.copyWith(aiBubblePolicy: policy));
+        }
+      },
+    );
     if (result != null && mounted) setState(() => _settings = result.settings);
   }
 
@@ -427,12 +454,15 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
       if (!mounted) return projects;
       final activeIds = projects.map((project) => project.id).toSet();
       _thumbnailCache.removeWhere((id, _) => !activeIds.contains(id));
-      _thumbnailMissing.removeWhere((id) => !activeIds.contains(id));
+      _thumbnailMissing.removeWhere((id, _) => !activeIds.contains(id));
       for (final project in projects) {
         final cached = _thumbnailCache[project.id];
         final expectedKey = _thumbnailCacheKey(project);
         if (cached != null && cached.key != expectedKey) {
           _thumbnailCache.remove(project.id);
+        }
+        final missingKey = _thumbnailMissing[project.id];
+        if (missingKey != null && missingKey != expectedKey) {
           _thumbnailMissing.remove(project.id);
         }
       }
@@ -486,7 +516,7 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
       }
     }
     if (!project.hasThumbnail ||
-        _thumbnailMissing.contains(project.id) ||
+        _thumbnailMissing[project.id] == expectedKey ||
         _thumbnailLoading.contains(project.id)) {
       return null;
     }
@@ -500,13 +530,14 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
       final bytes = await loadLocalProjectThumbnail(projectId);
       if (!mounted) return;
       if (bytes != null && bytes.isNotEmpty) {
+        _thumbnailMissing.remove(projectId);
         _cacheThumbnail(projectId, key, bytes);
         setState(() {});
       } else {
-        _thumbnailMissing.add(projectId);
+        _thumbnailMissing[projectId] = key;
       }
     } catch (_) {
-      _thumbnailMissing.add(projectId);
+      _thumbnailMissing[projectId] = key;
     } finally {
       _thumbnailLoading.remove(projectId);
     }

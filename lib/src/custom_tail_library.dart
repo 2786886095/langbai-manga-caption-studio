@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -849,57 +850,123 @@ class CustomTailLibrary {
     revision.value++;
   }
 
+  @visibleForTesting
+  Future<void> Function(List<CustomTailStyle> styles)? debugSaveOverride;
+
+  Future<void>? _activeMutation;
+  Future<T> _runSerialized<T>(Future<T> Function() action) async {
+    while (_activeMutation != null) {
+      try {
+        await _activeMutation;
+      } catch (_) {}
+    }
+    final completer = Completer<void>();
+    _activeMutation = completer.future;
+    try {
+      return await action();
+    } finally {
+      if (identical(_activeMutation, completer.future)) {
+        _activeMutation = null;
+      }
+      if (!completer.isCompleted) completer.complete();
+    }
+  }
+
+  Future<void> _persistStyles(List<CustomTailStyle> styles) =>
+      (debugSaveOverride ?? storage.saveCustomTailLibrary)(styles);
+
   Future<CustomTailStyle> upsert(
     CustomTailStyle style, {
     bool persist = true,
-  }) async {
-    await ensureLoaded();
-    _byId[style.id] = style;
-    _decodeEpoch[style.id] = (_decodeEpoch[style.id] ?? 0) + 1;
-    _decoding.remove(style.id);
-    final oldImg = _decodedImages.remove(style.id);
-    if (style.isImage) {
-      await ensureDecoded(style, notify: false);
-    }
-    revision.value++;
-    _disposeTailImageDeferred(oldImg);
-    if (persist) {
-      await storage.saveCustomTailLibrary(_byId.values.toList());
-    }
-    return style;
-  }
+  }) =>
+      _runSerialized(() async {
+        await ensureLoaded();
+        ui.Image? decoded;
+        if (style.isImage && style.imageBytes != null) {
+          try {
+            decoded = await decodeOriginalImage(style.imageBytes!);
+          } catch (_) {
+            decoded = null;
+          }
+        }
+        try {
+          final candidateMap = Map<String, CustomTailStyle>.of(_byId)
+            ..[style.id] = style;
+          if (persist) {
+            await _persistStyles(candidateMap.values.toList(growable: false));
+          }
+          _byId[style.id] = style;
+          _decodeEpoch[style.id] = (_decodeEpoch[style.id] ?? 0) + 1;
+          _decoding.remove(style.id);
+          final oldImg = _decodedImages.remove(style.id);
+          if (decoded != null) {
+            _decodedImages[style.id] = decoded;
+          }
+          revision.value++;
+          _disposeTailImageDeferred(oldImg);
+          return style;
+        } catch (_) {
+          decoded?.dispose();
+          rethrow;
+        }
+      });
 
   Future<List<CustomTailStyle>> upsertAll(
     Iterable<CustomTailStyle> items, {
     bool persist = true,
-  }) async {
-    await ensureLoaded();
-    final saved = <CustomTailStyle>[];
-    final toDispose = <ui.Image>[];
-    final toDecode = <CustomTailStyle>[];
-    for (final style in items) {
-      _byId[style.id] = style;
-      _decodeEpoch[style.id] = (_decodeEpoch[style.id] ?? 0) + 1;
-      _decoding.remove(style.id);
-      final oldImg = _decodedImages.remove(style.id);
-      if (oldImg != null) toDispose.add(oldImg);
-      if (style.isImage) toDecode.add(style);
-      saved.add(style);
-    }
-    if (toDecode.isNotEmpty) {
-      await Future.wait([
-        for (final s in toDecode) ensureDecoded(s, notify: false),
-      ]);
-    }
-    revision.value++;
-    for (final img in toDispose) {
-      _disposeTailImageDeferred(img);
-    }
-    if (persist) {
-      await storage.saveCustomTailLibrary(_byId.values.toList());
-    }
-    return saved;
-  }
+  }) =>
+      _runSerialized(() async {
+        await ensureLoaded();
+        // Deduplicate by ID (last wins) so repeated IDs in a share pack never
+        // dispose the freshly installed ui.Image handle.
+        final dedupedById = <String, CustomTailStyle>{};
+        for (final style in items) {
+          dedupedById[style.id] = style;
+        }
+        final saved = dedupedById.values.toList(growable: false);
+        final decodedById = <String, ui.Image>{};
+        try {
+          for (final style in saved) {
+            if (style.isImage && style.imageBytes != null) {
+              try {
+                final decoded = await decodeOriginalImage(style.imageBytes!);
+                decodedById[style.id] = decoded;
+              } catch (_) {
+                // Keep non-decodable entry without aborting the batch.
+              }
+            }
+          }
+          final candidateMap = Map<String, CustomTailStyle>.of(_byId);
+          for (final style in saved) {
+            candidateMap[style.id] = style;
+          }
+          if (persist) {
+            await _persistStyles(candidateMap.values.toList(growable: false));
+          }
+          final toDispose = <ui.Image>[];
+          for (final style in saved) {
+            _byId[style.id] = style;
+            _decodeEpoch[style.id] = (_decodeEpoch[style.id] ?? 0) + 1;
+            _decoding.remove(style.id);
+            final oldImg = _decodedImages.remove(style.id);
+            if (oldImg != null) toDispose.add(oldImg);
+            final nextImg = decodedById[style.id];
+            if (nextImg != null) {
+              _decodedImages[style.id] = nextImg;
+            }
+          }
+          revision.value++;
+          for (final img in toDispose) {
+            _disposeTailImageDeferred(img);
+          }
+          return saved;
+        } catch (_) {
+          for (final img in decodedById.values) {
+            img.dispose();
+          }
+          rethrow;
+        }
+      });
 
   /// Registers embedded custom tails from a loaded project without polluting
   /// the user's permanent global library.
@@ -940,53 +1007,81 @@ class CustomTailLibrary {
     }
   }
 
-  Future<bool> remove(String id) async {
-    await ensureLoaded();
-    final removed = _byId.remove(id);
-    if (removed == null) return false;
-    _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
-    _decoding.remove(id);
-    final oldImg = _decodedImages.remove(id);
-    revision.value++;
-    _disposeTailImageDeferred(oldImg);
-    await storage.saveCustomTailLibrary(_byId.values.toList());
-    return true;
-  }
+  Future<bool> remove(String id) => _runSerialized(() async {
+        await ensureLoaded();
+        if (!_byId.containsKey(id)) return false;
+        final candidateMap = Map<String, CustomTailStyle>.of(_byId)..remove(id);
+        await _persistStyles(candidateMap.values.toList(growable: false));
+        _byId.remove(id);
+        _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
+        _decoding.remove(id);
+        final oldImg = _decodedImages.remove(id);
+        revision.value++;
+        _disposeTailImageDeferred(oldImg);
+        return true;
+      });
 
   /// Atomically replaces the custom tail library with [snapshot]
   /// (used for Agent timeline rollback / restore).
   Future<void> replaceAll(
     Iterable<CustomTailStyle> snapshot, {
     bool persist = true,
-  }) async {
-    await ensureLoaded();
-    final nextList = snapshot.toList(growable: false);
-    final toDispose = <ui.Image>[];
-    for (final id in _decodedImages.keys.toList()) {
-      _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
-      _decoding.remove(id);
-      final img = _decodedImages.remove(id);
-      if (img != null) toDispose.add(img);
-    }
-    _byId.clear();
-    final toDecode = <CustomTailStyle>[];
-    for (final style in nextList) {
-      _byId[style.id] = style;
-      if (style.isImage) toDecode.add(style);
-    }
-    if (toDecode.isNotEmpty) {
-      await Future.wait([
-        for (final s in toDecode) ensureDecoded(s, notify: false),
-      ]);
-    }
-    revision.value++;
-    for (final img in toDispose) {
-      _disposeTailImageDeferred(img);
-    }
-    if (persist) {
-      await storage.saveCustomTailLibrary(_byId.values.toList());
-    }
-  }
+  }) =>
+      _runSerialized(() async {
+        await ensureLoaded();
+        final deduped = <String, CustomTailStyle>{};
+        for (final s in snapshot) {
+          deduped[s.id] = s;
+        }
+        final nextList = deduped.values.toList(growable: false);
+        final decodedNext = <String, ui.Image>{};
+        try {
+          for (final style in nextList) {
+            if (style.isImage && style.imageBytes != null) {
+              try {
+                final decoded = await decodeOriginalImage(style.imageBytes!);
+                decodedNext[style.id] = decoded;
+              } catch (_) {
+                // Keep non-decodable entry without breaking restore.
+              }
+            }
+          }
+          if (persist) {
+            await _persistStyles(nextList);
+          }
+          final nextIds = {for (final s in nextList) s.id};
+          final toDispose = <ui.Image>[];
+          for (final id in _decodedImages.keys.toList()) {
+            if (!nextIds.contains(id) && !_embedded.containsKey(id)) {
+              _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
+              _decoding.remove(id);
+              final img = _decodedImages.remove(id);
+              if (img != null) toDispose.add(img);
+            }
+          }
+          _byId.clear();
+          for (final style in nextList) {
+            _byId[style.id] = style;
+            _decodeEpoch[style.id] = (_decodeEpoch[style.id] ?? 0) + 1;
+            _decoding.remove(style.id);
+            final old = _decodedImages.remove(style.id);
+            if (old != null) toDispose.add(old);
+            final nextImg = decodedNext[style.id];
+            if (nextImg != null) {
+              _decodedImages[style.id] = nextImg;
+            }
+          }
+          revision.value++;
+          for (final img in toDispose) {
+            _disposeTailImageDeferred(img);
+          }
+        } catch (_) {
+          for (final img in decodedNext.values) {
+            img.dispose();
+          }
+          rethrow;
+        }
+      });
 
   @visibleForTesting
   void debugClear() {

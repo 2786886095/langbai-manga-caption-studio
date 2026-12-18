@@ -9,8 +9,10 @@ import 'package:flutter/services.dart';
 
 import 'agent_activity_dialog.dart';
 import 'app_localization.dart';
+import 'app_settings.dart';
 import 'app_theme.dart';
 import 'bubble_painter.dart';
+import 'custom_bubble_library.dart';
 import 'custom_tail_library.dart';
 import 'file_gateway.dart';
 import 'image_decoder.dart';
@@ -166,11 +168,12 @@ class _CustomTailManagerDialogState extends State<_CustomTailManagerDialog> {
           ],
         ),
         content: SizedBox(
-          width: 560,
-          height: 360,
+          width: (MediaQuery.sizeOf(c).width - 64).clamp(280.0, 560.0),
+          height: (MediaQuery.sizeOf(c).height - 200).clamp(220.0, 360.0),
           child: SingleChildScrollView(
             child: SelectableText(
               spec,
+              contextMenuBuilder: buildAppTextContextMenu,
               style: const TextStyle(fontSize: 12.5, height: 1.55),
             ),
           ),
@@ -301,7 +304,12 @@ class _CustomTailManagerDialogState extends State<_CustomTailManagerDialog> {
               tooltip: tr('让 AI(MCP) 帮忙'),
               onPressed: () async {
                 final status = McpBridgeController.instance.status.value;
-                final prompt = buildAgentMcpOnboardingPrompt(status);
+                await CustomBubbleLibrary.instance.ensureLoaded();
+                final settings = await loadAppSettings();
+                final prompt = buildAgentMcpOnboardingPrompt(
+                  status,
+                  policy: settings.aiBubblePolicy,
+                );
                 await Clipboard.setData(ClipboardData(text: prompt));
                 if (mounted) {
                   _toast('已复制 MCP 接入提示词，可直接发给外部 AI Agent 帮你导入并精调尾巴！');
@@ -319,7 +327,12 @@ class _CustomTailManagerDialogState extends State<_CustomTailManagerDialog> {
               key: const ValueKey('custom-tail-copy-mcp-tip'),
               onPressed: () async {
                 final status = McpBridgeController.instance.status.value;
-                final prompt = buildAgentMcpOnboardingPrompt(status);
+                await CustomBubbleLibrary.instance.ensureLoaded();
+                final settings = await loadAppSettings();
+                final prompt = buildAgentMcpOnboardingPrompt(
+                  status,
+                  policy: settings.aiBubblePolicy,
+                );
                 await Clipboard.setData(ClipboardData(text: prompt));
                 if (mounted) {
                   _toast('已复制 MCP 接入提示词，可直接发给外部 AI Agent 帮你导入并精调尾巴！');
@@ -766,24 +779,33 @@ Future<CustomTailStyle?> _showTailImageConfiguratorDialog(
           if (processingImg || identical(currentDecoded, originalDecoded)) {
             return;
           }
-          final prev = currentDecoded;
-          final guess = await detectTailImageAnchors(originalDecoded);
-          if (!dialogContext.mounted || disposed) return;
-          setDialogState(() {
-            currentDecoded = originalDecoded;
-            currentBytes = imageBytes;
-            imgW = originalDecoded.width;
-            imgH = originalDecoded.height;
-            rootX = guess.rootX;
-            rootY = guess.rootY;
-            tipX = guess.tipX;
-            tipY = guess.tipY;
-            cutoutApplied = false;
-          });
-          scheduleDisposeImage(prev);
+          setDialogState(() => processingImg = true);
+          try {
+            final prev = currentDecoded;
+            final guess = await detectTailImageAnchors(originalDecoded);
+            if (!dialogContext.mounted || disposed) return;
+            setDialogState(() {
+              currentDecoded = originalDecoded;
+              currentBytes = imageBytes;
+              imgW = originalDecoded.width;
+              imgH = originalDecoded.height;
+              rootX = guess.rootX;
+              rootY = guess.rootY;
+              tipX = guess.tipX;
+              tipY = guess.tipY;
+              cutoutApplied = false;
+            });
+            scheduleDisposeImage(prev);
+          } finally {
+            if (dialogContext.mounted && !disposed) {
+              setDialogState(() => processingImg = false);
+            }
+          }
         }
 
-        return AlertDialog(
+        return PopScope(
+          canPop: !processingImg,
+          child: AlertDialog(
           insetPadding: isNarrow
               ? const EdgeInsets.symmetric(horizontal: 12, vertical: 16)
               : const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
@@ -1229,6 +1251,7 @@ Future<CustomTailStyle?> _showTailImageConfiguratorDialog(
               child: LText(existing == null ? '保存并应用' : '保存修改'),
             ),
           ],
+        ),
         );
       },
     ),
@@ -1264,6 +1287,8 @@ class _TailBubbleLivePreviewPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
     final bubbleRect = Rect.fromCenter(
       center: Offset(size.width * 0.48, size.height * 0.34),
       width: math.min(size.width * 0.66, 156.0),
@@ -1317,6 +1342,7 @@ class _TailBubbleLivePreviewPainter extends CustomPainter {
         ..strokeWidth = 2.2
         ..isAntiAlias = true,
     );
+    canvas.restore();
   }
 
   @override

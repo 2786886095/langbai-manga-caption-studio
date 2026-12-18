@@ -17,26 +17,52 @@ class RenderedExportImage {
   final Uint8List bytes;
 }
 
+final RegExp _legacyReservedWinName = RegExp(
+  r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\s*\.|$)',
+  caseSensitive: false,
+);
+
 String exportImageName(ImagePage page, int index, {bool numbered = true}) {
   var baseName = page.name
       .replaceFirst(RegExp(r'\.[^.]+$'), '')
       .replaceAll(RegExp(r'[\x00-\x1f<>:"/\\|?*]'), '_')
-      .replaceAll(RegExp(r'[. ]+$'), '');
+      .replaceAll(RegExp(r'^[. ]+|[. ]+$'), '');
   if (baseName.isEmpty || baseName == '.' || baseName == '..') {
     baseName = 'page';
+  }
+  if (!numbered && _legacyReservedWinName.hasMatch(baseName)) {
+    baseName = '_$baseName';
   }
   final sequence = (index + 1).toString().padLeft(4, '0');
   final shortId =
       sha256.convert(utf8.encode(page.pageId)).toString().substring(0, 16);
-  return numbered
-      ? '$sequence-captioned-$baseName.png'
-      : '$baseName-captioned-$shortId.png';
+  final prefix = numbered ? '$sequence-captioned-' : '';
+  final suffix = numbered ? '.png' : '-captioned-$shortId.png';
+  // Truncate the base stem BEFORE joining the unique prefix/hash suffix so
+  // Web/Electron filename length limits (180 chars) never strip uniqueness.
+  const maxChars = 160;
+  const maxUtf8Bytes = 200;
+  final fixedChars = prefix.length + suffix.length;
+  final maxBaseChars = maxChars - fixedChars;
+  if (baseName.length > maxBaseChars && maxBaseChars > 0) {
+    baseName = baseName.substring(0, maxBaseChars);
+  }
+  while (baseName.isNotEmpty &&
+      utf8.encode('$prefix$baseName$suffix').length > maxUtf8Bytes) {
+    baseName = baseName.substring(0, baseName.length - 1);
+  }
+  baseName = baseName.replaceAll(RegExp(r'[. ]+$'), '');
+  if (baseName.isEmpty || baseName == '.' || baseName == '..') {
+    baseName = 'page';
+  }
+  return '$prefix$baseName$suffix';
 }
 
 Future<RenderedExportImage> renderPageForExport(
   ImagePage page,
   int index, {
   bool numbered = true,
+  String? fileNameOverride,
 }) async {
   ui.Image? originalImage;
   ui.Picture? picture;
@@ -91,8 +117,12 @@ Future<RenderedExportImage> renderPageForExport(
     originalImage = null;
     final data = await image.toByteData(format: ui.ImageByteFormat.png);
     if (data == null) throw StateError('无法编码图片');
+    final resolvedName =
+        (fileNameOverride != null && fileNameOverride.trim().isNotEmpty)
+            ? fileNameOverride.trim()
+            : exportImageName(page, index, numbered: numbered);
     return RenderedExportImage(
-      fileName: exportImageName(page, index, numbered: numbered),
+      fileName: resolvedName,
       bytes: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
     );
   } finally {

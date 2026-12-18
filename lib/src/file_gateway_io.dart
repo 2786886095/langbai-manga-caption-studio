@@ -6,11 +6,28 @@ import 'package:file_picker/file_picker.dart';
 import 'file_gateway.dart' show OpenedBinaryFile;
 import 'app_localization.dart' show tr;
 
+final RegExp _reservedWindowsFileName = RegExp(
+  r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\s*\.|$)',
+  caseSensitive: false,
+);
+
 String _safeIoFileName(String raw) {
-  final cleaned = raw
+  var cleaned = raw
       .replaceAll(RegExp(r'[\x00-\x1f\\/:*?"<>|]'), '_')
-      .replaceAll(RegExp(r'[. ]+$'), '');
+      .replaceAll(RegExp(r'^[. ]+|[. ]+$'), '');
   if (cleaned.isEmpty || cleaned == '.' || cleaned == '..') return 'export';
+  if (_reservedWindowsFileName.hasMatch(cleaned)) {
+    cleaned = '_$cleaned';
+  }
+  if (cleaned.length > 180) {
+    final dot = cleaned.lastIndexOf('.');
+    if (dot > 0 && cleaned.length - dot <= 12) {
+      final ext = cleaned.substring(dot);
+      cleaned = '${cleaned.substring(0, 180 - ext.length)}$ext';
+    } else {
+      cleaned = cleaned.substring(0, 180);
+    }
+  }
   return cleaned;
 }
 
@@ -87,6 +104,16 @@ Future<String?> chooseImageExportDirectory({String? initialDirectory}) =>
       initialDirectory: initialDirectory,
     );
 
+Future<bool> canReuseExportDirectory(String directory) async {
+  final trimmed = directory.trim();
+  if (trimmed.isEmpty) return false;
+  try {
+    return await Directory(trimmed).exists();
+  } catch (_) {
+    return false;
+  }
+}
+
 Future<List<String>> listBrowserExportFiles(String target) async => const [];
 
 String _safeExportPath(String directory, String fileName) =>
@@ -106,7 +133,39 @@ Future<void> writeExportImage(
     throw FileSystemException(tr('目标图片已存在'));
   }
   await target.parent.create(recursive: true);
-  await target.writeAsBytes(bytes, flush: true);
+  final tmp = File(
+    '${target.path}.tmp-$pid-${DateTime.now().microsecondsSinceEpoch}',
+  );
+  await tmp.writeAsBytes(bytes, flush: true);
+  File? backup;
+  var movedTargetToBackup = false;
+  try {
+    if (overwrite && await target.exists()) {
+      backup = File(
+        '${target.path}.bak-$pid-${DateTime.now().microsecondsSinceEpoch}',
+      );
+      await target.rename(backup.path);
+      movedTargetToBackup = true;
+    }
+    await tmp.rename(target.path);
+    if (movedTargetToBackup && backup != null) {
+      try {
+        if (await backup.exists()) await backup.delete();
+      } catch (_) {}
+    }
+  } catch (_) {
+    if (movedTargetToBackup && backup != null) {
+      try {
+        if (await backup.exists() && !await target.exists()) {
+          await backup.rename(target.path);
+        }
+      } catch (_) {}
+    }
+    try {
+      if (await tmp.exists()) await tmp.delete();
+    } catch (_) {}
+    rethrow;
+  }
 }
 
 bool get supportsIndividualBrowserDownloads => false;

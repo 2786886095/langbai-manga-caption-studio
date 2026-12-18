@@ -11,6 +11,7 @@ import 'bubble_frame_editor_dialog.dart';
 import 'bubble_painter.dart';
 import 'custom_bubble_library.dart';
 import 'custom_bubble_manager_dialog.dart';
+import 'mcp_bridge.dart';
 import 'models.dart';
 import 'text_context_menu.dart';
 
@@ -42,6 +43,7 @@ class _AiBubblePolicyDialog extends StatefulWidget {
 class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
   late Set<BubbleShape> _allowedBuiltins;
   late Set<String> _allowedCustomIds;
+  late bool _customFollowDefault;
   late bool _enforceStrict;
   late Map<String, String> _builtInUsageOverrides;
   bool _saving = false;
@@ -51,6 +53,7 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
     super.initState();
     final policy = widget.initialSettings.aiBubblePolicy;
     _allowedBuiltins = Set<BubbleShape>.of(policy.resolvedAllowedBuiltins());
+    _customFollowDefault = policy.allowedCustomBubbleIds == null;
     _allowedCustomIds = {
       for (final style in CustomBubbleLibrary.instance.styles)
         if (policy.isCustomAllowed(style)) style.id,
@@ -113,15 +116,20 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
   }
 
   Future<void> _editCustomBubble(CustomBubbleStyle style) async {
+    final previousAllowAi = style.allowAiUse;
     final updated = style.editorRecipe != null
         ? await showBubbleFrameEditorDialog(context, existing: style)
         : await showEditCustomBubbleImageDialog(context, style);
     if (updated != null && mounted) {
       setState(() {
-        if (updated.allowAiUse) {
-          _allowedCustomIds.add(updated.id);
-        } else {
-          _allowedCustomIds.remove(updated.id);
+        // Only sync allowlist membership when the asset's own allowAiUse flag
+        // actually changed (and in follow-default mode), never when renaming.
+        if (updated.allowAiUse != previousAllowAi && _customFollowDefault) {
+          if (updated.allowAiUse) {
+            _allowedCustomIds.add(updated.id);
+          } else {
+            _allowedCustomIds.remove(updated.id);
+          }
         }
       });
     }
@@ -131,7 +139,7 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
     final created = await showBubbleFrameEditorDialog(context);
     if (created != null && mounted) {
       setState(() {
-        if (created.allowAiUse) {
+        if (created.allowAiUse && _customFollowDefault) {
           _allowedCustomIds.add(created.id);
         }
       });
@@ -153,13 +161,6 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
     try {
       final allBuiltinsSelected =
           _allowedBuiltins.length == builtInAiBubbleShapes.length;
-      final defaultAllowedCustomIds = {
-        for (final s in installedStyles)
-          if (s.allowAiUse) s.id,
-      };
-      final matchesDefaultCustom =
-          validAllowedCustomIds.length == defaultAllowedCustomIds.length &&
-              validAllowedCustomIds.containsAll(defaultAllowedCustomIds);
       final policy = AiBubblePolicy(
         allowedBuiltinShapeNames: allBuiltinsSelected
             ? null
@@ -167,16 +168,18 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
                 for (final s in builtInAiBubbleShapes)
                   if (_allowedBuiltins.contains(s)) s.name,
               ],
-        allowedCustomBubbleIds: matchesDefaultCustom
+        allowedCustomBubbleIds: _customFollowDefault
             ? null
             : validAllowedCustomIds.toList(growable: false),
         enforceStrict: _enforceStrict,
         builtInUsageOverrides: Map.unmodifiable(_builtInUsageOverrides),
       );
-      final updatedSettings = widget.initialSettings.copyWith(
+      final latest = await loadAppSettings();
+      final updatedSettings = latest.copyWith(
         aiBubblePolicy: policy,
       );
       await saveAppSettings(updatedSettings);
+      McpBridgeController.instance.notifyPolicyChanged(policy);
       if (mounted) Navigator.pop(context, updatedSettings);
     } catch (error) {
       if (mounted) {
@@ -254,6 +257,8 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
                       label: LText('全选 ($totalCount)'),
                       onPressed: () => setState(() {
                         _allowedBuiltins = builtInAiBubbleShapes.toSet();
+                        _customFollowDefault =
+                            customStyles.every((s) => s.allowAiUse);
                         _allowedCustomIds = {for (final s in customStyles) s.id};
                       }),
                     ),
@@ -266,6 +271,7 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
                           BubbleShape.thought,
                           BubbleShape.rounded,
                         };
+                        _customFollowDefault = false;
                         _allowedCustomIds.clear();
                       }),
                     ),
@@ -324,6 +330,7 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
                               value: _allowedCustomIds.contains(style.id),
                               controlAffinity: ListTileControlAffinity.leading,
                               onChanged: (v) => setState(() {
+                                _customFollowDefault = false;
                                 if (v == true) {
                                   _allowedCustomIds.add(style.id);
                                 } else {

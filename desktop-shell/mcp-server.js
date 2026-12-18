@@ -138,7 +138,7 @@ function readCatalogSafe(userDataDir) {
 function offlineFallback(request) {
   const { id, method, params } = request;
   const cached = readJsonSafe(TOOLS_META_PATH);
-  const version = cached?.serverVersion || '1.4.1';
+  const version = cached?.serverVersion || '1.4.2';
 
   if (method === 'initialize') {
     const protocolVersion = typeof params?.protocolVersion === 'string' && params.protocolVersion
@@ -330,9 +330,10 @@ async function handleLine(line) {
     }
   } catch (error) {
     const code = error?.code || '';
-    const isOffline = code === 'ECONNREFUSED' || code === 'ENOENT' || code === 'ECONNRESET';
+    const isOffline = code === 'ECONNREFUSED' || code === 'ENOENT';
     if (isOffline) {
       // Refresh bridge.json once in case the desktop app changed MCP port within the 3s cache window.
+      // Only retry safe non-mutating requests or before any connection was established (ECONNREFUSED).
       cachedBridgeEndpoint = null;
       cachedBridgeAt = 0;
       const refreshedEndpoint = resolveBridgeEndpoint();

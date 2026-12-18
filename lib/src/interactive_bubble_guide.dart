@@ -533,7 +533,10 @@ Future<BubbleGuideMetrics> detectAutoBubbleGuideMetrics(ui.Image image) async {
     final byteData = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
     if (byteData == null) return const BubbleGuideMetrics();
     return detectAutoBubbleGuideMetricsFromRgba(
-      byteData.buffer.asUint8List(),
+      byteData.buffer.asUint8List(
+        byteData.offsetInBytes,
+        byteData.lengthInBytes,
+      ),
       image.width,
       image.height,
     );
@@ -918,37 +921,39 @@ class _InteractiveBubbleGuideOverlayState
           insetTop: normY.clamp(minInset, maxT).toDouble(),
         );
       case _GuideDragTarget.textBottomLeft:
+        final maxL = math.max(minInset, 1.0 - m.insetRight - minTextSpan);
+        final maxB = math.max(minInset, 1.0 - m.insetTop - minTextSpan);
         next = m.copyWith(
-          insetLeft: normX.clamp(minInset, 1.0 - m.insetRight - minTextSpan),
-          insetBottom:
-              (1.0 - normY).clamp(minInset, 1.0 - m.insetTop - minTextSpan),
+          insetLeft: normX.clamp(minInset, maxL).toDouble(),
+          insetBottom: (1.0 - normY).clamp(minInset, maxB).toDouble(),
         );
       case _GuideDragTarget.textBottomRight:
+        final maxR = math.max(minInset, 1.0 - m.insetLeft - minTextSpan);
+        final maxB = math.max(minInset, 1.0 - m.insetTop - minTextSpan);
         next = m.copyWith(
-          insetRight:
-              (1.0 - normX).clamp(minInset, 1.0 - m.insetLeft - minTextSpan),
-          insetBottom:
-              (1.0 - normY).clamp(minInset, 1.0 - m.insetTop - minTextSpan),
+          insetRight: (1.0 - normX).clamp(minInset, maxR).toDouble(),
+          insetBottom: (1.0 - normY).clamp(minInset, maxB).toDouble(),
         );
       case _GuideDragTarget.sliceLeft:
+        final maxSL = math.max(minSlice, math.min(maxSlice, 0.90 - m.sliceRight));
         next = m.copyWith(
-          sliceLeft:
-              normX.clamp(minSlice, math.min(maxSlice, 0.90 - m.sliceRight)),
+          sliceLeft: normX.clamp(minSlice, maxSL).toDouble(),
         );
       case _GuideDragTarget.sliceRight:
+        final maxSR = math.max(minSlice, math.min(maxSlice, 0.90 - m.sliceLeft));
         next = m.copyWith(
-          sliceRight: (1.0 - normX)
-              .clamp(minSlice, math.min(maxSlice, 0.90 - m.sliceLeft)),
+          sliceRight: (1.0 - normX).clamp(minSlice, maxSR).toDouble(),
         );
       case _GuideDragTarget.sliceTop:
+        final maxST =
+            math.max(minSlice, math.min(maxSlice, 0.90 - m.sliceBottom));
         next = m.copyWith(
-          sliceTop:
-              normY.clamp(minSlice, math.min(maxSlice, 0.90 - m.sliceBottom)),
+          sliceTop: normY.clamp(minSlice, maxST).toDouble(),
         );
       case _GuideDragTarget.sliceBottom:
+        final maxSB = math.max(minSlice, math.min(maxSlice, 0.90 - m.sliceTop));
         next = m.copyWith(
-          sliceBottom: (1.0 - normY)
-              .clamp(minSlice, math.min(maxSlice, 0.90 - m.sliceTop)),
+          sliceBottom: (1.0 - normY).clamp(minSlice, maxSB).toDouble(),
         );
     }
     _lastLocal = local;

@@ -24,14 +24,37 @@ Future<AppSettings> loadAppSettings() async {
   return const AppSettings();
 }
 
+var _settingsWriteSeq = 0;
+Future<void>? _activeSettingsWrite;
+
 Future<void> saveAppSettings(AppSettings settings) async {
+  while (_activeSettingsWrite != null) {
+    try {
+      await _activeSettingsWrite;
+    } catch (_) {}
+  }
+  final current = _saveAppSettingsNow(settings);
+  _activeSettingsWrite = current;
+  try {
+    await current;
+  } finally {
+    if (identical(_activeSettingsWrite, current)) {
+      _activeSettingsWrite = null;
+    }
+  }
+}
+
+Future<void> _saveAppSettingsNow(AppSettings settings) async {
   final file = await _settingsFile();
   await file.parent.create(recursive: true);
-  final tmp = File('${file.path}.tmp-${DateTime.now().microsecondsSinceEpoch}');
+  final tmp = File(
+    '${file.path}.tmp-$pid-${DateTime.now().microsecondsSinceEpoch}-${++_settingsWriteSeq}',
+  );
   await tmp.writeAsString(jsonEncode(settings.toJson()), flush: true);
+  final backup = File('${file.path}.bak');
   try {
     if (await file.exists()) {
-      await file.copy('${file.path}.bak');
+      await file.copy(backup.path);
     }
     try {
       await tmp.rename(file.path);
@@ -40,7 +63,16 @@ Future<void> saveAppSettings(AppSettings settings) async {
       await tmp.rename(file.path);
     }
   } catch (_) {
-    if (await tmp.exists()) await tmp.delete();
+    if (!await file.exists() && await backup.exists()) {
+      try {
+        await backup.copy(file.path);
+      } catch (_) {}
+    }
+    if (await tmp.exists()) {
+      try {
+        await tmp.delete();
+      } catch (_) {}
+    }
     rethrow;
   }
 }

@@ -40,11 +40,31 @@ Future<List<CustomBubbleStyle>> loadCustomBubbleLibrary() async {
   return const [];
 }
 
+var _writeSeq = 0;
+Future<void>? _activeWrite;
+
 Future<void> saveCustomBubbleLibrary(List<CustomBubbleStyle> styles) async {
+  while (_activeWrite != null) {
+    try {
+      await _activeWrite;
+    } catch (_) {}
+  }
+  final current = _saveCustomBubbleLibraryNow(styles);
+  _activeWrite = current;
+  try {
+    await current;
+  } finally {
+    if (identical(_activeWrite, current)) {
+      _activeWrite = null;
+    }
+  }
+}
+
+Future<void> _saveCustomBubbleLibraryNow(List<CustomBubbleStyle> styles) async {
   final file = await _libraryFile();
   await file.parent.create(recursive: true);
   final temporary = File(
-    '${file.path}.tmp-${DateTime.now().microsecondsSinceEpoch}',
+    '${file.path}.tmp-$pid-${DateTime.now().microsecondsSinceEpoch}-${++_writeSeq}',
   );
   await temporary.writeAsString(
     jsonEncode({
@@ -54,14 +74,28 @@ Future<void> saveCustomBubbleLibrary(List<CustomBubbleStyle> styles) async {
     }),
     flush: true,
   );
+  final backup = File('${file.path}.bak');
   try {
     if (await file.exists()) {
-      await file.copy('${file.path}.bak');
-      await file.delete();
+      await file.copy(backup.path);
     }
-    await temporary.rename(file.path);
+    try {
+      await temporary.rename(file.path);
+    } on FileSystemException {
+      if (await file.exists()) await file.delete();
+      await temporary.rename(file.path);
+    }
   } catch (_) {
-    if (await temporary.exists()) await temporary.delete();
+    if (!await file.exists() && await backup.exists()) {
+      try {
+        await backup.copy(file.path);
+      } catch (_) {}
+    }
+    if (await temporary.exists()) {
+      try {
+        await temporary.delete();
+      } catch (_) {}
+    }
     rethrow;
   }
 }
