@@ -1,4 +1,4 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:math' as math;
@@ -181,13 +181,21 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   final Set<String> _persistedImageKeys = <String>{};
   final Set<String> _persistedAssetKeys = <String>{};
   ProjectDocument? _lastSavedCheckpoint;
+  Object? _lastSavedCheckpointEmbedded;
   ProjectDocument? _previousSavedCheckpoint;
+  Object? _previousSavedCheckpointEmbedded;
   int _selectedPage = 0;
   int _selectedBubble = 0;
   int _selectedImage = 0;
   _CanvasSelection _canvasSelection = _CanvasSelection.none;
   bool _processing = true;
   bool _loadFailed = false;
+  bool _loadFailedDialogOpen = false;
+  /// R3-H03 & R3-H09: Set when one or more placed-image assets failed to decode
+  /// or an optional edit layer failed to merge; blocks automatic overwrite saves
+  /// so intact disk data or newer edits are never silently wiped.
+  bool _overwriteSaveBlocked = false;
+  String? _overwriteSaveBlockReason;
   bool _exporting = false;
   int? _activeExportLeaseId;
   int _exportLeaseSeq = 0;
@@ -195,12 +203,107 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   bool _recordingMcpMutation = false;
   ProjectDocument? _mcpCommitBefore;
   ProjectDocument? _mcpCommitAfter;
+  DocumentCommand? _mcpCommitCommand;
+  bool _mcpCommitCommandUndone = false;
+  final Set<String> _switchLockOwners = <String>{};
+  bool get _switchingProjectLocked => _switchLockOwners.isNotEmpty;
+  bool get _isReadOnlyProtected => _loadFailed || _overwriteSaveBlocked;
+  bool _applyingVersionRestore = false;
+  Future<void>? _activeVersionRestore;
+  Future<void>? _activeOpenProject;
+  bool _openingProjectDialog = false;
+  final Object _mcpRegistrationToken = Object();
+  bool _suspendAutosaveForDelete = false;
+  int _projectSessionEpoch = 0;
+  String? _boundProjectGenerationId;
+  int? _boundProjectGeneration;
+  int _sessionBubbleIdSeq = 0;
+  final Set<String> _retiredSessionBubbleIds = <String>{};
+  final Set<String> _reservedSessionBubbleIds = <String>{};
+  final Map<String, int> _bubbleRemovalGeneration = <String, int>{};
+  String? _dragPageId;
+  String? _dragTargetId;
+  _CanvasSelection? _dragTargetType;
+  int _canvasGestureEpoch = 0;
+  int? _dragGestureEpoch;
+  int? _dragPointerId;
+  int? _lastMovedCanvasPointer;
+  bool _lastTapDownValid = false;
+  final Set<int> _downCanvasPointers = <int>{};
+  final Set<int> _invalidatedCanvasPointers = <int>{};
+  int _selectionMutationEpoch = 0;
+  int _tailEditModeEpoch = 0;
+  final Map<
+      int,
+      ({
+        int epoch,
+        String pageId,
+        _CanvasSelection? targetType,
+        String? targetId,
+        bool startedOnEmptyCanvas,
+      })> _pointerBindings = <int,
+      ({
+        int epoch,
+        String pageId,
+        _CanvasSelection? targetType,
+        String? targetId,
+        bool startedOnEmptyCanvas,
+      })>{};
+
+  void _bumpSelectionMutationEpoch({bool cancelCanvasDrag = false}) {
+    _selectionMutationEpoch++;
+    _clearTailTipTapRecord();
+    _invalidateActiveSliderDrag();
+    if (cancelCanvasDrag) {
+      _cancelActiveDrag();
+    }
+  }
+
+  void _cancelActiveDrag() {
+    _dragMode = null;
+    _dragPageId = null;
+    _dragTargetId = null;
+    _dragTargetType = null;
+    _dragGestureEpoch = null;
+    _dragPointerId = null;
+    _lastTapDownValid = false;
+    // M9-03 (Round 11/12/13): Permanently invalidate ALL currently pressed
+    // pointers, bump selection epoch (blocking A->B->A slider/tap resurrection),
+    // clear tail-tip tap state, and invalidate any active sidebar slider drag!
+    _invalidatedCanvasPointers.addAll(_downCanvasPointers);
+    _pointerBindings.clear();
+    _clearTailTipTapRecord();
+    _invalidateActiveSliderDrag();
+    _selectionMutationEpoch++;
+    _canvasGestureEpoch++;
+  }
+
+  void _resetProjectBubbleSessionTracking() {
+    _sessionBubbleIdSeq = 0;
+    _retiredSessionBubbleIds.clear();
+    _reservedSessionBubbleIds.clear();
+    _bubbleRemovalGeneration.clear();
+    _cancelActiveDrag();
+  }
+  /// R3-H02: Monotonic generation bumped whenever an effective custom bubble or
+  /// tail style referenced by the open project changes, so an in-flight older
+  /// save can never clear `_dirty` for the newer style definition.
+  int _embeddedStyleRevision = 0;
+  int _persistedEmbeddedStyleRevision = 0;
+  final Map<String, CustomBubbleStyle> _originalEmbeddedBubbles = {};
+  final Map<String, CustomTailStyle> _originalEmbeddedTails = {};
+  final Map<String, CustomBubbleStyle> _sessionCustomBubbles = {};
+  final Map<String, CustomTailStyle> _sessionCustomTails = {};
+  final Set<String> _knownSessionCustomStyleIds = {};
   bool _saving = false;
   bool _autoSaving = false;
   bool _autoSaveFailed = false;
   String? _saveError;
   bool _dirty = false;
   bool _hadPersistedPages = false;
+  bool _allowEmptyProjectPersist = false;
+  bool get _canPersistEmptyProject =>
+      _hadPersistedPages || _allowEmptyProjectPersist;
   bool _isDemoProject = false;
   bool _showRendered = true;
   bool _inspectorVisible = true;
@@ -219,9 +322,178 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   bool _secTailOpen = false;
   bool _secAppearanceOpen = false;
   bool _secPlainTextTypographyOpen = true;
-  DateTime? _lastTailTipTapAt;
+  ({
+    DateTime completedAt,
+    String projectId,
+    int projectEpoch,
+    String pageId,
+    String bubbleId,
+    int delGen,
+    int selectionEpoch,
+    int tailEditEpoch,
+  })? _lastCompletedTailTipTap;
+  final Map<
+      int,
+      ({
+        String projectId,
+        int projectEpoch,
+        String pageId,
+        String bubbleId,
+        int delGen,
+        int selectionEpoch,
+        int tailEditEpoch,
+        Offset downLocalPos,
+        DateTime downAt,
+        bool isSecondTap,
+      })> _pendingTailTipTapPointers = {};
+
+  void _clearTailTipTapRecord() {
+    _lastCompletedTailTipTap = null;
+    _pendingTailTipTapPointers.clear();
+  }
+
+  int _sliderDragSeq = 0;
+  ({
+    int dragId,
+    String projectId,
+    int projectEpoch,
+    ImagePage page,
+    _CanvasSelection targetType,
+    String targetId,
+    int delGen,
+    int selectionEpoch,
+  })? _activeSliderDragPin;
+
+  void _invalidateActiveSliderDrag() {
+    _activeSliderDragPin = null;
+  }
+
+  int? _beginBubbleSliderDrag(String label) {
+    final pin = _pinCurrentBubbleTarget();
+    if (pin == null ||
+        _isReadOnlyProtected ||
+        _switchingProjectLocked ||
+        _processing) {
+      _activeSliderDragPin = null;
+      return null;
+    }
+    final dragId = ++_sliderDragSeq;
+    _activeSliderDragPin = (
+      dragId: dragId,
+      projectId: pin.projectId,
+      projectEpoch: pin.epoch,
+      page: pin.page,
+      targetType: _CanvasSelection.bubble,
+      targetId: pin.bubbleId,
+      delGen: pin.delGen,
+      selectionEpoch: _selectionMutationEpoch,
+    );
+    _finishEdit();
+    _commandGroup = 'slider:$label:${pin.bubbleId}';
+    _remember(currentPageOnly: true, label: '修改$label');
+    return dragId;
+  }
+
+  bool _validateBubbleSliderDrag(int dragId) {
+    final pin = _activeSliderDragPin;
+    if (pin == null ||
+        pin.dragId != dragId ||
+        pin.targetType != _CanvasSelection.bubble ||
+        !mounted ||
+        _isReadOnlyProtected ||
+        _switchingProjectLocked ||
+        _processing ||
+        pin.projectId != _activeProjectId ||
+        pin.projectEpoch != _projectSessionEpoch ||
+        pin.selectionEpoch != _selectionMutationEpoch ||
+        !identical(_page, pin.page) ||
+        _canvasSelection != _CanvasSelection.bubble ||
+        _bubble?.caption.bubbleId != pin.targetId ||
+        (_bubbleRemovalGeneration[pin.targetId] ?? 0) != pin.delGen) {
+      if (pin != null && pin.dragId == dragId) {
+        _activeSliderDragPin = null;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  int? _beginImageSliderDrag(String label) {
+    final page = _page;
+    final image = _placedImage;
+    if (page == null ||
+        image == null ||
+        _isReadOnlyProtected ||
+        _switchingProjectLocked ||
+        _processing) {
+      _activeSliderDragPin = null;
+      return null;
+    }
+    final dragId = ++_sliderDragSeq;
+    _activeSliderDragPin = (
+      dragId: dragId,
+      projectId: _activeProjectId,
+      projectEpoch: _projectSessionEpoch,
+      page: page,
+      targetType: _CanvasSelection.image,
+      targetId: image.id,
+      delGen: 0,
+      selectionEpoch: _selectionMutationEpoch,
+    );
+    _finishEdit();
+    _commandGroup = 'slider:$label:${image.id}';
+    _remember(currentPageOnly: true, label: '修改$label');
+    return dragId;
+  }
+
+  bool _validateImageSliderDrag(int dragId) {
+    final pin = _activeSliderDragPin;
+    if (pin == null ||
+        pin.dragId != dragId ||
+        pin.targetType != _CanvasSelection.image ||
+        !mounted ||
+        _isReadOnlyProtected ||
+        _switchingProjectLocked ||
+        _processing ||
+        pin.projectId != _activeProjectId ||
+        pin.projectEpoch != _projectSessionEpoch ||
+        pin.selectionEpoch != _selectionMutationEpoch ||
+        !identical(_page, pin.page) ||
+        _canvasSelection != _CanvasSelection.image ||
+        _placedImage?.id != pin.targetId) {
+      if (pin != null && pin.dragId == dragId) {
+        _activeSliderDragPin = null;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  void _endSliderDrag(int dragId, {required bool isImage}) {
+    final valid = isImage
+        ? _validateImageSliderDrag(dragId)
+        : _validateBubbleSliderDrag(dragId);
+    if (_activeSliderDragPin?.dragId == dragId) {
+      _activeSliderDragPin = null;
+    }
+    if (valid) {
+      _finishEdit();
+      _inspectorUiRevision.value++;
+    } else if (_commandGroup?.startsWith('slider:') == true) {
+      _commandGroup = null;
+    }
+  }
+
+  void _cancelSliderDrag() {
+    _activeSliderDragPin = null;
+    if (_commandGroup?.startsWith('slider:') == true) {
+      _commandGroup = null;
+    }
+  }
   late final AgentWorkspaceHistoryDelegate _mcpHistoryDelegate;
   late final Future<void> _projectReady;
+  bool _projectLoaded = false;
+  bool _settingsLoaded = false;
   bool _selectionVisible = false;
   bool _structureDirty = false;
   int _editRevision = 0;
@@ -236,6 +508,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   int _sourceLoadGeneration = 0;
   int _mobileDestination = 2;
   List<StickerAsset> _stickers = const [];
+  List<StickerAsset> _lastPersistedStickers = const [];
+  final List<({int seq, List<StickerAsset> list})> _pendingStickerMutations = [];
+  int _stickerMutationSeq = 0;
   bool _showChapterText = false;
   final Set<String> _multiSelected = {};
   final _exportProgress = ValueNotifier<int>(0);
@@ -287,12 +562,24 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       lastRedoLabel: () => _redoStack.isEmpty ? null : _redoStack.last.label,
       undo: _undo,
       redo: _redo,
-      ensureReady: () async {
-        await _settingsReady;
-        await _projectReady;
-        if (_loadFailed) {
-          throw StateError('当前工程加载失败，已锁定写入以防止覆盖原工程');
+      ensureReady: () {
+        if (_settingsLoaded && _projectLoaded) {
+          if (_loadFailed || _overwriteSaveBlocked) {
+            throw StateError(
+              _overwriteSaveBlockReason ?? '当前工程处于只读保护模式，已锁定写入以防止覆盖原工程',
+            );
+          }
+          return null;
         }
+        return () async {
+          await _settingsReady;
+          await _projectReady;
+          if (_loadFailed || _overwriteSaveBlocked) {
+            throw StateError(
+              _overwriteSaveBlockReason ?? '当前工程处于只读保护模式，已锁定写入以防止覆盖原工程',
+            );
+          }
+        }();
       },
       consumeLastCommitPair: () {
         final b = _mcpCommitBefore;
@@ -302,6 +589,40 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         if (b == null || a == null) return null;
         return (before: b, after: a);
       },
+      bindCheckpointToLastCommit: (activityId) {
+        final cmd = _mcpCommitCommand;
+        final undone = _mcpCommitCommandUndone;
+        _mcpCommitCommand = null;
+        _mcpCommitCommandUndone = false;
+        if (cmd != null) {
+          cmd.beforeAiCheckpointStates = {
+            ...?cmd.beforeAiCheckpointStates,
+            activityId: true,
+          };
+          cmd.afterAiCheckpointStates = {
+            ...?cmd.afterAiCheckpointStates,
+            activityId: false,
+          };
+          // F17: Backfill any subsequent undo entries pushed after `cmd` so
+          // undoing a later manual edit restores the exact checkpoint state.
+          final cmdIdx = _history.undoEntries.indexOf(cmd);
+          if (cmdIdx >= 0) {
+            for (var i = cmdIdx + 1; i < _history.undoEntries.length; i++) {
+              final later = _history.undoEntries[i];
+              later.beforeAiCheckpointStates = {
+                ...?later.beforeAiCheckpointStates,
+                activityId: false,
+              };
+              later.afterAiCheckpointStates = {
+                ...?later.afterAiCheckpointStates,
+                activityId: false,
+              };
+            }
+          }
+        }
+        return undone;
+      },
+      documentRevision: () => _editRevision,
       syncLastCommandAfterAiStates: () {
         if (_history.undoEntries.isNotEmpty) {
           _history.undoEntries.last.afterAiCheckpointStates =
@@ -310,16 +631,24 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         }
       },
     );
-    McpBridgeController.instance
-        .registerWorkspaceHandler(_handleWorkspaceMcpCommand);
+    McpBridgeController.instance.registerWorkspaceHandler(
+      _handleWorkspaceMcpCommand,
+      token: _mcpRegistrationToken,
+    );
     McpBridgeController.instance
         .registerWorkspaceHistoryDelegate(_mcpHistoryDelegate);
     McpBridgeController.instance.registerWorkspaceLifecycle(
       closeSilently: _closeWorkspaceSilentlyForMcp,
       flushBeforeSwitch: _flushBeforeMcpProjectSwitch,
+      unlockSwitch: _unlockWorkspaceSwitch,
+      suspendForDelete: _suspendWorkspaceForDelete,
+      resumeAfterDeleteFailed: _resumeWorkspaceAfterDeleteFailed,
+      token: _mcpRegistrationToken,
     );
-    McpBridgeController.instance
-        .registerPolicyChangedListener(_reloadPolicyFromSettings);
+    McpBridgeController.instance.registerPolicyChangedListener(
+      _reloadPolicyFromSettings,
+      token: _mcpRegistrationToken,
+    );
     CustomBubbleLibrary.instance.revision.addListener(_onCustomLibraryChanged);
     CustomTailLibrary.instance.revision.addListener(_onCustomLibraryChanged);
     FontLibrary.instance.addListener(_onFontLibraryChanged);
@@ -349,32 +678,513 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _onCustomLibraryChanged() {
-    if (!mounted) return;
+    if (!mounted || _applyingVersionRestore) return;
+    // F12, H08 & R3-H02: Detect whether any custom bubble/tail referenced by
+    // the open project changed its effective definition. Always bump
+    // `_embeddedStyleRevision` and preserve dirty flags (even during
+    // `_processing`) so an in-flight older save cannot wipe the dirty flag.
+    final effectiveChanged = _retainSessionCustomStyles(_pages);
+    if (effectiveChanged && !_loadFailed && !_overwriteSaveBlocked) {
+      _embeddedStyleRevision++;
+    }
     setState(() {
       if (_tailEditMode && !_bubbleHasVisibleTail(_bubble)) {
         _tailEditMode = false;
       }
+      if (effectiveChanged && !_loadFailed && !_overwriteSaveBlocked) {
+        _dirty = true;
+        _structureDirty = true;
+      }
     });
+    if (effectiveChanged &&
+        !_loadFailed &&
+        !_processing &&
+        !_overwriteSaveBlocked) {
+      _scheduleAutoSave();
+    }
     _canvasRevision.value++;
     _inspectorUiRevision.value++;
   }
 
-  Future<void> _flushBeforeMcpProjectSwitch() async {
-    _autoSaveTimer?.cancel();
-    if (_loadFailed) return;
-    if (_dragMutated) _finishEdit();
-    if (_dirty && (_pages.isNotEmpty || _hadPersistedPages)) {
+  void _notifyReadOnlyProtectionBlocked() {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            _overwriteSaveBlockReason ??
+                '当前工程处于只读保护模式，暂不可直接编辑或覆盖保存；请先「另存工程副本」或「恢复历史版本」。',
+          ),
+          action: _pages.isNotEmpty
+              ? SnackBarAction(
+                  label: tr('另存副本'),
+                  onPressed: _exportProjectCopy,
+                )
+              : null,
+        ),
+      );
+  }
+
+  void _setProcessing(bool value) {
+    final wasProcessing = _processing;
+    if (mounted) {
+      if (_processing != value) {
+        setState(() => _processing = value);
+      }
+    } else {
+      _processing = value;
+    }
+    // R4-M03: If a custom style or document mutation occurred while `_processing`
+    // was active (e.g. MCP updated a referenced bubble during an image import
+    // that failed or was cancelled), immediately arm auto-save once idle.
+    if (wasProcessing &&
+        !value &&
+        mounted &&
+        _dirty &&
+        !_loadFailed &&
+        !_overwriteSaveBlocked &&
+        !_suspendAutosaveForDelete &&
+        !_isDemoProject) {
+      _scheduleAutoSave();
+    }
+  }
+
+  void _acquireSwitchLock(String owner) {
+    final wasLocked = _switchLockOwners.isNotEmpty;
+    _switchLockOwners.add(owner);
+    if (!wasLocked) {
+      if (mounted) {
+        FocusManager.instance.primaryFocus?.unfocus();
+        setState(() {});
+      }
+    }
+  }
+
+  void _releaseSwitchLock(String owner) {
+    if (!_switchLockOwners.remove(owner)) return;
+    if (_switchLockOwners.isEmpty && mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _flushBeforeMcpProjectSwitch({
+    bool lockAfterFlush = false,
+    String? lockOwner,
+    Future<void>? ignoreActiveOpen,
+  }) async {
+    // H-05: Wait for any atomic history-version restore publish transaction to
+    // settle (either fully committed or fully rolled back) BEFORE bumping epoch
+    // or flushing so a project switch/close can never save mixed A+H state.
+    final pendingRestore = _activeVersionRestore;
+    if (pendingRestore != null) {
       try {
-        await _persistLocalProject(
-          includeManifest: true,
-          recordHistory: true,
-          allowEmpty: _hadPersistedPages,
-        );
+        await pendingRestore;
+      } catch (_) {
+        // Restore rolls back its own embedded state on error.
+      }
+    }
+    final pendingOpen = _activeOpenProject;
+    if (pendingOpen != null && !identical(pendingOpen, ignoreActiveOpen)) {
+      try {
+        await pendingOpen;
+      } catch (_) {
+        // Open-project handles its own rollback on error.
+      }
+    }
+    _autoSaveTimer?.cancel();
+    final owner = lockOwner ?? 'switch-default';
+    if (lockAfterFlush) {
+      // R3-H01 & R4-H03: Invalidate any in-flight async command epoch and
+      // acquire an owner-scoped switch/close lock so an expired close/switch
+      // task can NEVER release a newer transaction's lock.
+      _projectSessionEpoch++;
+      _acquireSwitchLock(owner);
+    }
+    if (_loadFailed || _overwriteSaveBlocked) {
+      // H7-02: Protected mode forbids starting NEW writes, but MUST STILL
+      // drain any already-enqueued writes before switching/exiting!
+      try {
+        await _saveQueue.flush();
       } catch (_) {}
+      return;
     }
     try {
+      // R05 & F06: Loop until no debounced or dirty edits remain and propagate
+      // any save/flush error so project switching aborts cleanly.
+      for (var pass = 0; pass < 4; pass++) {
+        if (_dragMutated) _finishEdit();
+        if (_dirty && (_pages.isNotEmpty || _canPersistEmptyProject)) {
+          await _persistLocalProject(
+            includeManifest: true,
+            recordHistory: true,
+            allowEmpty: _canPersistEmptyProject,
+          );
+        }
+        await _saveQueue.flush();
+        if (!_dirty && !_dragMutated) break;
+      }
+      if (_dirty || _dragMutated) {
+        throw StateError('工程在切换前仍有未完成保存的修改，已取消切换');
+      }
+    } catch (_) {
+      if (lockAfterFlush) {
+        _releaseSwitchLock(owner);
+      }
+      rethrow;
+    }
+  }
+
+  void _unlockWorkspaceSwitch({String? lockOwner}) {
+    if (lockOwner != null && lockOwner.isNotEmpty) {
+      _releaseSwitchLock(lockOwner);
+    } else if (_switchLockOwners.isNotEmpty) {
+      _switchLockOwners.clear();
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<bool> _suspendWorkspaceForDelete({String? targetProjectId}) async {
+    // H8-04: Wait for any in-flight restore or Ctrl+O open transaction BEFORE
+    // suppressing autosave or acquiring the delete lock, then re-verify that
+    // the workspace is STILL open on `targetProjectId` so deleting old A while
+    // opening B can NEVER suppress B's autosave or close B!
+    for (var pass = 0; pass < 4; pass++) {
+      final pendingRestore = _activeVersionRestore;
+      if (pendingRestore != null) {
+        try {
+          await pendingRestore;
+        } catch (_) {}
+      }
+      final pendingOpen = _activeOpenProject;
+      if (pendingOpen != null) {
+        try {
+          await pendingOpen;
+        } catch (_) {}
+      }
+      if (!mounted ||
+          (targetProjectId != null && _activeProjectId != targetProjectId)) {
+        return false;
+      }
+      if (_activeVersionRestore == null && _activeOpenProject == null) {
+        break;
+      }
+    }
+    if (!mounted ||
+        (targetProjectId != null && _activeProjectId != targetProjectId)) {
+      return false;
+    }
+    _suspendAutosaveForDelete = true;
+    _autoSaveTimer?.cancel();
+    _acquireSwitchLock('delete-project');
+    // Let any already-enqueued autosave settle before deleting files on disk.
+    try {
       await _saveQueue.flush();
-    } catch (_) {}
+    } catch (_) {
+      // Deletion proceeds even if a previous autosave failed.
+    }
+    if (!mounted ||
+        (targetProjectId != null && _activeProjectId != targetProjectId)) {
+      _suspendAutosaveForDelete = false;
+      _releaseSwitchLock('delete-project');
+      return false;
+    }
+    return true;
+  }
+
+  void _resumeWorkspaceAfterDeleteFailed() {
+    _suspendAutosaveForDelete = false;
+    _releaseSwitchLock('delete-project');
+    if (_dirty && !_isReadOnlyProtected) _scheduleAutoSave();
+  }
+
+  static bool _sameBytes(Uint8List? a, Uint8List? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null || a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  static Object? _canonicalizeJsonValue(Object? value) {
+    if (value is Map) {
+      final keys = value.keys.map((k) => k.toString()).toList()..sort();
+      return <String, Object?>{
+        for (final k in keys) k: _canonicalizeJsonValue(value[k]),
+      };
+    }
+    if (value is List) {
+      return [for (final item in value) _canonicalizeJsonValue(item)];
+    }
+    return value;
+  }
+
+  static bool _sameCustomBubbleDef(CustomBubbleStyle a, CustomBubbleStyle b) =>
+      a.id == b.id &&
+      a.name == b.name &&
+      a.category == b.category &&
+      a.author == b.author &&
+      a.description == b.description &&
+      a.usageGuide == b.usageGuide &&
+      a.allowAiUse == b.allowAiUse &&
+      a.scaleMode == b.scaleMode &&
+      a.sliceLeft == b.sliceLeft &&
+      a.sliceTop == b.sliceTop &&
+      a.sliceRight == b.sliceRight &&
+      a.sliceBottom == b.sliceBottom &&
+      a.textInsetLeft == b.textInsetLeft &&
+      a.textInsetTop == b.textInsetTop &&
+      a.textInsetRight == b.textInsetRight &&
+      a.textInsetBottom == b.textInsetBottom &&
+      a.supportsTail == b.supportsTail &&
+      a.defaultTailStyle == b.defaultTailStyle &&
+      a.defaultCustomTailStyleId == b.defaultCustomTailStyleId &&
+      a.defaultTailLength == b.defaultTailLength &&
+      a.defaultTailBend == b.defaultTailBend &&
+      a.defaultTailWidth == b.defaultTailWidth &&
+      a.recommendedFont == b.recommendedFont &&
+      a.recommendedTextColorValue == b.recommendedTextColorValue &&
+      jsonEncode(_canonicalizeJsonValue(a.editorRecipe)) ==
+          jsonEncode(_canonicalizeJsonValue(b.editorRecipe)) &&
+      _sameBytes(a.bytes, b.bytes);
+
+  static bool _sameCustomTailDef(CustomTailStyle a, CustomTailStyle b) =>
+      a.id == b.id &&
+      a.name == b.name &&
+      a.kind == b.kind &&
+      a.category == b.category &&
+      a.author == b.author &&
+      a.usageGuide == b.usageGuide &&
+      a.imageWidth == b.imageWidth &&
+      a.imageHeight == b.imageHeight &&
+      a.rootAnchorX == b.rootAnchorX &&
+      a.rootAnchorY == b.rootAnchorY &&
+      a.tipAnchorX == b.tipAnchorX &&
+      a.tipAnchorY == b.tipAnchorY &&
+      jsonEncode(_canonicalizeJsonValue(a.recipe.toJson())) ==
+          jsonEncode(_canonicalizeJsonValue(b.recipe.toJson())) &&
+      _sameBytes(a.imageBytes, b.imageBytes);
+
+  /// Retains session-scoped definitions of any custom bubble or tail adopted
+  /// by the active project so deleting them from the global library in the same
+  /// session never causes subsequent saves to drop embedded backups (R14 & F12).
+  ///
+  /// Returns `true` if any referenced custom bubble/tail changed its effective
+  /// definition compared to `_sessionCustomBubbles`/`_sessionCustomTails` (H08).
+  bool _retainSessionCustomStyles(Iterable<ImagePage> pages) {
+    final newlyEmbeddedBubbles = <CustomBubbleStyle>[];
+    final newlyEmbeddedTails = <CustomTailStyle>[];
+    var effectiveChanged = false;
+    for (final page in pages) {
+      for (final bubble in page.placements) {
+        final bId = bubble.customBubbleStyleId;
+        if (bId != null && bId.isNotEmpty) {
+          final live = CustomBubbleLibrary.instance.styleFor(bId);
+          if (live != null) {
+            final prev = _sessionCustomBubbles[bId];
+            final changed = prev == null || !_sameCustomBubbleDef(prev, live);
+            if (prev != null && changed) effectiveChanged = true;
+            _sessionCustomBubbles[bId] = live;
+            _knownSessionCustomStyleIds.add(bId);
+            if (!_originalEmbeddedBubbles.containsKey(bId) && changed) {
+              newlyEmbeddedBubbles.add(live);
+            }
+            final comboTailId = live.defaultCustomTailStyleId;
+            if (live.supportsTail &&
+                live.resolvedDefaultTailStyle == TailStyle.custom &&
+                comboTailId != null &&
+                comboTailId.isNotEmpty) {
+              final liveTail = CustomTailLibrary.instance.styleFor(comboTailId);
+              if (liveTail != null) {
+                final prevT = _sessionCustomTails[comboTailId];
+                final tailChanged =
+                    prevT == null || !_sameCustomTailDef(prevT, liveTail);
+                if (prevT != null && tailChanged) effectiveChanged = true;
+                _sessionCustomTails[comboTailId] = liveTail;
+                _knownSessionCustomStyleIds.add(comboTailId);
+                if (!_originalEmbeddedTails.containsKey(comboTailId) &&
+                    tailChanged) {
+                  newlyEmbeddedTails.add(liveTail);
+                }
+              }
+            }
+          }
+        }
+        final tId = bubble.customTailStyleId;
+        if (tId != null && tId.isNotEmpty) {
+          final liveTail = CustomTailLibrary.instance.styleFor(tId);
+          if (liveTail != null) {
+            final prevT = _sessionCustomTails[tId];
+            final tailChanged =
+                prevT == null || !_sameCustomTailDef(prevT, liveTail);
+            if (prevT != null && tailChanged) effectiveChanged = true;
+            _sessionCustomTails[tId] = liveTail;
+            _knownSessionCustomStyleIds.add(tId);
+            if (!_originalEmbeddedTails.containsKey(tId) && tailChanged) {
+              newlyEmbeddedTails.add(liveTail);
+            }
+          }
+        }
+      }
+    }
+    if (newlyEmbeddedBubbles.isNotEmpty) {
+      unawaited(CustomBubbleLibrary.instance
+          .registerEmbeddedStyles(newlyEmbeddedBubbles));
+    }
+    if (newlyEmbeddedTails.isNotEmpty) {
+      unawaited(CustomTailLibrary.instance.registerEmbedded(newlyEmbeddedTails));
+    }
+    return effectiveChanged;
+  }
+
+  /// H11, R4-H01, H6-01 & M6-04: Snapshot / restore project-embedded custom
+  /// bubble & tail maps AND read-only/load-failed protection flags across
+  /// undo/redo and saved-checkpoint rollbacks so neither Ctrl+Z nor rollback
+  /// ever drops embedded styles or writes a broken/protected project to disk.
+  ({
+    Map<String, CustomBubbleStyle> origBubbles,
+    Map<String, CustomTailStyle> origTails,
+    Map<String, CustomBubbleStyle> sessBubbles,
+    Map<String, CustomTailStyle> sessTails,
+    bool overwriteSaveBlocked,
+    String? overwriteSaveBlockReason,
+    bool loadFailed,
+  }) _captureEmbeddedStyleState() => (
+        origBubbles: Map<String, CustomBubbleStyle>.of(_originalEmbeddedBubbles),
+        origTails: Map<String, CustomTailStyle>.of(_originalEmbeddedTails),
+        sessBubbles: Map<String, CustomBubbleStyle>.of(_sessionCustomBubbles),
+        sessTails: Map<String, CustomTailStyle>.of(_sessionCustomTails),
+        overwriteSaveBlocked: _overwriteSaveBlocked,
+        overwriteSaveBlockReason: _overwriteSaveBlockReason,
+        loadFailed: _loadFailed,
+      );
+
+  bool _sameEmbeddedStyleState(Object? rawA, Object? rawB) {
+    if (identical(rawA, rawB)) return true;
+    if (rawA == null || rawB == null) return false;
+    final a = rawA as ({
+      Map<String, CustomBubbleStyle> origBubbles,
+      Map<String, CustomTailStyle> origTails,
+      Map<String, CustomBubbleStyle> sessBubbles,
+      Map<String, CustomTailStyle> sessTails,
+      bool overwriteSaveBlocked,
+      String? overwriteSaveBlockReason,
+      bool loadFailed,
+    });
+    final b = rawB as ({
+      Map<String, CustomBubbleStyle> origBubbles,
+      Map<String, CustomTailStyle> origTails,
+      Map<String, CustomBubbleStyle> sessBubbles,
+      Map<String, CustomTailStyle> sessTails,
+      bool overwriteSaveBlocked,
+      String? overwriteSaveBlockReason,
+      bool loadFailed,
+    });
+    if (a.overwriteSaveBlocked != b.overwriteSaveBlocked ||
+        a.overwriteSaveBlockReason != b.overwriteSaveBlockReason ||
+        a.loadFailed != b.loadFailed) {
+      return false;
+    }
+    bool sameBubbles(
+      Map<String, CustomBubbleStyle> x,
+      Map<String, CustomBubbleStyle> y,
+    ) {
+      if (x.length != y.length) return false;
+      for (final e in x.entries) {
+        final other = y[e.key];
+        if (other == null || !_sameCustomBubbleDef(e.value, other)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    bool sameTails(
+      Map<String, CustomTailStyle> x,
+      Map<String, CustomTailStyle> y,
+    ) {
+      if (x.length != y.length) return false;
+      for (final e in x.entries) {
+        final other = y[e.key];
+        if (other == null || !_sameCustomTailDef(e.value, other)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    return sameBubbles(a.origBubbles, b.origBubbles) &&
+        sameTails(a.origTails, b.origTails) &&
+        sameBubbles(a.sessBubbles, b.sessBubbles) &&
+        sameTails(a.sessTails, b.sessTails);
+  }
+
+  void _applyEmbeddedStyleState(Object? rawState) {
+    if (rawState == null) return;
+    final state = rawState as ({
+      Map<String, CustomBubbleStyle> origBubbles,
+      Map<String, CustomTailStyle> origTails,
+      Map<String, CustomBubbleStyle> sessBubbles,
+      Map<String, CustomTailStyle> sessTails,
+      bool overwriteSaveBlocked,
+      String? overwriteSaveBlockReason,
+      bool loadFailed,
+    });
+    _overwriteSaveBlocked = state.overwriteSaveBlocked;
+    _overwriteSaveBlockReason = state.overwriteSaveBlockReason;
+    _loadFailed = state.loadFailed;
+    if (_overwriteSaveBlocked || _loadFailed) {
+      _autoSaveTimer?.cancel();
+    }
+    _originalEmbeddedBubbles
+      ..clear()
+      ..addAll(state.origBubbles);
+    _originalEmbeddedTails
+      ..clear()
+      ..addAll(state.origTails);
+    _sessionCustomBubbles
+      ..clear()
+      ..addAll(state.sessBubbles);
+    _sessionCustomTails
+      ..clear()
+      ..addAll(state.sessTails);
+    _knownSessionCustomStyleIds
+      ..clear()
+      ..addAll(_sessionCustomBubbles.keys)
+      ..addAll(_sessionCustomTails.keys);
+    // H7-01: Session-captured effective styles (`sessBubbles`/`sessTails`, e.g.
+    // a global override persisted into version A) MUST take precedence over
+    // stale file-open definitions (`origBubbles`/`origTails`) on restore!
+    final embeddedBubblesToRestore = <String, CustomBubbleStyle>{
+      ...state.origBubbles,
+      ...state.sessBubbles,
+    };
+    final embeddedTailsToRestore = <String, CustomTailStyle>{
+      ...state.origTails,
+      ...state.sessTails,
+    };
+    CustomBubbleLibrary.instance.clearEmbeddedStyles();
+    CustomTailLibrary.instance.clearEmbedded();
+    if (embeddedBubblesToRestore.isNotEmpty) {
+      unawaited(CustomBubbleLibrary.instance
+          .registerEmbeddedStyles(embeddedBubblesToRestore.values));
+    }
+    if (embeddedTailsToRestore.isNotEmpty) {
+      unawaited(CustomTailLibrary.instance
+          .registerEmbedded(embeddedTailsToRestore.values));
+    }
+  }
+
+  /// Synchronously scopes `_recordingMcpMutation` around an AI `_markDirty()`
+  /// commit ONLY — never spanning async awaits or user `_finishEdit()` flushes (R01).
+  void _commitMcpMutation({int? dirtyPageIndex}) {
+    _recordingMcpMutation = true;
+    try {
+      _markDirty(dirtyPageIndex: dirtyPageIndex);
+    } finally {
+      _recordingMcpMutation = false;
+    }
   }
 
   int? _tryAcquireExportLease() {
@@ -406,7 +1216,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   Future<void> _loadStickerAssets() async {
     final assets = await loadStickerLibrary();
-    if (mounted) _stickers = assets;
+    if (mounted) {
+      _lastPersistedStickers = assets;
+      if (_pendingStickerMutations.isEmpty) {
+        _stickers = assets;
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -464,16 +1279,135 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     return (pIdx, bIdx);
   }
 
+  static final RegExp _bubbleIdSuffixRe = RegExp(r'-b(\d+)$');
+  // Round 12 JS precision safety: bound auto-allocated numeric suffixes well
+  // below IEEE-754 MAX_SAFE_INTEGER (2^53 - 1) so huge user-imported IDs like
+  // `pA-b9007199254740992` never poison `_sessionBubbleIdSeq` or stall `++suffix`
+  // when compiled to JavaScript!
+  static const int _maxSafeAutoBubbleSuffix = 1000000000;
+
+  void _advanceSessionBubbleIdSeqFromId(String bubbleId) {
+    final m = _bubbleIdSuffixRe.firstMatch(bubbleId);
+    if (m == null) return;
+    final raw = m.group(1)!;
+    if (raw.length > 9) return;
+    final parsed = int.tryParse(raw);
+    if (parsed != null &&
+        parsed >= 0 &&
+        parsed < _maxSafeAutoBubbleSuffix &&
+        parsed > _sessionBubbleIdSeq) {
+      _sessionBubbleIdSeq = parsed;
+    }
+  }
+
+  int _stepSafeBubbleSuffix(int current) {
+    final next = current + 1;
+    if (next <= current || next <= 0 || next >= _maxSafeAutoBubbleSuffix) {
+      return 1;
+    }
+    return next;
+  }
+
+  void _syncSessionBubbleIdSeq(Iterable<ImagePage> pages) {
+    for (final p in pages) {
+      for (final b in p.placements) {
+        _advanceSessionBubbleIdSeqFromId(b.caption.bubbleId);
+      }
+      for (final c in p.captions) {
+        _advanceSessionBubbleIdSeqFromId(c.bubbleId);
+      }
+    }
+  }
+
+  void _recordBubbleRemoved(String bubbleId) {
+    if (bubbleId.isEmpty) return;
+    _retiredSessionBubbleIds.add(bubbleId);
+    _advanceSessionBubbleIdSeqFromId(bubbleId);
+    _bubbleRemovalGeneration[bubbleId] =
+        (_bubbleRemovalGeneration[bubbleId] ?? 0) + 1;
+  }
+
+  ({
+    ImagePage page,
+    String bubbleId,
+    int delGen,
+    int epoch,
+    String projectId,
+  })? _pinCurrentBubbleTarget() {
+    final page = _page;
+    final bubble = _bubble;
+    if (page == null || bubble == null) return null;
+    final bid = bubble.caption.bubbleId;
+    return (
+      page: page,
+      bubbleId: bid,
+      delGen: _bubbleRemovalGeneration[bid] ?? 0,
+      epoch: _projectSessionEpoch,
+      projectId: _activeProjectId,
+    );
+  }
+
+  BubblePlacement? _resolvePinnedBubbleTarget(
+    ({
+      ImagePage page,
+      String bubbleId,
+      int delGen,
+      int epoch,
+      String projectId,
+    }) pin, {
+    bool notifyOnDrift = true,
+  }) {
+    if (!mounted ||
+        pin.epoch != _projectSessionEpoch ||
+        pin.projectId != _activeProjectId ||
+        _switchingProjectLocked ||
+        _processing ||
+        _isReadOnlyProtected ||
+        !identical(_page, pin.page) ||
+        (_bubbleRemovalGeneration[pin.bubbleId] ?? 0) != pin.delGen) {
+      if (notifyOnDrift && mounted && !_switchingProjectLocked) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(_quickFeedback('页面或气泡已切换，未修改其他气泡'));
+      }
+      return null;
+    }
+    final current = _bubble;
+    if (current == null || current.caption.bubbleId != pin.bubbleId) {
+      if (notifyOnDrift && mounted && !_switchingProjectLocked) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(_quickFeedback('当前选中气泡已变化，未修改其他气泡'));
+      }
+      return null;
+    }
+    return current;
+  }
+
   String _nextUniqueBubbleId(ImagePage page) {
+    _syncSessionBubbleIdSeq(_pages);
     final existing = <String>{
       for (final p in _pages)
         for (final b in p.placements) b.caption.bubbleId,
     };
-    var suffix = page.placements.length + 1;
+    // M6-05, M7-01 & Round 12 JS precision safety: Advance `_sessionBubbleIdSeq`
+    // within safe integer range and never reuse any retired ID deleted earlier
+    // in this project session.
+    var suffix = _stepSafeBubbleSuffix(
+      math.max(page.placements.length, _sessionBubbleIdSeq),
+    );
     var candidate = '${page.pageId}-b$suffix';
-    while (existing.contains(candidate)) {
-      candidate = '${page.pageId}-b${++suffix}';
+    var guard = 0;
+    while (existing.contains(candidate) ||
+        _retiredSessionBubbleIds.contains(candidate) ||
+        _reservedSessionBubbleIds.contains(candidate)) {
+      if (++guard > 1000000) {
+        candidate =
+            '${page.pageId}-b${DateTime.now().microsecondsSinceEpoch}-$guard';
+        break;
+      }
+      suffix = _stepSafeBubbleSuffix(suffix);
+      candidate = '${page.pageId}-b$suffix';
     }
+    _sessionBubbleIdSeq = suffix;
     return candidate;
   }
 
@@ -884,19 +1818,22 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     String tool,
     Map<String, dynamic> args,
   ) async {
-    await _settingsReady;
-    await _projectReady;
-    if (_loadFailed && tool != 'get_app_state') {
-      throw StateError('当前工程加载失败，已锁定写入以防止覆盖原工程');
+    if (!_settingsLoaded) await _settingsReady;
+    if (!_projectLoaded) await _projectReady;
+    if ((_loadFailed || _overwriteSaveBlocked) && tool != 'get_app_state') {
+      throw StateError(
+        _overwriteSaveBlockReason ?? '当前工程处于只读保护模式，已锁定写入以防止覆盖原工程',
+      );
+    }
+    // H04: Block mutating/stateful MCP commands while UI or MCP is switching/opening a project.
+    if ((_switchingProjectLocked || _processing) && tool != 'get_app_state') {
+      throw StateError('当前工程正在打开或切换，请稍后重试');
     }
     _mcpCommitBefore = null;
     _mcpCommitAfter = null;
-    _recordingMcpMutation = true;
-    try {
-      return await _dispatchWorkspaceMcpCommand(tool, args);
-    } finally {
-      _recordingMcpMutation = false;
-    }
+    _mcpCommitCommand = null;
+    _mcpCommitCommandUndone = false;
+    return _dispatchWorkspaceMcpCommand(tool, args);
   }
 
   Future<Map<String, dynamic>> _dispatchWorkspaceMcpCommand(
@@ -911,6 +1848,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           'projectId': _activeProjectId,
           'projectName': _projectName,
           'loadFailed': _loadFailed,
+          'overwriteSaveBlocked': _overwriteSaveBlocked,
+          'overwriteSaveBlockReason': _overwriteSaveBlockReason,
+          'readOnlyProtected': _isReadOnlyProtected,
           'pageCount': _pages.length,
           'selectedPageIndex': _pages.isEmpty ? -1 : _selectedPage,
           'selectedPageId': page?.pageId,
@@ -918,6 +1858,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               page == null || page.placements.isEmpty ? -1 : _selectedBubble,
           'selectedBubbleId': _bubble?.caption.bubbleId,
           'dirty': _dirty,
+          'switching': _switchingProjectLocked,
           'undoDepth': _undoStack.length,
           'redoDepth': _redoStack.length,
           'customBubbleCount': CustomBubbleLibrary.instance.styles.length,
@@ -932,6 +1873,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           _projectName = nextName;
           _editRevision++;
           _dirty = true;
+          // M8-08: Remember that this empty project has pending persistable
+          // metadata so retry autosave/Ctrl+S/save_project never silently skip
+          // if the very first empty-project rename save fails on disk.
+          _allowEmptyProjectPersist = true;
         });
         _saveStatusRevision.value++;
         await _persistLocalProject(
@@ -949,7 +1894,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         await _persistLocalProject(
           includeManifest: true,
           recordHistory: true,
-          allowEmpty: _hadPersistedPages,
+          allowEmpty: _canPersistEmptyProject,
         );
         return {
           'projectId': _activeProjectId,
@@ -1002,13 +1947,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             ),
           );
         }
+        final importEpoch = _projectSessionEpoch;
         final decoded = await _decodePickedImages(
           opened,
           targetPageCount: _pages.length + opened.length,
         );
-        if (!mounted) {
+        if (!mounted ||
+            _projectSessionEpoch != importEpoch ||
+            _switchingProjectLocked ||
+            _processing ||
+            _isReadOnlyProtected) {
           _disposePages(decoded.pages);
-          throw StateError('工作区已关闭，导入图片已取消');
+          throw StateError('工作区已关闭、切换或进入只读保护，导入图片已取消');
         }
         if (decoded.pages.isEmpty) {
           throw StateError('无法解析传入的图片文件（${decoded.failed.join(', ')}）');
@@ -1043,7 +1993,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           _hadPersistedPages = true;
           _isDemoProject = false;
           _structureDirty = true;
-          _markDirty();
+          _commitMcpMutation();
         });
         unawaited(_loadSelectedPageSource());
         if (prevFirstId == null || _pages.first.pageId != prevFirstId) {
@@ -1064,6 +2014,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         };
 
       case 'replace_page_image':
+        final replaceEpoch = _projectSessionEpoch;
         final idx = _resolveMcpPageIndex(args);
         final targetPageId = _pages[idx].pageId;
         final file = args['file'];
@@ -1077,9 +2028,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           [opened],
           targetPageCount: _pages.length,
         );
-        if (!mounted) {
+        if (!mounted ||
+            _projectSessionEpoch != replaceEpoch ||
+            _switchingProjectLocked ||
+            _processing ||
+            _isReadOnlyProtected) {
           _disposePages(decoded.pages);
-          throw StateError('工作区已关闭，替换图片已取消');
+          throw StateError('工作区已关闭、切换或进入只读保护，替换图片已取消');
         }
         if (decoded.pages.isEmpty) {
           throw StateError('无法解析替换图片：${opened.name}');
@@ -1110,7 +2065,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             ..addAll(updated);
           if (removedBubbleIds.isNotEmpty) {
             _multiSelected.removeAll(removedBubbleIds);
+            for (final id in removedBubbleIds) {
+              _recordBubbleRemoved(id);
+            }
           }
+          _cancelActiveDrag();
           _selectedPage = liveIdx.clamp(0, _pages.length - 1);
           _selectedBubble = 0;
           _selectedImage = 0;
@@ -1119,7 +2078,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           _hadPersistedPages = true;
           _isDemoProject = false;
           _structureDirty = true;
-          _markDirty();
+          _commitMcpMutation();
         });
         _disposePagesSafely([oldPage]);
         unawaited(_loadSelectedPageSource());
@@ -1201,7 +2160,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             if (idx >= 0) _selectedPage = idx;
           }
           _structureDirty = true;
-          _markDirty();
+          _commitMcpMutation();
         });
         if (_pages.first.pageId != prevFirstId) {
           await _refreshProjectThumbnail();
@@ -1233,7 +2192,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             ..addAll(removal.pages);
           if (removedBubbleIds.isNotEmpty) {
             _multiSelected.removeAll(removedBubbleIds);
+            for (final id in removedBubbleIds) {
+              _recordBubbleRemoved(id);
+            }
           }
+          _cancelActiveDrag();
           _selectedPage = removal.nextSelectedPage;
           _selectedBubble = 0;
           _selectedImage = 0;
@@ -1241,7 +2204,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           _selectionVisible = false;
           _tailEditMode = false;
           _structureDirty = true;
-          _markDirty();
+          _commitMcpMutation();
         });
         _disposePagesSafely([removedPage]);
         unawaited(_loadSelectedPageSource());
@@ -1279,7 +2242,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         _remember(label: approved ? 'AI: 标记已核对' : 'AI: 取消已核对');
         setState(() {
           _pages[idx].approved = approved;
-          _markDirty();
+          _commitMcpMutation();
         });
         return {
           'projectId': _activeProjectId,
@@ -1294,11 +2257,21 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         final idx = _resolveMcpPageIndex(args);
         final pageSnapshot =
             DocumentPage.capture(_pages[idx], _documentAssets).toPage();
+        FrozenCustomStyleSnapshot? previewFrozenStyles;
         try {
           if (pageSnapshot.placements.isNotEmpty) {
             await FontLibrary.instance.ensureFallbackFontsLoaded();
           }
-          final rendered = await renderPageForExport(pageSnapshot, idx);
+          previewFrozenStyles = await FrozenCustomStyleSnapshot.capture(
+            [pageSnapshot],
+            fallbackBubbles: _sessionCustomBubbles,
+            fallbackTails: _sessionCustomTails,
+          );
+          final rendered = await renderPageForExport(
+            pageSnapshot,
+            idx,
+            frozenStyles: previewFrozenStyles,
+          );
           return {
             'projectId': _activeProjectId,
             'projectName': _projectName,
@@ -1313,6 +2286,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 '已渲染第 ${idx + 1} 页预览图（${pageSnapshot.originalWidth}×${pageSnapshot.originalHeight}）',
           };
         } finally {
+          previewFrozenStyles?.dispose();
           pageSnapshot.dispose();
         }
 
@@ -1362,6 +2336,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             for (final cap in sec.captions)
               if (cap.bubbleId.isNotEmpty) cap.bubbleId,
         };
+        // F02 & H01: Always call unconditional `_finishEdit()` BEFORE capturing
+        // candidates so any open debounced text undo group is closed cleanly.
+        _finishEdit();
         final candidates = _captureDocument().toPages();
         final beforeFlat = _pages.expand((p) => p.placements).toList();
         try {
@@ -1394,7 +2371,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               ..approved = false;
             _syncPlacedImagesForMergedBubbles(page, oldPlacements, placements);
           }
-          _ensureBubbleIds(candidates);
+          // M9-02 (Round 11): Never allow newly introduced script bubbles to
+          // reuse retired/reserved bubble IDs from deleted/replaced pages.
+          _ensureBubbleIds(
+            candidates,
+            allowedExistingIds: existingById.keys.toSet(),
+          );
           final merged = mergeLinkedStyleChanges(
             beforeFlat,
             candidates.expand((p) => p.placements).toList(),
@@ -1420,10 +2402,89 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           _disposePages(candidates);
           rethrow;
         }
+        final importEpoch = _projectSessionEpoch;
+        final importStartRevision = _editRevision;
+        final extraFontBytes = <String, Uint8List>{};
+        try {
+          await _resolveFontsOnCandidatePages(candidates, extraFontBytes);
+          final customIds = <String>{
+            for (final p in candidates)
+              for (final b in p.placements)
+                if (b.customBubbleStyleId?.isNotEmpty == true)
+                  b.customBubbleStyleId!,
+          };
+          if (customIds.isNotEmpty) {
+            await CustomBubbleLibrary.instance.ensureDecodedIds(customIds);
+          }
+          final customTailIds = <String>{
+            for (final p in candidates)
+              for (final b in p.placements) ...[
+                if (b.customTailStyleId?.isNotEmpty == true)
+                  b.customTailStyleId!,
+                if (b.shape == BubbleShape.custom &&
+                    b.customBubbleStyleId?.isNotEmpty == true)
+                  if (CustomBubbleLibrary.instance
+                          .styleFor(b.customBubbleStyleId)
+                          ?.defaultCustomTailStyleId
+                      case final tid?)
+                    if (tid.isNotEmpty) tid,
+              ],
+          };
+          if (customTailIds.isNotEmpty) {
+            await CustomTailLibrary.instance.ensureDecodedIds(customTailIds);
+          }
+          if (!mounted ||
+              _projectSessionEpoch != importEpoch ||
+              _switchingProjectLocked ||
+              _processing ||
+              _isReadOnlyProtected) {
+            throw StateError('导入脚本期间工程状态发生并发变更，已中止以避免覆盖人工修改');
+          }
+          // F02 & H01: Unconditionally flush any debounced input & close any
+          // open text undo group BEFORE checking `_editRevision`!
+          _finishEdit();
+          if (_editRevision != importStartRevision) {
+            throw StateError('导入脚本期间工程状态发生并发变更，已中止以避免覆盖人工修改');
+          }
+          // M13: Re-validate against LIVE AI bubble policy right before commit
+          // so policy tightened via dialog during font lookup is enforced.
+          final livePolicyErrors = _validateCandidateAiBubblePolicy(
+            candidates,
+            existingById: existingById,
+            incomingIds: globalIncomingIds,
+            applyStyle: options.style,
+          );
+          if (livePolicyErrors.isNotEmpty) {
+            throw FormatException('违反用户最新 AI 气泡白名单：\n${livePolicyErrors.join('\n')}');
+          }
+        } catch (_) {
+          _disposePages(candidates);
+          rethrow;
+        }
         final oldPages = List<ImagePage>.of(_pages);
-        _finishEdit();
+        final oldIds = <String>{
+          for (final p in oldPages)
+            for (final b in p.placements)
+              if (b.caption.bubbleId.isNotEmpty) b.caption.bubbleId,
+        };
+        final nextIds = <String>{
+          for (final p in candidates)
+            for (final b in p.placements)
+              if (b.caption.bubbleId.isNotEmpty) b.caption.bubbleId,
+        };
         _remember(label: 'AI: 导入字幕脚本');
         setState(() {
+          for (final id in oldIds.difference(nextIds)) {
+            _recordBubbleRemoved(id);
+          }
+          _cancelActiveDrag();
+          if (extraFontBytes.isNotEmpty) {
+            _fontBytes.addAll(extraFontBytes);
+            for (final fam in extraFontBytes.keys) {
+              if (!_importedFonts.contains(fam)) _importedFonts.add(fam);
+            }
+            _structureDirty = true;
+          }
           _pages
             ..clear()
             ..addAll(candidates);
@@ -1432,42 +2493,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           _selectionVisible = false;
           _canvasSelection = _CanvasSelection.none;
           _tailEditMode = false;
-          _markDirty();
+          _commitMcpMutation();
         });
         _disposePagesSafely(oldPages);
-        await _resolveDocumentFonts();
-        final customIds = <String>{
-          for (final p in _pages)
-            for (final b in p.placements)
-              if (b.customBubbleStyleId?.isNotEmpty == true)
-                b.customBubbleStyleId!,
-        };
-        if (customIds.isNotEmpty) {
-          await CustomBubbleLibrary.instance.ensureDecodedIds(customIds);
-        }
-        final customTailIds = <String>{
-          for (final p in _pages)
-            for (final b in p.placements) ...[
-              if (b.customTailStyleId?.isNotEmpty == true)
-                b.customTailStyleId!,
-              if (b.shape == BubbleShape.custom &&
-                  b.customBubbleStyleId?.isNotEmpty == true)
-                if (CustomBubbleLibrary.instance
-                        .styleFor(b.customBubbleStyleId)
-                        ?.defaultCustomTailStyleId
-                    case final tid?)
-                  if (tid.isNotEmpty) tid,
-            ],
-        };
-        if (customTailIds.isNotEmpty) {
-          await CustomTailLibrary.instance.ensureDecodedIds(customTailIds);
-        }
-        if (mounted) {
-          setState(() {
-            _document = _captureDocument();
-            _canvasRevision.value++;
-          });
-        }
         final totalBubbles =
             _pages.fold<int>(0, (sum, p) => sum + p.placements.length);
         return {
@@ -1505,103 +2533,148 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         final pIdx = _resolveMcpPageIndex(args);
         final page = _pages[pIdx];
         final requestedId = args['bubbleId']?.toString().trim() ?? '';
+        var reservedExplicitId = false;
         if (requestedId.isNotEmpty) {
           final exists = _pages.any(
             (p) => p.placements.any((b) => b.caption.bubbleId == requestedId),
           );
-          if (exists) {
+          if (exists || _reservedSessionBubbleIds.contains(requestedId)) {
             throw ArgumentError('气泡 ID 已存在：$requestedId');
           }
-        }
-        final bubbleId =
-            requestedId.isNotEmpty ? requestedId : _nextUniqueBubbleId(page);
-        final defaultW =
-            math.min(page.originalWidth * .40, math.max(180.0, page.originalWidth * .32));
-        final defaultH =
-            math.min(page.originalHeight * .22, math.max(100.0, page.originalHeight * .16));
-        final base = BubblePlacement(
-          caption: CaptionLine(
-            speaker: args['speaker']?.toString() ?? '',
-            text: args['text']?.toString() ?? '',
-            bubbleId: bubbleId,
-          ),
-          x: (page.originalWidth - defaultW) / 2,
-          y: (page.originalHeight - defaultH) / 2,
-          width: defaultW,
-          height: defaultH,
-          textSizeMode: _settings.defaultTextSizeMode,
-          fontSize: _settings.defaultTextSizeMode == TextSizeMode.fit
-              ? TextStyleLimits.maxFontSize
-              : _settings.defaultManualFontSize,
-        );
-        final prepared = await _prepareMcpBubblePatchResources(args);
-        if (!mounted || pIdx >= _pages.length || !identical(_pages[pIdx], page)) {
-          throw StateError('工作区状态已变更，新增气泡已取消');
-        }
-        final created = _applyPreparedMcpBubblePatch(
-          base,
-          page,
-          args,
-          resolvedFamily: prepared.resolvedFamily,
-          resolvedAssetId: prepared.resolvedAssetId,
-          resolvedDisplayName: prepared.resolvedDisplayName,
-        );
-        final policyErrors = _settings.aiBubblePolicy.validateBubbles(
-          [
-            (
-              shape: created.shape,
-              customStyleId: created.customBubbleStyleId,
-              label: '新增气泡',
-            ),
-          ],
-          CustomBubbleLibrary.instance.styles,
-        );
-        if (policyErrors.isNotEmpty) {
-          throw StateError(policyErrors.first);
-        }
-        final pageChanged = _selectedPage != pIdx;
-        _finishEdit();
-        _remember(label: 'AI: 新增气泡');
-        setState(() {
-          if (prepared.pendingFontFamily != null &&
-              prepared.pendingFontBytes != null) {
-            _fontBytes[prepared.pendingFontFamily!] =
-                prepared.pendingFontBytes!;
-            if (!_importedFonts.contains(prepared.pendingFontFamily!)) {
-              _importedFonts.add(prepared.pendingFontFamily!);
-            }
-            _structureDirty = true;
+          // L8-02 & M7-01: Never allow explicit reuse of a bubble ID that was
+          // already deleted in this session (prevents stale dialog/pin aliasing).
+          if (_retiredSessionBubbleIds.contains(requestedId)) {
+            throw ArgumentError('气泡 ID 已在当前会话中删除，不可复用：$requestedId');
           }
-          page.placements.add(created);
-          page.captions.add(created.caption);
-          page.approved = false;
-          _selectedPage = pIdx;
-          _selectedBubble = page.placements.length - 1;
-          _canvasSelection = _CanvasSelection.bubble;
-          _selectionVisible = true;
-          _tailEditMode = false;
-          _markDirty();
-        });
-        if (pageChanged) unawaited(_loadSelectedPageSource());
-        return {
-          'projectId': _activeProjectId,
-          'projectName': _projectName,
-          'bubble': _serializeMcpBubble(
-            created,
-            pIdx,
-            page.placements.length - 1,
+          // M9-02: Reserve explicit ID across async resource prep so concurrent
+          // UI `_addBubble` / `_duplicateBubble` can never allocate the same ID!
+          _reservedSessionBubbleIds.add(requestedId);
+          reservedExplicitId = true;
+        }
+        try {
+          final addEpoch = _projectSessionEpoch;
+          final prepared = await _prepareMcpBubblePatchResources(args);
+          if (!mounted ||
+              _projectSessionEpoch != addEpoch ||
+              _switchingProjectLocked ||
+              _processing ||
+              _isReadOnlyProtected ||
+              pIdx >= _pages.length ||
+              !identical(_pages[pIdx], page)) {
+            throw StateError('工作区状态已变更，新增气泡已取消');
+          }
+          if (requestedId.isNotEmpty) {
+            final nowExists = _pages.any(
+              (p) => p.placements.any((b) => b.caption.bubbleId == requestedId),
+            );
+            if (nowExists) {
+              throw ArgumentError('气泡 ID 已存在：$requestedId');
+            }
+            if (_retiredSessionBubbleIds.contains(requestedId)) {
+              throw ArgumentError('气泡 ID 已在当前会话中删除，不可复用：$requestedId');
+            }
+          }
+          final bubbleId =
+              requestedId.isNotEmpty ? requestedId : _nextUniqueBubbleId(page);
+          final defaultW =
+              math.min(page.originalWidth * .40, math.max(180.0, page.originalWidth * .32));
+          final defaultH =
+              math.min(page.originalHeight * .22, math.max(100.0, page.originalHeight * .16));
+          final base = BubblePlacement(
+            caption: CaptionLine(
+              speaker: args['speaker']?.toString() ?? '',
+              text: args['text']?.toString() ?? '',
+              bubbleId: bubbleId,
+            ),
+            x: (page.originalWidth - defaultW) / 2,
+            y: (page.originalHeight - defaultH) / 2,
+            width: defaultW,
+            height: defaultH,
+            textSizeMode: _settings.defaultTextSizeMode,
+            fontSize: _settings.defaultTextSizeMode == TextSizeMode.fit
+                ? TextStyleLimits.maxFontSize
+                : _settings.defaultManualFontSize,
+          );
+          final created = _applyPreparedMcpBubblePatch(
+            base,
             page,
-          ),
-          'summary':
-              '在第 ${pIdx + 1} 页新增气泡「${created.caption.text.replaceAll('\n', ' ').trim()}」',
-        };
+            args,
+            resolvedFamily: prepared.resolvedFamily,
+            resolvedAssetId: prepared.resolvedAssetId,
+            resolvedDisplayName: prepared.resolvedDisplayName,
+          );
+          final policyErrors = _settings.aiBubblePolicy.validateBubbles(
+            [
+              (
+                shape: created.shape,
+                customStyleId: created.customBubbleStyleId,
+                label: '新增气泡',
+              ),
+            ],
+            CustomBubbleLibrary.instance.styles,
+          );
+          if (policyErrors.isNotEmpty) {
+            throw StateError(policyErrors.first);
+          }
+          final pageChanged = _selectedPage != pIdx;
+          _finishEdit();
+          _remember(label: 'AI: 新增气泡');
+          setState(() {
+            if (prepared.pendingFontFamily != null &&
+                prepared.pendingFontBytes != null) {
+              _fontBytes[prepared.pendingFontFamily!] =
+                  prepared.pendingFontBytes!;
+              if (!_importedFonts.contains(prepared.pendingFontFamily!)) {
+                _importedFonts.add(prepared.pendingFontFamily!);
+              }
+              _structureDirty = true;
+            }
+            page.placements.add(created);
+            page.captions.add(created.caption);
+            page.approved = false;
+            _cancelActiveDrag();
+            _selectedPage = pIdx;
+            _selectedBubble = page.placements.length - 1;
+            _canvasSelection = _CanvasSelection.bubble;
+            _selectionVisible = true;
+            if (_tailEditMode) {
+              _tailEditMode = false;
+              _tailEditModeEpoch++;
+            }
+            _commitMcpMutation();
+          });
+          if (pageChanged) unawaited(_loadSelectedPageSource());
+          return {
+            'projectId': _activeProjectId,
+            'projectName': _projectName,
+            'bubble': _serializeMcpBubble(
+              created,
+              pIdx,
+              page.placements.length - 1,
+              page,
+            ),
+            'summary':
+                '在第 ${pIdx + 1} 页新增气泡「${created.caption.text.replaceAll('\n', ' ').trim()}」',
+          };
+        } finally {
+          if (reservedExplicitId) {
+            _reservedSessionBubbleIds.remove(requestedId);
+          }
+        }
 
       case 'update_bubble':
         final (pIdx, bIdx) = _findMcpBubble(args);
         final page = _pages[pIdx];
         final originalId = page.placements[bIdx].caption.bubbleId;
+        final updateEpoch = _projectSessionEpoch;
         final prepared = await _prepareMcpBubblePatchResources(args);
-        if (!mounted || pIdx >= _pages.length || !identical(_pages[pIdx], page)) {
+        if (!mounted ||
+            _projectSessionEpoch != updateEpoch ||
+            _switchingProjectLocked ||
+            _processing ||
+            _isReadOnlyProtected ||
+            pIdx >= _pages.length ||
+            !identical(_pages[pIdx], page)) {
           throw StateError('工作区状态已变更，修改气泡已取消');
         }
         final liveBIdx =
@@ -1660,14 +2733,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           page.captions[liveBIdx] = updated.caption;
           _syncBoundImagesForBubbleChange(page, liveOriginal, updated);
           page.approved = false;
+          _cancelActiveDrag();
           _selectedPage = pIdx;
           _selectedBubble = liveBIdx;
           _canvasSelection = _CanvasSelection.bubble;
           _selectionVisible = true;
           if (_tailEditMode && !_bubbleHasVisibleTail(updated)) {
             _tailEditMode = false;
+            _tailEditModeEpoch++;
           }
-          _markDirty();
+          _commitMcpMutation();
         });
         if (pageChanged) unawaited(_loadSelectedPageSource());
         return {
@@ -1685,22 +2760,47 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             ? (args['bubbleIds'] as List).map((e) => e.toString()).toSet()
             : null;
         final allPages = args['allPages'] == true || targetIds != null;
+        // R10 & F15: Pin project epoch, target page IDs, AND exact target
+        // bubble IDs per page BEFORE awaiting async font resolution so
+        // concurrent bubbles duplicated/added during preparation stay untouched.
+        final batchEpoch = _projectSessionEpoch;
+        final initialTargetPages = allPages
+            ? List<ImagePage>.of(_pages)
+            : [_pages[_resolveMcpPageIndex(args)]];
+        final pinnedPageIds = [for (final p in initialTargetPages) p.pageId];
+        final pinnedBubbleIdsByPage = <String, Set<String>>{
+          for (final p in initialTargetPages)
+            p.pageId: {
+              for (final b in p.placements)
+                if (b.caption.bubbleId.isNotEmpty &&
+                    (targetIds == null ||
+                        targetIds.contains(b.caption.bubbleId)))
+                  b.caption.bubbleId,
+            },
+        };
         final prepared = await _prepareMcpBubblePatchResources(patch);
-        if (!mounted) throw StateError('工作区已关闭，批量修改已取消');
-        final targetPageIndices = allPages
-            ? [for (var i = 0; i < _pages.length; i++) i]
-            : [_resolveMcpPageIndex(args)];
+        if (!mounted ||
+            _projectSessionEpoch != batchEpoch ||
+            _switchingProjectLocked ||
+            _processing ||
+            _isReadOnlyProtected) {
+          throw StateError('工作区已关闭、切换或进入只读保护，批量修改已取消');
+        }
+        final pagesById = {for (final p in _pages) p.pageId: p};
+        final targetPages = [
+          for (final pid in pinnedPageIds)
+            if (pagesById[pid] case final page?) page,
+        ];
         // Compute all updates synchronously against the current live placements
-        // after async resource preparation (fixing D18 & D19).
+        // after async resource preparation (fixing D18 & D19 & R10 & F15).
         final updates =
             <({ImagePage page, int bIdx, BubblePlacement previous, BubblePlacement next})>[];
-        for (final pIdx in targetPageIndices) {
-          if (pIdx >= _pages.length) continue;
-          final page = _pages[pIdx];
+        for (final page in targetPages) {
+          final allowedBubbleIds = pinnedBubbleIdsByPage[page.pageId];
+          if (allowedBubbleIds == null || allowedBubbleIds.isEmpty) continue;
           for (var bIdx = 0; bIdx < page.placements.length; bIdx++) {
             final current = page.placements[bIdx];
-            if (targetIds != null &&
-                !targetIds.contains(current.caption.bubbleId)) {
+            if (!allowedBubbleIds.contains(current.caption.bubbleId)) {
               continue;
             }
             var next = _applyPreparedMcpBubblePatch(
@@ -1769,10 +2869,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             item.page.approved = false;
             actualUpdated++;
           }
+          _cancelActiveDrag();
           if (_tailEditMode && !_bubbleHasVisibleTail(_bubble)) {
             _tailEditMode = false;
+            _tailEditModeEpoch++;
           }
-          _markDirty();
+          _commitMcpMutation();
         });
         return {
           'projectId': _activeProjectId,
@@ -1790,6 +2892,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         setState(() {
           page.placements.removeAt(bIdx);
           page.captions.removeAt(bIdx);
+          _recordBubbleRemoved(removed.caption.bubbleId);
+          _cancelActiveDrag();
           _multiSelected.remove(removed.caption.bubbleId);
           page.placedImages = [
             for (final img in page.placedImages)
@@ -1812,7 +2916,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               }
             }
           }
-          _markDirty();
+          _commitMcpMutation();
         });
         return {
           'projectId': _activeProjectId,
@@ -1854,12 +2958,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           page.placements.add(copy);
           page.captions.add(copy.caption);
           page.approved = false;
+          _cancelActiveDrag();
           _selectedPage = pIdx;
           _selectedBubble = page.placements.length - 1;
           _canvasSelection = _CanvasSelection.bubble;
           _selectionVisible = true;
-          _tailEditMode = false;
-          _markDirty();
+          if (_tailEditMode) {
+            _tailEditMode = false;
+            _tailEditModeEpoch++;
+          }
+          _commitMcpMutation();
         });
         if (pageChanged) unawaited(_loadSelectedPageSource());
         return {
@@ -1922,7 +3030,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           page.placements = nextList;
           page.captions = [for (final b in nextList) b.caption];
           page.approved = false;
-          _markDirty();
+          _cancelActiveDrag();
+          _commitMcpMutation();
         });
         return {
           'projectId': _activeProjectId,
@@ -1940,7 +3049,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         var count = 0;
         setState(() {
           count = _applyGeometricLayout(targets);
-          _markDirty();
+          _cancelActiveDrag();
+          _commitMcpMutation();
         });
         return {
           'projectId': _activeProjectId,
@@ -1987,8 +3097,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         final file = args['file'];
         if (file is! Map) throw ArgumentError('缺少贴图图片文件载荷');
         final bytes = base64Decode(file['base64']?.toString() ?? '');
+        final stickerEpoch = _projectSessionEpoch;
         final decodedImg = await decodeOriginalImage(bytes);
         if (!mounted ||
+            _projectSessionEpoch != stickerEpoch ||
+            _switchingProjectLocked ||
+            _processing ||
+            _isReadOnlyProtected ||
             pIdx < 0 ||
             pIdx >= _pages.length ||
             !identical(_pages[pIdx], page)) {
@@ -2039,7 +3154,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           page.placedImages.add(sticker);
           page.approved = false;
           _structureDirty = true;
-          _markDirty();
+          _cancelActiveDrag();
+          _commitMcpMutation();
         });
         return {
           'projectId': _activeProjectId,
@@ -2085,7 +3201,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         setState(() {
           page.placedImages[idx] = updated;
           page.approved = false;
-          _markDirty();
+          _cancelActiveDrag();
+          _commitMcpMutation();
         });
         return {
           'projectId': _activeProjectId,
@@ -2106,6 +3223,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         _remember(label: 'AI: 删除贴图');
         setState(() {
           page.placedImages.removeAt(idx);
+          _cancelActiveDrag();
           if (_selectedPage == pIdx) {
             if (page.placedImages.isEmpty) {
               _selectedImage = 0;
@@ -2119,7 +3237,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             }
           }
           page.approved = false;
-          _markDirty();
+          _commitMcpMutation();
         });
         _disposeImageSafely(removed.image);
         return {
@@ -2130,10 +3248,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         };
 
       case 'undo':
+        if (_processing || _exporting) {
+          throw StateError('工作区当前正忙或正在导出，无法执行撤销');
+        }
         final steps = ((args['steps'] as num?)?.toInt() ?? 1).clamp(1, 20);
         var done = 0;
         for (var i = 0; i < steps && _undoStack.isNotEmpty; i++) {
-          _undo();
+          if (!_undo()) break;
           done++;
         }
         return {
@@ -2146,10 +3267,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         };
 
       case 'redo':
+        if (_processing || _exporting) {
+          throw StateError('工作区当前正忙或正在导出，无法执行重做');
+        }
         final steps = ((args['steps'] as num?)?.toInt() ?? 1).clamp(1, 20);
         var done = 0;
         for (var i = 0; i < steps && _redoStack.isNotEmpty; i++) {
-          _redo();
+          if (!_redo()) break;
           done++;
         }
         return {
@@ -2168,6 +3292,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           throw StateError('已有导出任务正在进行，请稍后再试');
         }
         List<ImagePage>? snapshotPages;
+        FrozenCustomStyleSnapshot? exportFrozenStyles;
+        final exportEpoch = _projectSessionEpoch;
         try {
           _finishEdit();
           final hasNumberedArg = args.containsKey('numbered');
@@ -2277,19 +3403,34 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           }
 
           if (mounted) setState(() => _exporting = true);
+          exportFrozenStyles = await FrozenCustomStyleSnapshot.capture(
+            [for (final i in indices) snapshotPages[i]],
+            fallbackBubbles: _sessionCustomBubbles,
+            fallbackTails: _sessionCustomTails,
+          );
           final renderedFiles = <Map<String, Object?>>[];
           if (indices.any((i) => snapshotPages![i].placements.isNotEmpty)) {
             await FontLibrary.instance.ensureFallbackFontsLoaded();
           }
           for (final i in indices) {
-            if (!mounted) break;
+            if (!mounted || _projectSessionEpoch != exportEpoch) {
+              throw StateError(
+                '导出期间工作区已关闭或切换工程，仅完成 ${renderedFiles.length}/${indices.length} 张，导出未完整成功',
+              );
+            }
             final snapPage = snapshotPages[i];
             final rendered = await renderPageForExport(
               snapPage,
               i,
               numbered: numbered,
               fileNameOverride: resolvedNamesByIndex[i],
+              frozenStyles: exportFrozenStyles,
             );
+            if (!mounted || _projectSessionEpoch != exportEpoch) {
+              throw StateError(
+                '导出期间工作区已关闭或切换工程，仅完成 ${renderedFiles.length}/${indices.length} 张，导出未完整成功',
+              );
+            }
             if (streamDirectToDisk) {
               await writeExportImage(
                 outputDir,
@@ -2323,6 +3464,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             'summary': '已渲染导出 ${renderedFiles.length} 张高清 PNG 成图',
           };
         } finally {
+          exportFrozenStyles?.dispose();
           if (snapshotPages != null) _disposePages(snapshotPages);
           _releaseExportLease(leaseId);
         }
@@ -2366,6 +3508,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         ScaffoldMessenger.of(context).showSnackBar(
             _quickFeedback(trArgs('设置读取失败：{error}', {'error': error})));
       }
+    } finally {
+      _settingsLoaded = true;
     }
     if (mounted) setState(() {});
   }
@@ -2377,7 +3521,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       context,
       _settings,
       canApplyTextSizeModeToCurrentProject:
-          _pages.any((page) => page.placements.isNotEmpty),
+          !_isReadOnlyProtected && _pages.any((page) => page.placements.isNotEmpty),
       onAiBubblePolicySaved: (policy) {
         if (!mounted) return;
         setState(() => _settings = _settings.copyWith(aiBubblePolicy: policy));
@@ -2391,12 +3535,20 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _applyDefaultTextSizeModeToProject() async {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     _finishEdit();
     final revision = _editRevision;
     final projectId = _activeProjectId;
     final mode = _settings.defaultTextSizeMode;
     bool interrupted() {
       if (!mounted) return true;
+      if (_isReadOnlyProtected) {
+        _notifyReadOnlyProtectionBlocked();
+        return true;
+      }
       if (revision == _editRevision && projectId == _activeProjectId) {
         return false;
       }
@@ -2476,6 +3628,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   Future<void> _importFont() async {
     final bubble = _canvasSelection == _CanvasSelection.bubble ? _bubble : null;
+    final pin = bubble != null ? _pinCurrentBubbleTarget() : null;
     final asset = await showDialog<FontAsset>(
         context: context,
         builder: (dialogContext) => AlertDialog(
@@ -2495,10 +3648,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       onPressed: () => Navigator.pop(dialogContext),
                       child: LText('关闭'))
                 ]));
-    if (asset == null || !mounted || bubble == null) return;
-    final current = _bubble;
-    if (current == null ||
-        current.caption.bubbleId != bubble.caption.bubbleId) {
+    if (asset == null || !mounted || bubble == null || pin == null) return;
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
+    final current = _resolvePinnedBubbleTarget(pin);
+    if (current == null) {
       return;
     }
     _finishEdit();
@@ -2517,6 +3673,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _pickFontColor(BubblePlacement bubble) async {
+    final pin = _pinCurrentBubbleTarget();
     var selected = Color(bubble.fontColorValue);
     String? hexError;
     final hexController = TextEditingController(
@@ -2612,10 +3769,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     unawaited(route.completed.whenComplete(hexController.dispose));
     final accepted =
         await Navigator.of(context, rootNavigator: true).push<bool>(route);
-    if (accepted == true && mounted) {
-      final current = _bubble;
-      if (current == null ||
-          current.caption.bubbleId != bubble.caption.bubbleId) {
+    if (accepted == true && mounted && pin != null) {
+      final current = _resolvePinnedBubbleTarget(pin);
+      if (current == null) {
         return;
       }
       _replaceBubble(
@@ -2627,8 +3783,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   @override
   void dispose() {
-    McpBridgeController.instance
-        .unregisterWorkspaceHandler(_handleWorkspaceMcpCommand);
+    McpBridgeController.instance.unregisterWorkspaceHandler(
+      _handleWorkspaceMcpCommand,
+      token: _mcpRegistrationToken,
+    );
     McpBridgeController.instance.unregisterWorkspaceHistoryDelegate(
       _mcpHistoryDelegate,
       clearProjectId: _activeProjectId,
@@ -2636,9 +3794,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     McpBridgeController.instance.unregisterWorkspaceLifecycle(
       _closeWorkspaceSilentlyForMcp,
       flushBeforeSwitch: _flushBeforeMcpProjectSwitch,
+      unlockSwitch: _unlockWorkspaceSwitch,
+      suspendForDelete: _suspendWorkspaceForDelete,
+      resumeAfterDeleteFailed: _resumeWorkspaceAfterDeleteFailed,
+      token: _mcpRegistrationToken,
     );
-    McpBridgeController.instance
-        .unregisterPolicyChangedListener(_reloadPolicyFromSettings);
+    McpBridgeController.instance.unregisterPolicyChangedListener(
+      _reloadPolicyFromSettings,
+      token: _mcpRegistrationToken,
+    );
     CustomBubbleLibrary.instance.revision
         .removeListener(_onCustomLibraryChanged);
     CustomTailLibrary.instance.revision
@@ -2648,9 +3812,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     _autoSaveTimer?.cancel();
     _textCommitTimer?.cancel();
     if (!_loadFailed &&
+        !_overwriteSaveBlocked &&
         !_suppressSaveOnDispose &&
         (_dirty || _dragMutated) &&
-        (_pages.isNotEmpty || _hadPersistedPages)) {
+        (_pages.isNotEmpty || _canPersistEmptyProject)) {
       if (_dragMutated) {
         final touchedAll = _dragTouchedAllPages;
         _dragMutated = false;
@@ -2668,8 +3833,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         _persistLocalProject(
           includeManifest: true,
           recordHistory: true,
-          allowEmpty: _hadPersistedPages,
-        ),
+          allowEmpty: _canPersistEmptyProject,
+        ).catchError((Object error) {
+          debugPrint('Dispose save skipped/failed: $error');
+        }),
       );
     }
     _clearActiveSourceImage(immediate: true, clearCache: true);
@@ -2920,7 +4087,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   bool _restoringDocument = false;
-  void _markDirty({int? dirtyPageIndex}) {
+  void _markDirty({
+    int? dirtyPageIndex,
+    Object? beforeEmbeddedState,
+    Object? afterEmbeddedState,
+    bool forceRecordHistory = false,
+  }) {
     final before = _pendingBefore ?? _document ?? _captureDocument();
     final beforeAiStates = McpBridgeController.instance
         .captureWorkspaceCheckpointStates(_activeProjectId);
@@ -2935,24 +4107,44 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _mcpCommitAfter = after;
     }
     if (!_restoringDocument) {
-      _history.record(
+      // R3-H05: Attach embedded-style snapshots directly when creating the
+      // DocumentCommand so undo/redo remains intact even at the 100-entry cap
+      // or when only embedded custom style bytes changed.
+      final cmd = _history.recordCommand(
         before,
         after,
         _commandLabel,
         group: _commandGroup,
         beforeAiCheckpointStates: beforeAiStates,
         afterAiCheckpointStates: Map<String, bool>.of(beforeAiStates),
+        beforeEmbeddedState: beforeEmbeddedState,
+        afterEmbeddedState: afterEmbeddedState,
+        forceRecord: forceRecordHistory,
       );
+      if (_recordingMcpMutation && cmd != null) {
+        _mcpCommitCommand = cmd;
+        _mcpCommitCommandUndone = false;
+      }
     }
+    _retainSessionCustomStyles(_pages);
     _pendingBefore = null;
     _document = after;
-    _dirty = true;
+    if (_isReadOnlyProtected) {
+      // R4-H01, R4-H02 & L7-01: Never mark ANY read-only protected state
+      // (`_overwriteSaveBlocked` OR `_loadFailed`) dirty or schedule auto-save.
+      _dirty = false;
+      _autoSaveTimer?.cancel();
+    } else {
+      _dirty = true;
+    }
     _autoSaveFailed = false;
     _saveError = null;
     _canvasRevision.value++;
     _textLayoutRevision.value++;
     _saveStatusRevision.value++;
-    _scheduleAutoSave();
+    if (!_isReadOnlyProtected) {
+      _scheduleAutoSave();
+    }
     McpBridgeController.instance.notifyHistoryChanged();
   }
 
@@ -3020,6 +4212,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _editText(BubblePlacement bubble, String value) {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     if (bubble.caption.text == value) return;
     final now = DateTime.now();
     final group = 'text:${bubble.caption.bubbleId}';
@@ -3054,7 +4250,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   void _scheduleAutoSave([Duration delay = _autoSaveDelay]) {
     _autoSaveTimer?.cancel();
     if (_loadFailed ||
-        (_pages.isEmpty && !_hadPersistedPages) ||
+        _overwriteSaveBlocked ||
+        _applyingVersionRestore ||
+        _suspendAutosaveForDelete ||
+        (_pages.isEmpty && !_canPersistEmptyProject) ||
         _processing ||
         _isDemoProject) {
       return;
@@ -3067,23 +4266,41 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   Future<void> _flushAutoSave() async {
     _autoSaveTimer?.cancel();
-    if (_loadFailed) return;
+    // M9-04: Respect delete-suspend & dispose-suppress flags so lifecycle
+    // inactive/paused events during project deletion never emit a late write.
+    if (_loadFailed ||
+        _overwriteSaveBlocked ||
+        _applyingVersionRestore ||
+        _suspendAutosaveForDelete ||
+        _suppressSaveOnDispose) {
+      return;
+    }
     if (_dragMutated) _finishEdit();
     if (_dirty) await _runAutoSave();
   }
 
   Future<void> _runAutoSave() async {
-    if (_loadFailed) return;
+    if (_loadFailed ||
+        _overwriteSaveBlocked ||
+        _applyingVersionRestore ||
+        _suspendAutosaveForDelete ||
+        _suppressSaveOnDispose) {
+      return;
+    }
     if (_dragMutated) {
       _finishEdit();
     }
     if (!mounted ||
         _loadFailed ||
-        (_pages.isEmpty && !_hadPersistedPages) ||
+        _applyingVersionRestore ||
+        (_pages.isEmpty && !_canPersistEmptyProject) ||
         !_dirty ||
         _saving ||
         _autoSaving) {
-      if (!_loadFailed && _dirty && (_saving || _autoSaving)) {
+      if (!_loadFailed &&
+          !_applyingVersionRestore &&
+          _dirty &&
+          (_saving || _autoSaving)) {
         _scheduleAutoSave();
       }
       return;
@@ -3098,7 +4315,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       await _persistLocalProject(
         includeManifest: true,
         recordHistory: true,
-        allowEmpty: _hadPersistedPages,
+        allowEmpty: _canPersistEmptyProject,
       );
     } catch (error) {
       _saveError = error.toString();
@@ -3119,6 +4336,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   String get _saveStatusText {
+    if (_loadFailed) return '加载失败 · 只读锁定';
+    if (_overwriteSaveBlocked) return '只读保护（未覆盖原工程）';
     if (_autoSaving || _saving) return '正在保存';
     if (_autoSaveFailed) return '保存失败 · 正在重试';
     if (_dirty) return '等待自动保存';
@@ -3126,6 +4345,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   IconData get _saveStatusIcon {
+    if (_loadFailed || _overwriteSaveBlocked) return Icons.shield_outlined;
     if (_autoSaving || _saving) return Icons.sync;
     if (_autoSaveFailed) return Icons.error_outline;
     if (_dirty) return Icons.schedule;
@@ -3133,20 +4353,49 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Color get _saveStatusColor {
+    if (_loadFailed || _overwriteSaveBlocked) return AppColors.warning;
     if (_autoSaveFailed) return AppColors.warning;
     if (_autoSaving || _saving || _dirty) return AppColors.warning;
     return AppColors.success;
   }
 
-  void _recordSavedCheckpoint({bool resetHistory = false}) {
+  void _recordSavedCheckpoint({
+    bool resetHistory = false,
+    ProjectDocument? savedDocument,
+    Object? savedEmbeddedState,
+  }) {
+    // H-01, H6-01 & H7-01: Never store a read-only/incomplete protected
+    // document into writable rollback checkpoints, and bind each checkpoint to
+    // the ACTUAL persisted `snapshot + customStyleSnapshot` rather than
+    // re-sampling potentially mutated live state after save completes.
+    if (_isReadOnlyProtected) {
+      if (resetHistory) {
+        _previousSavedCheckpoint = null;
+        _previousSavedCheckpointEmbedded = null;
+        _lastSavedCheckpoint = null;
+        _lastSavedCheckpointEmbedded = null;
+      }
+      return;
+    }
+    final current = savedDocument ?? _document ?? _captureDocument();
+    final currentEmbedded = savedEmbeddedState ?? _captureEmbeddedStyleState();
     if (resetHistory) {
       _previousSavedCheckpoint = null;
+      _previousSavedCheckpointEmbedded = null;
     } else if (_lastSavedCheckpoint != null &&
-        !_lastSavedCheckpoint!.sameContent(_document ?? _captureDocument())) {
+        (!_lastSavedCheckpoint!.sameContent(current) ||
+            !_sameEmbeddedStyleState(
+              _lastSavedCheckpointEmbedded,
+              currentEmbedded,
+            ))) {
       _previousSavedCheckpoint = _lastSavedCheckpoint;
+      _previousSavedCheckpointEmbedded = _lastSavedCheckpointEmbedded;
     }
-    _document ??= _captureDocument();
-    _lastSavedCheckpoint = _document;
+    if (savedDocument == null) {
+      _document ??= current;
+    }
+    _lastSavedCheckpoint = current;
+    _lastSavedCheckpointEmbedded = currentEmbedded;
   }
 
   Future<void> _loadStoredProject() async {
@@ -3155,144 +4404,260 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     try {
       await _settingsReady;
       if (!mounted) return;
-      final manifest = supportsIncrementalProjectStorage
-          ? await loadLocalProjectManifest(_activeProjectId)
-          : null;
-      final legacyBytes =
-          manifest == null ? await loadLocalProject(_activeProjectId) : null;
-      if (manifest == null && legacyBytes == null) {
-        loadSucceeded = true;
-        if (mounted) setState(() => _processing = false);
-        return;
-      }
-      ProjectData? decodedProject;
-      try {
-        final project = manifest != null
-            ? await decodeProjectManifest(
-                manifest,
-                (pageId) => loadLocalProjectImage(_activeProjectId, pageId),
-                (assetId) => loadLocalProjectAsset(_activeProjectId, assetId),
-              )
-            : await decodeProject(legacyBytes!);
-        decodedProject = project;
-        final needsMigration = supportsIncrementalProjectStorage &&
-            (manifest == null || project.schemaVersion < 3);
-        var loadedRevision = project.revision ?? 0;
-        final thumbnail = (needsMigration && project.pages.isNotEmpty)
-            ? await encodeThumbnailBase64(project.pages.first.image)
+      final openProjectId = _activeProjectId;
+      int? requiredRetryGeneration;
+      for (var loadAttempt = 0; loadAttempt < 2; loadAttempt++) {
+        final initialGeneration = await readLocalProjectGeneration(openProjectId);
+        if (!mounted || openProjectId != _activeProjectId) return;
+        if (initialGeneration == -1) {
+          throw StateError('项目已被删除，无法打开：$openProjectId');
+        }
+        if (requiredRetryGeneration != null &&
+            initialGeneration != requiredRetryGeneration) {
+          throw StateError(
+            '项目在打开重试期间世代已变更（期望 $requiredRetryGeneration，实际 $initialGeneration），已中止跨代加载：$openProjectId',
+          );
+        }
+        _boundProjectGenerationId = openProjectId;
+        _boundProjectGeneration = initialGeneration;
+        final manifest = supportsIncrementalProjectStorage
+            ? await loadLocalProjectManifest(openProjectId)
             : null;
-        String? editedScript;
-        var recoveredLegacyPages = 0;
-        var editsFallbackUsed = false;
-        try {
-          final edits = await loadLocalProjectEdits(_activeProjectId);
-          if (edits != null) {
-            final result = await applyProjectEdits(
-              edits,
-              project.pages,
-              fontAliases: project.fontAliases,
-              projectRevision: project.revision,
-              loadPlacedImage: (assetId) =>
-                  loadLocalProjectAsset(_activeProjectId, assetId),
-            );
-            loadedRevision = math.max(loadedRevision, result.revision ?? 0);
-            recoveredLegacyPages = result.preservedManifestPages;
-            editedScript = result.recoveredLegacyData
-                ? buildBcsScript(project.pages)
-                : result.script;
-          }
-        } catch (editError) {
-          // The full project remains usable even if the optional edit layer
-          // cannot be read or decoded.
-          editsFallbackUsed = true;
-          debugPrint('Optional edit layer ignored on open: $editError');
-        }
-        _restoredFontRefs
-          ..clear()
-          ..addAll(project.fontAssetReferences);
-        if (mounted && project.fontWarnings.isNotEmpty) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text(project.fontWarnings.join('\n'))));
+        final legacyBytes =
+            manifest == null ? await loadLocalProject(openProjectId) : null;
+        if (manifest == null && legacyBytes == null) {
+          final postGeneration = await readLocalProjectGeneration(openProjectId);
+          if (!mounted || openProjectId != _activeProjectId) return;
+          if (initialGeneration != null && postGeneration != initialGeneration) {
+            if (loadAttempt == 0 &&
+                initialGeneration == 0 &&
+                postGeneration == 1) {
+              requiredRetryGeneration = 1;
+              continue;
             }
-          });
-        }
-        _ensureBubbleIds(project.pages);
-        if (!mounted) {
-          _disposePages(project.pages);
+            throw StateError(
+              '项目在打开过程中世代已变更（$initialGeneration -> $postGeneration），已中止加载：$openProjectId',
+            );
+          }
+          loadSucceeded = true;
+          _setProcessing(false);
           return;
         }
-        _persistedImageKeys.clear();
-        _persistedAssetKeys.clear();
-        if (manifest != null && !needsMigration) {
-          for (final p in project.pages) {
-            _persistedImageKeys.add(_pageBytesCacheKey(p));
-            for (final img in p.placedImages) {
-              _persistedAssetKeys.add('${img.id}:${identityHashCode(img.bytes)}');
-            }
-          }
-        }
-        decodedProject = null;
-        loadSucceeded = true;
-        setState(() {
-          _pages
-            ..clear()
-            ..addAll(project.pages);
-          _fontBytes
-            ..clear()
-            ..addAll(project.fonts);
-          _importedFonts
-            ..clear()
-            ..addAll(project.fonts.keys);
-          _script.text = editedScript ?? buildBcsScript(project.pages);
-          _projectThumbnailBase64 = thumbnail;
-          _thumbnailDirty = thumbnail != null;
-          _selectedPage = 0;
-          _selectedBubble = 0;
-          _selectionVisible = false;
-          _canvasSelection = _CanvasSelection.none;
-          _tailEditMode = false;
-          _processing = false;
-          _loadFailed = false;
-          _dirty = needsMigration || recoveredLegacyPages > 0;
-          _hadPersistedPages = true;
-          _editRevision = loadedRevision;
-          _structureDirty = needsMigration;
-        });
-        _document = _captureDocument(prebuiltScript: _script.text);
-        _recordSavedCheckpoint(resetHistory: true);
-        unawaited(_loadSelectedPageSource());
-        if (needsMigration) {
+        ProjectData? decodedProject;
+        try {
+          final project = manifest != null
+              ? await decodeProjectManifest(
+                  manifest,
+                  (pageId) => loadLocalProjectImage(openProjectId, pageId),
+                  (assetId) => loadLocalProjectAsset(openProjectId, assetId),
+                )
+              : await decodeProject(legacyBytes!);
+          decodedProject = project;
+          final needsMigration = supportsIncrementalProjectStorage &&
+              (manifest == null || project.schemaVersion < 3);
+          var loadedRevision = project.revision ?? 0;
+          final thumbnail = (needsMigration && project.pages.isNotEmpty)
+              ? await encodeThumbnailBase64(project.pages.first.image)
+              : null;
+          String? editedScript;
+          var recoveredLegacyPages = 0;
+          var editsFallbackUsed = false;
+          final unpersistedStickers = <String>{
+            ...project.unpersistedPlacedImageIds,
+          };
           try {
-            await _persistLocalProject(forceFull: true);
-          } catch (migrationError) {
-            // Decoding succeeded; do NOT lock the workspace as `_loadFailed`.
-            // Keep dirty/structural flags so auto-save retries safely (D20).
-            debugPrint('Initial project migration save failed: $migrationError');
-            if (mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                _quickFeedback('工程已打开，但升级保存暂未完成，稍后将自动重试。'),
+            final edits = await loadLocalProjectEdits(openProjectId);
+            if (edits != null) {
+              final result = await applyProjectEdits(
+                edits,
+                project.pages,
+                fontAliases: project.fontAliases,
+                projectRevision: project.revision,
+                loadPlacedImage: (assetId) =>
+                    loadLocalProjectAsset(openProjectId, assetId),
+                placedImageIdRemap: project.placedImageIdRemap,
+                placedImageIdRemapByPage: project.placedImageIdRemapByPage,
+                ambiguousPlacedImageIds: project.ambiguousPlacedImageIds,
+                pageIdRemap: project.pageIdRemap,
               );
+              loadedRevision = math.max(loadedRevision, result.revision ?? 0);
+              recoveredLegacyPages = result.preservedManifestPages;
+              // F08: Preserve unpersisted inline sticker IDs decoded from edits.
+              unpersistedStickers.addAll(result.unpersistedPlacedImageIds);
+              editedScript = result.recoveredLegacyData
+                  ? buildBcsScript(project.pages)
+                  : result.script;
+            }
+          } catch (editError) {
+            // The full project remains usable even if the optional edit layer
+            // cannot be read or decoded.
+            editsFallbackUsed = true;
+            debugPrint('Optional edit layer ignored on open: $editError');
+          }
+          // R18-②: Re-verify the bound project generation AFTER all manifest,
+          // image, asset, and edit reads complete and BEFORE publishing canvas,
+          // script, or export state so mid-open ABA replacement can never render
+          // or export a mixed generation.
+          final postGeneration = await readLocalProjectGeneration(openProjectId);
+          if (!mounted || openProjectId != _activeProjectId) {
+            _disposePages(project.pages);
+            decodedProject = null;
+            return;
+          }
+          if (initialGeneration != null && postGeneration != initialGeneration) {
+            _disposePages(project.pages);
+            decodedProject = null;
+            if (loadAttempt == 0 &&
+                initialGeneration == 0 &&
+                postGeneration == 1) {
+              requiredRetryGeneration = 1;
+              continue;
+            }
+            throw StateError(
+              '项目在打开过程中世代已变更（$initialGeneration -> $postGeneration），已中止跨代混读加载：$openProjectId',
+            );
+          }
+          _restoredFontRefs
+            ..clear()
+            ..addAll(project.fontAssetReferences);
+          if (mounted && project.fontWarnings.isNotEmpty) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text(project.fontWarnings.join('\n'))));
+              }
+            });
+          }
+          _ensureBubbleIds(project.pages);
+          if (!mounted) {
+            _disposePages(project.pages);
+            decodedProject = null;
+            return;
+          }
+          _projectSessionEpoch++;
+          _originalEmbeddedBubbles
+            ..clear()
+            ..addEntries(project.customBubbleStyles.map((s) => MapEntry(s.id, s)));
+          _originalEmbeddedTails
+            ..clear()
+            ..addEntries(project.customTailStyles.map((t) => MapEntry(t.id, t)));
+          _sessionCustomBubbles
+            ..clear()
+            ..addEntries(project.customBubbleStyles.map((s) => MapEntry(s.id, s)));
+          _sessionCustomTails
+            ..clear()
+            ..addEntries(project.customTailStyles.map((t) => MapEntry(t.id, t)));
+          _knownSessionCustomStyleIds
+            ..clear()
+            ..addAll(_sessionCustomBubbles.keys)
+            ..addAll(_sessionCustomTails.keys);
+          _retainSessionCustomStyles(project.pages);
+          _persistedImageKeys.clear();
+          _persistedAssetKeys.clear();
+          final hasUnpersistedRemaps = unpersistedStickers.isNotEmpty ||
+              project.unpersistedPageIds.isNotEmpty;
+          if (manifest != null && !needsMigration) {
+            for (final p in project.pages) {
+              // M04: Never mark remapped page IDs as already persisted on disk.
+              if (!project.unpersistedPageIds.contains(p.pageId)) {
+                _persistedImageKeys.add(_pageBytesCacheKey(p));
+              }
+              for (final img in p.placedImages) {
+                // R07 & F08: Never mark newly remapped or inline-decoded sticker IDs as already persisted.
+                if (unpersistedStickers.contains(img.id)) continue;
+                _persistedAssetKeys.add('${img.id}:${identityHashCode(img.bytes)}');
+              }
             }
           }
+          // R3-H03 & R3-H09: Block destructive automatic overwrite saves when
+          // placed-image assets failed to decode or an existing edit layer could
+          // not be applied cleanly.
+          final blockOverwrite =
+              project.hasIncompleteAssets || editsFallbackUsed;
+          final blockReason = project.hasIncompleteAssets
+              ? '工程有 ${project.failedPlacedImageWarnings.length} 个贴图素材未能读取，已暂停覆盖保存以防止丢失原素材'
+              : (editsFallbackUsed
+                  ? '编辑层读取异常，已回退只读保护模式以防止旧主数据覆盖原编辑层'
+                  : null);
+          decodedProject = null;
+          loadSucceeded = true;
+          setState(() {
+            _pages
+              ..clear()
+              ..addAll(project.pages);
+            _syncSessionBubbleIdSeq(_pages);
+            _fontBytes
+              ..clear()
+              ..addAll(project.fonts);
+            _importedFonts
+              ..clear()
+              ..addAll(project.fonts.keys);
+            _script.text = editedScript ?? buildBcsScript(project.pages);
+            _projectThumbnailBase64 = thumbnail;
+            _thumbnailDirty = thumbnail != null;
+            _selectedPage = 0;
+            _selectedBubble = 0;
+            _selectionVisible = false;
+            _canvasSelection = _CanvasSelection.none;
+            _tailEditMode = false;
+            _processing = false;
+            _loadFailed = false;
+            _overwriteSaveBlocked = blockOverwrite;
+            _overwriteSaveBlockReason = blockReason;
+            _dirty = !blockOverwrite &&
+                (needsMigration ||
+                    recoveredLegacyPages > 0 ||
+                    hasUnpersistedRemaps);
+            _hadPersistedPages = true;
+            _editRevision = loadedRevision;
+            _embeddedStyleRevision = 0;
+            _persistedEmbeddedStyleRevision = 0;
+            _structureDirty =
+                !blockOverwrite && (needsMigration || hasUnpersistedRemaps);
+          });
+          _document = _captureDocument(prebuiltScript: _script.text);
+          _recordSavedCheckpoint(resetHistory: true);
+          unawaited(_loadSelectedPageSource());
+          if (needsMigration && !blockOverwrite) {
+            try {
+              await _persistLocalProject(forceFull: true);
+            } catch (migrationError) {
+              // Decoding succeeded; do NOT lock the workspace as `_loadFailed`.
+              // Keep dirty/structural flags so auto-save retries safely (D20).
+              debugPrint('Initial project migration save failed: $migrationError');
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  _quickFeedback('工程已打开，但升级保存暂未完成，稍后将自动重试。'),
+                );
+              }
+            }
+          }
+          if (mounted && project.hasIncompleteAssets) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  '${blockReason!}：\n${project.failedPlacedImageWarnings.take(3).join('\n')}',
+                ),
+              ),
+            );
+          } else if (mounted && recoveredLegacyPages > 0) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              _quickFeedback(
+                '已从项目主数据恢复 $recoveredLegacyPages 页气泡；请点击保存确认恢复结果。',
+              ),
+            );
+          } else if (mounted && editsFallbackUsed) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              _quickFeedback('编辑层读取异常，已自动回退到项目主数据并暂停自动覆盖保存。'),
+            );
+          }
+          return;
+        } catch (_) {
+          if (decodedProject != null) {
+            _disposePages(decodedProject.pages);
+          }
+          rethrow;
         }
-        if (mounted && recoveredLegacyPages > 0) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            _quickFeedback(
-              '已从项目主数据恢复 $recoveredLegacyPages 页气泡；请点击保存确认恢复结果。',
-            ),
-          );
-        } else if (mounted && editsFallbackUsed) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            _quickFeedback('编辑层读取异常，已自动回退到完整的项目主数据。'),
-          );
-        }
-      } catch (_) {
-        if (decodedProject != null) {
-          _disposePages(decodedProject.pages);
-        }
-        rethrow;
       }
     } catch (error) {
       loadFailure = error;
@@ -3300,6 +4665,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       setState(() {
         _processing = false;
         _loadFailed = true;
+        _loadFailedDialogOpen = true;
       });
       showDialog<void>(
         context: context,
@@ -3316,14 +4682,26 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               },
               child: LText('返回项目中心'),
             ),
+            TextButton(
+              onPressed: () {
+                Navigator.pop(dialogContext);
+                unawaited(_showSavedVersions());
+              },
+              child: LText('恢复历史版本'),
+            ),
             FilledButton(
               onPressed: () => Navigator.pop(dialogContext),
               child: LText('知道了'),
             ),
           ],
         ),
-      );
+      ).whenComplete(() {
+        if (mounted && _loadFailedDialogOpen) {
+          setState(() => _loadFailedDialogOpen = false);
+        }
+      });
     } finally {
+      _projectLoaded = true;
       if (mounted) {
         if (loadSucceeded) {
           McpBridgeController.instance.notifyWorkspaceReady(_activeProjectId);
@@ -3347,27 +4725,70 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     if (_loadFailed) {
       throw StateError('工程加载失败，已禁止覆盖保存原工程');
     }
+    if (_overwriteSaveBlocked) {
+      throw StateError(
+        _overwriteSaveBlockReason ?? '工程加载不完整，已禁止自动覆盖保存原工程',
+      );
+    }
+    if (_applyingVersionRestore) {
+      throw StateError('正在恢复历史版本，请稍后再保存');
+    }
+    // M9-04: Do not enqueue late writes for a project suspended/closing for deletion.
+    if (_suspendAutosaveForDelete || _suppressSaveOnDispose) {
+      return;
+    }
     if (_dragMutated) {
       _finishEdit();
     }
-    if (_pages.isEmpty && !allowEmpty && !_hadPersistedPages) return;
+    if (allowEmpty) {
+      _allowEmptyProjectPersist = true;
+    }
+    if (_pages.isEmpty && !allowEmpty && !_canPersistEmptyProject) return;
     final snapshot = _document ?? _captureDocument();
     final revision = _editRevision;
+    final styleRev = _embeddedStyleRevision;
     final structural = forceFull || _structureDirty;
     final writeThumb = _thumbnailDirty && _projectThumbnailBase64 != null;
     final thumbnail = writeThumb ? _projectThumbnailBase64 : null;
     final projectId = _activeProjectId;
     final projectName = _projectName;
+    final generationAlreadyBound = _boundProjectGenerationId == projectId;
+    final boundGeneration =
+        generationAlreadyBound ? _boundProjectGeneration : null;
     final now = DateTime.now();
     final shouldRecordHistory = recordHistory ||
         structural ||
         _lastHistorySnapshotAt == null ||
         now.difference(_lastHistorySnapshotAt!) >= const Duration(seconds: 30);
-    final forceQueue = recordHistory || includeManifest || writeThumb || structural;
+    final forceQueue = recordHistory ||
+        includeManifest ||
+        writeThumb ||
+        structural ||
+        styleRev > _persistedEmbeddedStyleRevision;
     // Snapshot embedded custom bubbles/tails synchronously BEFORE enqueuing
-    // async persistence so dispose() clearing global embedded libraries can
-    // never drop embedded assets from a pending save (D02).
-    final customStyleSnapshot = snapshotReferencedCustomStyles(snapshot);
+    // async persistence so dispose() or mid-session global deletions can
+    // never drop embedded assets from a pending save (D02 & R14).
+    _retainSessionCustomStyles(_pages);
+    final customStyleSnapshot = snapshotReferencedCustomStyles(
+      snapshot,
+      fallbackBubbles: _sessionCustomBubbles,
+      fallbackTails: _sessionCustomTails,
+      requireKnownIds: _knownSessionCustomStyleIds,
+    );
+    // H7-01: Bind the persisted embedded styles actually written to disk for
+    // this snapshot so rollback checkpoints always match the saved version even
+    // across same-ID global overrides or concurrent edits during slow writes!
+    final persistedEmbeddedState = (
+      origBubbles:
+          Map<String, CustomBubbleStyle>.of(customStyleSnapshot.bubbles),
+      origTails: Map<String, CustomTailStyle>.of(customStyleSnapshot.tails),
+      sessBubbles:
+          Map<String, CustomBubbleStyle>.of(customStyleSnapshot.bubbles),
+      sessTails: Map<String, CustomTailStyle>.of(customStyleSnapshot.tails),
+      overwriteSaveBlocked: false,
+      overwriteSaveBlockReason: null as String?,
+      loadFailed: false,
+    );
     // Capture before awaiting: one write transaction cannot mix two revisions.
     try {
       await _saveQueue.enqueue(revision, () async {
@@ -3376,6 +4797,22 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           _saveStatusRevision.value++;
         }
         try {
+          // R16-B4 & R17-B4: Pin the project generation token to the original
+          // workspace session and snapshot so manual save, autosave, retry, or
+          // dispose can NEVER re-acquire a recreated project's new generation.
+          int? saveGen = boundGeneration;
+          if (!generationAlreadyBound) {
+            if (_boundProjectGenerationId == projectId) {
+              saveGen = _boundProjectGeneration;
+            } else {
+              final fetched = await readLocalProjectGeneration(projectId);
+              if (projectId == _activeProjectId) {
+                _boundProjectGenerationId = projectId;
+                _boundProjectGeneration = fetched;
+              }
+              saveGen = fetched;
+            }
+          }
           if (supportsIncrementalProjectStorage) {
             if (structural) {
               for (final page in snapshot.pages) {
@@ -3383,7 +4820,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 final pageBytes = page.bytes;
                 final pageKey = '${page.id}:${identityHashCode(pageBytes)}';
                 if (forceFull || !_persistedImageKeys.contains(pageKey)) {
-                  await saveLocalProjectImage(projectId, page.id, pageBytes);
+                  await saveLocalProjectImage(
+                    projectId,
+                    page.id,
+                    pageBytes,
+                    expectedGeneration: saveGen,
+                  );
                   _persistedImageKeys.add(pageKey);
                   wroteForPage = true;
                 }
@@ -3391,7 +4833,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   final assetBytes = image.bytes;
                   final assetKey = '${image.id}:${identityHashCode(assetBytes)}';
                   if (forceFull || !_persistedAssetKeys.contains(assetKey)) {
-                    await saveLocalProjectAsset(projectId, image.id, assetBytes);
+                    await saveLocalProjectAsset(
+                      projectId,
+                      image.id,
+                      assetBytes,
+                      expectedGeneration: saveGen,
+                    );
                     _persistedAssetKeys.add(assetKey);
                     wroteForPage = true;
                   }
@@ -3408,7 +4855,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   cacheKey, () => 'font-${sha256.convert(entry.value)}');
               fontRefs[entry.key] = assetId;
               if (!_storedFontAssets.contains(assetId)) {
-                await saveLocalProjectAsset(projectId, assetId, entry.value);
+                await saveLocalProjectAsset(
+                  projectId,
+                  assetId,
+                  entry.value,
+                  expectedGeneration: saveGen,
+                );
                 _storedFontAssets.add(assetId);
               }
             }
@@ -3427,6 +4879,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 revision: revision,
                 recordHistory: shouldRecordHistory,
                 preValidated: true,
+                expectedGeneration: saveGen,
               );
               if (shouldRecordHistory) {
                 _lastHistorySnapshotAt = DateTime.now();
@@ -3448,6 +4901,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 ),
                 thumbnailBase64: thumbnail,
                 revision: revision,
+                expectedGeneration: saveGen,
               );
             } finally {
               _disposePages(pages);
@@ -3459,9 +4913,27 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             encodeProjectEditsFromDocument(snapshot, revision: revision),
             thumbnailBase64: null,
             preValidated: true,
+            expectedGeneration: saveGen,
           );
+          if (projectId == _boundProjectGenerationId &&
+              _boundProjectGeneration == 0) {
+            _boundProjectGeneration = 1;
+          }
           if (writeThumb && identical(_projectThumbnailBase64, thumbnail)) {
             _thumbnailDirty = false;
+          }
+          // H8-01 & M7-09: Advance rollback checkpoints ONLY inside the writer
+          // callback that ACTUALLY committed to disk (never on coalesced
+          // RevisionSaveQueue waiters whose snapshot B was superseded by C!).
+          if (mounted &&
+              !_loadFailed &&
+              !_overwriteSaveBlocked &&
+              projectId == _activeProjectId) {
+            _hadPersistedPages = true;
+            _recordSavedCheckpoint(
+              savedDocument: snapshot,
+              savedEmbeddedState: persistedEmbeddedState,
+            );
           }
         } finally {
           if (mounted) {
@@ -3470,7 +4942,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           }
         }
       }, force: forceQueue);
-      if (mounted && revision == _editRevision) {
+      if (mounted &&
+          !_loadFailed &&
+          !_overwriteSaveBlocked &&
+          !_dragMutated &&
+          revision == _editRevision &&
+          styleRev == _embeddedStyleRevision) {
+        _persistedEmbeddedStyleRevision = styleRev;
         _dirty = false;
         _autoSaveFailed = false;
         _saveError = null;
@@ -3479,15 +4957,37 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           _pruneDocumentAssets();
         }
         _saveStatusRevision.value++;
-        _recordSavedCheckpoint();
+      } else if (mounted &&
+          !_loadFailed &&
+          !_overwriteSaveBlocked &&
+          styleRev < _embeddedStyleRevision) {
+        // R3-H02 & M-02: A newer custom bubble/tail style mutation occurred
+        // while this save was in flight; re-arm autosave ONLY if still writable.
+        _dirty = true;
+        _structureDirty = true;
+        _saveStatusRevision.value++;
+        _scheduleAutoSave();
+      } else if (mounted) {
+        _saveStatusRevision.value++;
       }
     } catch (error) {
       if (mounted) {
         _saveError = error.toString();
-        _dirty = true;
-        _autoSaveFailed = true;
+        if (!_loadFailed && !_overwriteSaveBlocked) {
+          _dirty = true;
+          _autoSaveFailed = true;
+          if (structural || includeManifest || forceFull) {
+            _structureDirty = true;
+            _persistedImageKeys.clear();
+            _persistedAssetKeys.clear();
+            _storedFontAssets.clear();
+          }
+        }
         _saveStatusRevision.value++;
-        if (!_autoSaving && !_loadFailed && !_isDemoProject) {
+        if (!_autoSaving &&
+            !_loadFailed &&
+            !_overwriteSaveBlocked &&
+            !_isDemoProject) {
           _scheduleAutoSave(_autoSaveRetryDelay);
         }
       }
@@ -3496,29 +4996,59 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _returnToProjects() async {
-    if (_loadFailed) {
+    if (_switchingProjectLocked) return;
+    final returnOwner =
+        'return-hub:${DateTime.now().microsecondsSinceEpoch}';
+    if (_loadFailed || _overwriteSaveBlocked) {
+      // H7-02: Even in read-only protected mode, never abandon already-in-flight
+      // restores, open-project persists, or queued disk writes before exiting!
       _autoSaveTimer?.cancel();
-      if (mounted) {
-        ScaffoldMessenger.of(context).clearSnackBars();
-        widget.onExitToProjects();
+      _acquireSwitchLock(returnOwner);
+      try {
+        final pendingRestore = _activeVersionRestore;
+        if (pendingRestore != null) {
+          try {
+            await pendingRestore;
+          } catch (_) {}
+        }
+        final pendingOpen = _activeOpenProject;
+        if (pendingOpen != null) {
+          try {
+            await pendingOpen;
+          } catch (_) {}
+        }
+        try {
+          await _saveQueue.flush();
+        } catch (_) {}
+        if (mounted) {
+          _suppressSaveOnDispose = true;
+          ScaffoldMessenger.of(context).clearSnackBars();
+          widget.onExitToProjects();
+        } else {
+          _releaseSwitchLock(returnOwner);
+        }
+      } catch (_) {
+        _releaseSwitchLock(returnOwner);
       }
       return;
     }
     try {
-      _finishEdit();
-      _autoSaveTimer?.cancel();
-      if (_dirty && (_pages.isNotEmpty || _hadPersistedPages)) {
-        await _persistLocalProject(
-          includeManifest: true,
-          allowEmpty: _hadPersistedPages,
-        );
-      }
-      await _saveQueue.flush();
+      // M-05: Acquire an owner-scoped switch lock and run the full multi-pass
+      // flush loop so concurrent/debounced edits cannot slip past return-to-hub
+      // and degrade into fire-and-forget dispose saves.
+      await _flushBeforeMcpProjectSwitch(
+        lockAfterFlush: true,
+        lockOwner: returnOwner,
+      );
       if (mounted) {
+        _suppressSaveOnDispose = true;
         ScaffoldMessenger.of(context).clearSnackBars();
         widget.onExitToProjects();
+      } else {
+        _releaseSwitchLock(returnOwner);
       }
     } catch (error) {
+      _releaseSwitchLock(returnOwner);
       if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text('尚未安全保存，已留在当前项目：$error')));
@@ -3526,7 +5056,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
   }
 
-  void _ensureBubbleIds(List<ImagePage> pages) {
+  void _ensureBubbleIds(
+    List<ImagePage> pages, {
+    Set<String>? allowedExistingIds,
+  }) {
+    _syncSessionBubbleIdSeq(pages);
     final seen = <String>{};
     for (final page in pages) {
       final localCounts = <String, int>{};
@@ -3535,12 +5069,33 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       }
       for (var i = 0; i < page.captions.length; i++) {
         final caption = page.captions[i];
-        if (caption.bubbleId.isNotEmpty && seen.add(caption.bubbleId)) continue;
-        var suffix = i + 1;
-        var id = '${page.pageId}-b$suffix';
-        while (!seen.add(id)) {
-          id = '${page.pageId}-b${++suffix}';
+        final rawId = caption.bubbleId;
+        final blockedByRetirement = allowedExistingIds != null &&
+            rawId.isNotEmpty &&
+            !allowedExistingIds.contains(rawId) &&
+            (_retiredSessionBubbleIds.contains(rawId) ||
+                _reservedSessionBubbleIds.contains(rawId));
+        if (rawId.isNotEmpty && !blockedByRetirement && seen.add(rawId)) {
+          continue;
         }
+        var suffix = _stepSafeBubbleSuffix(
+          math.max(i, _sessionBubbleIdSeq),
+        );
+        var id = '${page.pageId}-b$suffix';
+        var guard = 0;
+        while (!seen.add(id) ||
+            _retiredSessionBubbleIds.contains(id) ||
+            _reservedSessionBubbleIds.contains(id) ||
+            (allowedExistingIds?.contains(id) ?? false)) {
+          if (++guard > 1000000) {
+            id = '${page.pageId}-b${DateTime.now().microsecondsSinceEpoch}-$guard';
+            seen.add(id);
+            break;
+          }
+          suffix = _stepSafeBubbleSuffix(suffix);
+          id = '${page.pageId}-b$suffix';
+        }
+        _sessionBubbleIdSeq = suffix;
         final migrated = caption.copyWith(bubbleId: id);
         page.captions[i] = migrated;
         if (i < page.placements.length) {
@@ -3593,8 +5148,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   Future<void> _refreshProjectThumbnail() async {
     if (_pages.isEmpty) {
-      _projectThumbnailBase64 = null;
-      _thumbnailDirty = false;
+      // L9-02: Mark explicit empty sentinel so saving clears stale disk/catalog cover.
+      _projectThumbnailBase64 = '';
+      _thumbnailDirty = true;
       return;
     }
     try {
@@ -3606,8 +5162,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _pickImages({bool replaceProject = false}) async {
-    if (_loadFailed || _processing || _exporting) return;
-    final replace = replaceProject || _isDemoProject || _pages.isEmpty;
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
+    if (_processing || _exporting || _switchingProjectLocked) return;
+    final pickEpoch = _projectSessionEpoch;
+    final pickProjectId = _activeProjectId;
+    final startRevision = _editRevision;
+    final initialReplace = replaceProject || _isDemoProject || _pages.isEmpty;
     if (replaceProject && _dirty && _pages.isNotEmpty && !_isDemoProject) {
       final discard = await showDialog<bool>(
         context: context,
@@ -3626,53 +5189,106 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ],
         ),
       );
-      if (discard != true || !mounted) return;
+      if (discard != true ||
+          !mounted ||
+          _projectSessionEpoch != pickEpoch ||
+          _activeProjectId != pickProjectId ||
+          _switchingProjectLocked ||
+          _isReadOnlyProtected) {
+        return;
+      }
     }
     final pickedFiles = await pickImageFiles();
-    if (pickedFiles == null || !mounted) return;
-    setState(() => _processing = true);
-    final decoded = await _decodePickedImages(
-      pickedFiles,
-      targetPageCount: replace
-          ? pickedFiles.length
-          : _pages.length + pickedFiles.length,
-    );
+    if (pickedFiles == null ||
+        !mounted ||
+        _projectSessionEpoch != pickEpoch ||
+        _activeProjectId != pickProjectId ||
+        _switchingProjectLocked ||
+        _isReadOnlyProtected) {
+      return;
+    }
+    _setProcessing(true);
+    late ({List<ImagePage> pages, List<String> failed}) decoded;
+    try {
+      decoded = await _decodePickedImages(
+        pickedFiles,
+        targetPageCount: initialReplace
+            ? pickedFiles.length
+            : _pages.length + pickedFiles.length,
+      );
+    } finally {
+      _setProcessing(false);
+    }
     final pages = decoded.pages;
     final failed = decoded.failed;
+    if (!mounted ||
+        _projectSessionEpoch != pickEpoch ||
+        _activeProjectId != pickProjectId ||
+        _switchingProjectLocked ||
+        _isReadOnlyProtected) {
+      _disposePages(pages);
+      return;
+    }
     if (pages.isEmpty) {
-      if (!mounted) return;
-      setState(() => _processing = false);
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: LText('没有读取到有效图片，请检查文件格式或文件是否损坏。')));
       return;
     }
-    if (!mounted) {
-      _disposePages(pages);
-      return;
-    }
-    setState(() => _processing = false);
     pages.sort((a, b) => compareNaturalNames(a.name, b.name));
     final List<ImagePage>? orderedPages =
         pages.length == 1 ? pages : await _confirmImageOrder(pages);
-    if (orderedPages == null || !mounted) {
+    if (orderedPages == null ||
+        !mounted ||
+        _projectSessionEpoch != pickEpoch ||
+        _activeProjectId != pickProjectId ||
+        _switchingProjectLocked ||
+        _isReadOnlyProtected) {
       if (orderedPages != null) _disposePages(pages);
       return;
     }
-    final existingCount = replace ? 0 : _pages.length;
+    // H-02: Re-evaluate replace semantics against LIVE project state right
+    // before committing. If explicit replaceProject was requested while a
+    // concurrent MCP/user mutation changed the project, abort instead of
+    // silently wiping newly added pages; if adding into an initially empty
+    // project that gained pages (e.g. via MCP) while the order dialog was open,
+    // append instead of replacing.
+    if (replaceProject && _editRevision != startRevision) {
+      _disposePages(pages);
+      ScaffoldMessenger.of(context).showSnackBar(
+        _quickFeedback('操作期间工程已被其他操作修改，已取消替换导入以防丢失内容，请重试'),
+      );
+      return;
+    }
+    final effectiveReplace = replaceProject || _isDemoProject || _pages.isEmpty;
+    final existingCount = effectiveReplace ? 0 : _pages.length;
     final selectedPageId = orderedPages.first.pageId;
     final replacedPages =
-        replace ? List<ImagePage>.of(_pages) : const <ImagePage>[];
+        effectiveReplace ? List<ImagePage>.of(_pages) : const <ImagePage>[];
+    final replacedBubbleIds = <String>[
+      for (final p in replacedPages)
+        for (final b in p.placements) b.caption.bubbleId,
+    ];
     final prevFirstId = _pages.isEmpty ? null : _pages.first.pageId;
     _clearActiveSourceImage();
     _finishEdit();
-    _remember(label: replace ? '替换图片' : '添加图片');
+    _remember(label: effectiveReplace ? '替换图片' : '添加图片');
     setState(() {
-      final merged = mergeImagePages(_pages, orderedPages, replace: replace);
+      // M9-02 (Round 10): Retire every bubble ID from pages replaced by
+      // "清空图片并重新导入" so old IDs cannot be reused on newly imported pages.
+      for (final id in replacedBubbleIds) {
+        _recordBubbleRemoved(id);
+      }
+      _cancelActiveDrag();
+      final merged = mergeImagePages(
+        _pages,
+        orderedPages,
+        replace: effectiveReplace,
+      );
       _pages
         ..clear()
         ..addAll(merged);
-      if (replace) _pruneMultiSelected();
+      if (effectiveReplace) _pruneMultiSelected();
       _selectedPage = _pages.indexWhere(
         (page) => page.pageId == selectedPageId,
       );
@@ -3689,7 +5305,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     });
     unawaited(_loadSelectedPageSource());
     _disposePagesSafely(replacedPages);
-    if (replace || prevFirstId == null || _pages.first.pageId != prevFirstId) {
+    if (effectiveReplace ||
+        prevFirstId == null ||
+        _pages.first.pageId != prevFirstId) {
       await _refreshProjectThumbnail();
     }
     try {
@@ -3704,7 +5322,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
     if (mounted) {
       final messages = <String>[
-        '${replace ? '已导入' : '已添加'} ${pages.length} 张图片，项目共 ${_pages.length} 张。',
+        '${effectiveReplace ? '已导入' : '已添加'} ${pages.length} 张图片，项目共 ${_pages.length} 张。',
         if (failed.isNotEmpty) '跳过 ${failed.length} 个无法读取的文件。',
         '${orderedPages.length} 张图片已按确认顺序放在第 ${existingCount + 1}–${existingCount + orderedPages.length} 位。',
       ];
@@ -3714,28 +5332,57 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
   }
 
-  Future<void> _insertImagesAt(int insertIndex) async {
-    if (_loadFailed || _processing || _exporting) return;
+  Future<void> _insertImagesAt(
+    int insertIndex, {
+    String? anchorPageId,
+    bool insertBeforeAnchor = false,
+  }) async {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
+    if (_processing || _exporting || _switchingProjectLocked) return;
+    final insertEpoch = _projectSessionEpoch;
+    final insertProjectId = _activeProjectId;
     final targetIndex = insertIndex.clamp(0, _pages.length);
+    final anchorAfterPageId = (targetIndex > 0 && targetIndex - 1 < _pages.length)
+        ? _pages[targetIndex - 1].pageId
+        : null;
+    final anchorBeforePageId =
+        targetIndex < _pages.length ? _pages[targetIndex].pageId : null;
     final pickedFiles = await pickImageFiles(allowMultiple: true);
-    if (pickedFiles == null || pickedFiles.isEmpty || !mounted) return;
-    setState(() => _processing = true);
-    final decoded = await _decodePickedImages(pickedFiles);
+    if (pickedFiles == null ||
+        pickedFiles.isEmpty ||
+        !mounted ||
+        _projectSessionEpoch != insertEpoch ||
+        _activeProjectId != insertProjectId ||
+        _switchingProjectLocked ||
+        _isReadOnlyProtected) {
+      return;
+    }
+    _setProcessing(true);
+    late ({List<ImagePage> pages, List<String> failed}) decoded;
+    try {
+      decoded = await _decodePickedImages(pickedFiles);
+    } finally {
+      _setProcessing(false);
+    }
     final pages = decoded.pages;
     final failed = decoded.failed;
+    if (!mounted ||
+        _projectSessionEpoch != insertEpoch ||
+        _activeProjectId != insertProjectId ||
+        _switchingProjectLocked ||
+        _isReadOnlyProtected) {
+      _disposePages(pages);
+      return;
+    }
     if (pages.isEmpty) {
-      if (!mounted) return;
-      setState(() => _processing = false);
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: LText('没有读取到有效图片，请检查文件格式或文件是否损坏。')));
       return;
     }
-    if (!mounted) {
-      _disposePages(pages);
-      return;
-    }
-    setState(() => _processing = false);
     pages.sort((a, b) => compareNaturalNames(a.name, b.name));
     final List<ImagePage>? orderedPages = pages.length == 1
         ? pages
@@ -3744,11 +5391,49 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             title: '确认插入图片顺序',
             confirmLabel: '确认插入',
           );
-    if (orderedPages == null || !mounted) {
+    if (orderedPages == null ||
+        !mounted ||
+        _projectSessionEpoch != insertEpoch ||
+        _activeProjectId != insertProjectId ||
+        _switchingProjectLocked ||
+        _isReadOnlyProtected) {
       if (orderedPages != null) _disposePages(pages);
       return;
     }
-    final safeInsertAt = targetIndex.clamp(0, _pages.length);
+    // M8-04 & L9-03: Honor explicit menu anchor semantics ("before X" vs
+    // "after X"). If the user explicitly targeted anchor X and X was removed
+    // while picking files, cancel cleanly instead of silently inserting at a
+    // different neighbor page!
+    var safeInsertAt = targetIndex.clamp(0, _pages.length);
+    if (anchorPageId != null) {
+      final explicitIdx = _pages.indexWhere((p) => p.pageId == anchorPageId);
+      if (explicitIdx < 0) {
+        _disposePages(pages);
+        if (mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(_quickFeedback('目标锚点图片已被移除，已取消插入'));
+        }
+        return;
+      }
+      safeInsertAt = insertBeforeAnchor ? explicitIdx : explicitIdx + 1;
+    } else {
+      if (anchorBeforePageId != null) {
+        final beforeIdx =
+            _pages.indexWhere((p) => p.pageId == anchorBeforePageId);
+        if (beforeIdx >= 0) {
+          safeInsertAt = beforeIdx;
+        } else if (anchorAfterPageId != null) {
+          final afterIdx =
+              _pages.indexWhere((p) => p.pageId == anchorAfterPageId);
+          if (afterIdx >= 0) safeInsertAt = afterIdx + 1;
+        }
+      } else if (anchorAfterPageId != null) {
+        final afterIdx =
+            _pages.indexWhere((p) => p.pageId == anchorAfterPageId);
+        if (afterIdx >= 0) safeInsertAt = afterIdx + 1;
+      }
+    }
+    safeInsertAt = safeInsertAt.clamp(0, _pages.length);
     final selectedPageId = orderedPages.first.pageId;
     _clearActiveSourceImage();
     _finishEdit();
@@ -3810,25 +5495,51 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _replacePageImage(int index) async {
-    if (_loadFailed ||
-        _processing ||
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
+    if (_processing ||
         _exporting ||
+        _switchingProjectLocked ||
         index < 0 ||
         index >= _pages.length) {
       return;
     }
+    // R10 & R4-M01: Pin project epoch and target pageId BEFORE picking/decoding,
+    // and ALWAYS reset `_processing` via `finally` so an epoch-invalidated
+    // early return (e.g. failed close during decode) never leaves the UI stuck.
+    final replaceEpoch = _projectSessionEpoch;
+    final replaceProjectId = _activeProjectId;
+    final targetPageId = _pages[index].pageId;
     final pickedFiles = await pickImageFiles(allowMultiple: false);
-    if (pickedFiles == null || pickedFiles.isEmpty || !mounted) return;
-    setState(() => _processing = true);
-    final decoded = await _decodePickedImages(
-      [pickedFiles.first],
-      targetPageCount: _pages.length,
-    );
-    if (!mounted) {
+    if (pickedFiles == null ||
+        pickedFiles.isEmpty ||
+        !mounted ||
+        _projectSessionEpoch != replaceEpoch ||
+        _activeProjectId != replaceProjectId ||
+        _switchingProjectLocked ||
+        _isReadOnlyProtected) {
+      return;
+    }
+    _setProcessing(true);
+    late ({List<ImagePage> pages, List<String> failed}) decoded;
+    try {
+      decoded = await _decodePickedImages(
+        [pickedFiles.first],
+        targetPageCount: _pages.length,
+      );
+    } finally {
+      _setProcessing(false);
+    }
+    if (!mounted ||
+        _projectSessionEpoch != replaceEpoch ||
+        _activeProjectId != replaceProjectId ||
+        _switchingProjectLocked ||
+        _isReadOnlyProtected) {
       _disposePages(decoded.pages);
       return;
     }
-    setState(() => _processing = false);
     if (decoded.pages.isEmpty) {
       ScaffoldMessenger.of(
         context,
@@ -3836,12 +5547,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       return;
     }
     final replacement = decoded.pages.first;
-    if (index < 0 || index >= _pages.length) {
+    final currentIdx = _pages.indexWhere((p) => p.pageId == targetPageId);
+    if (currentIdx < 0) {
       replacement.dispose();
       return;
     }
-    final target = _pages[index];
-    final targetPageId = target.pageId;
+    final target = _pages[currentIdx];
     var keepAnnotations = true;
     final hasAnnotations =
         target.placements.isNotEmpty || target.placedImages.isNotEmpty;
@@ -3851,7 +5562,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       final choice = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
-          title: LText('替换第 ${index + 1} 张图片'),
+          title: LText('替换第 ${currentIdx + 1} 张图片'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -3888,7 +5599,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ],
         ),
       );
-      if (choice == null || !mounted) {
+      if (choice == null ||
+          !mounted ||
+          _projectSessionEpoch != replaceEpoch ||
+          _activeProjectId != replaceProjectId ||
+          _switchingProjectLocked ||
+          _isReadOnlyProtected) {
         replacement.dispose();
         return;
       }
@@ -3918,7 +5634,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         ..addAll(updated);
       if (removedBubbleIds.isNotEmpty) {
         _multiSelected.removeAll(removedBubbleIds);
+        for (final id in removedBubbleIds) {
+          _recordBubbleRemoved(id);
+        }
       }
+      _cancelActiveDrag();
       _selectedPage = liveIndex.clamp(0, _pages.length - 1);
       _selectedBubble = 0;
       _selectedImage = 0;
@@ -3959,13 +5679,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _deletePageAt(int index) async {
-    if (_loadFailed ||
-        _processing ||
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
+    if (_processing ||
         _exporting ||
+        _switchingProjectLocked ||
         index < 0 ||
         index >= _pages.length) {
       return;
     }
+    final deleteEpoch = _projectSessionEpoch;
+    final deleteProjectId = _activeProjectId;
     final target = _pages[index];
     final targetPageId = target.pageId;
     final hasAnnotations =
@@ -3991,7 +5717,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ],
         ),
       );
-      if (confirmed != true || !mounted) return;
+      if (confirmed != true ||
+          !mounted ||
+          _projectSessionEpoch != deleteEpoch ||
+          _activeProjectId != deleteProjectId ||
+          _switchingProjectLocked ||
+          _isReadOnlyProtected) {
+        return;
+      }
     }
     final liveIndex = _pages.indexWhere((p) => p.pageId == targetPageId);
     if (liveIndex < 0) return;
@@ -4012,7 +5745,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         ..addAll(removal.pages);
       if (removedBubbleIds.isNotEmpty) {
         _multiSelected.removeAll(removedBubbleIds);
+        for (final id in removedBubbleIds) {
+          _recordBubbleRemoved(id);
+        }
       }
+      _cancelActiveDrag();
       _selectedPage = removal.nextSelectedPage;
       _selectedBubble = 0;
       _selectedImage = 0;
@@ -4031,7 +5768,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       await _persistLocalProject(
         includeManifest: true,
         recordHistory: true,
-        allowEmpty: _hadPersistedPages,
+        allowEmpty: _canPersistEmptyProject,
       );
     } catch (error) {
       if (mounted) {
@@ -4056,54 +5793,111 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
   }
 
-  List<PopupMenuEntry<String>> _pageActionMenuItems() => [
-        PopupMenuItem(
-          value: 'insert_before',
-          child: Row(
-            children: [
-              const Icon(Icons.vertical_align_top, size: 17),
-              const SizedBox(width: 8),
-              LText('在此前插入图片'),
-            ],
-          ),
+  String _encodeFrozenPageAction(String action, String pageId) => jsonEncode({
+        'a': action,
+        'p': pageId,
+        'proj': _activeProjectId,
+        'e': _projectSessionEpoch,
+      });
+
+  Future<void> _handleFrozenPageActionPayload(String payload) async {
+    if (payload == 'replace_all') {
+      await _pickImages(replaceProject: true);
+      return;
+    }
+    try {
+      final decoded = jsonDecode(payload);
+      if (decoded is Map<String, dynamic>) {
+        final action = decoded['a']?.toString() ?? '';
+        final targetPageId = decoded['p']?.toString() ?? '';
+        final proj = decoded['proj']?.toString() ?? '';
+        final epoch = (decoded['e'] as num?)?.toInt();
+        if (action.isEmpty || targetPageId.isEmpty) return;
+        if (!mounted ||
+            proj != _activeProjectId ||
+            epoch != _projectSessionEpoch ||
+            _switchingProjectLocked ||
+            _processing) {
+          if (mounted && !_switchingProjectLocked) {
+            ScaffoldMessenger.of(context)
+                .showSnackBar(_quickFeedback('工程状态已变化，已取消该页面操作'));
+          }
+          return;
+        }
+        await _handlePageActionById(targetPageId, action);
+        return;
+      }
+    } catch (_) {
+      // Fallback for non-JSON action payloads if ever invoked directly.
+    }
+    if (_pages.isNotEmpty) {
+      final currentIndex = _selectedPage.clamp(0, _pages.length - 1);
+      await _handlePageAction(currentIndex, payload);
+    }
+  }
+
+  List<PopupMenuEntry<String>> _pageActionMenuItems({
+    String? freezeForPageId,
+  }) {
+    String val(String action) => freezeForPageId != null
+        ? _encodeFrozenPageAction(action, freezeForPageId)
+        : action;
+    return [
+      PopupMenuItem(
+        value: val('insert_before'),
+        child: Row(
+          children: [
+            const Icon(Icons.vertical_align_top, size: 17),
+            const SizedBox(width: 8),
+            LText('在此前插入图片'),
+          ],
         ),
-        PopupMenuItem(
-          value: 'insert_after',
-          child: Row(
-            children: [
-              const Icon(Icons.vertical_align_bottom, size: 17),
-              const SizedBox(width: 8),
-              LText('在此后插入图片'),
-            ],
-          ),
+      ),
+      PopupMenuItem(
+        value: val('insert_after'),
+        child: Row(
+          children: [
+            const Icon(Icons.vertical_align_bottom, size: 17),
+            const SizedBox(width: 8),
+            LText('在此后插入图片'),
+          ],
         ),
-        PopupMenuItem(
-          value: 'replace',
-          child: Row(
-            children: [
-              const Icon(Icons.swap_horiz, size: 17),
-              const SizedBox(width: 8),
-              LText('替换此图片'),
-            ],
-          ),
+      ),
+      PopupMenuItem(
+        value: val('replace'),
+        child: Row(
+          children: [
+            const Icon(Icons.swap_horiz, size: 17),
+            const SizedBox(width: 8),
+            LText('替换此图片'),
+          ],
         ),
-        const PopupMenuDivider(),
-        PopupMenuItem(
-          value: 'delete',
-          child: Row(
-            children: [
-              Icon(Icons.delete_outline, size: 17, color: AppColors.warning),
-              const SizedBox(width: 8),
-              LText(
-                '删除此图片',
-                style: const TextStyle(color: AppColors.warning),
-              ),
-            ],
-          ),
+      ),
+      const PopupMenuDivider(),
+      PopupMenuItem(
+        value: val('delete'),
+        child: Row(
+          children: [
+            Icon(Icons.delete_outline, size: 17, color: AppColors.warning),
+            const SizedBox(width: 8),
+            LText(
+              '删除此图片',
+              style: const TextStyle(color: AppColors.warning),
+            ),
+          ],
         ),
-      ];
+      ),
+    ];
+  }
 
   Future<void> _showPageContextMenu(Offset globalPosition, int index) async {
+    if (index < 0 || index >= _pages.length) return;
+    // M6-01: Pin target pageId + session/project BEFORE opening the async
+    // context menu so concurrent MCP page insertions/reorders never redirect
+    // delete/replace/insert onto the wrong page!
+    final targetPageId = _pages[index].pageId;
+    final menuEpoch = _projectSessionEpoch;
+    final menuProjectId = _activeProjectId;
     final overlay =
         Overlay.of(context).context.findRenderObject() as RenderBox?;
     if (overlay == null) return;
@@ -4115,17 +5909,48 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       ),
       items: _pageActionMenuItems(),
     );
-    if (action != null && mounted) {
-      await _handlePageAction(index, action);
+    if (action == null || !mounted) return;
+    if (menuEpoch != _projectSessionEpoch ||
+        menuProjectId != _activeProjectId ||
+        _switchingProjectLocked ||
+        _processing) {
+      if (!_switchingProjectLocked) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(_quickFeedback('工程状态已变化，已取消该页面操作'));
+      }
+      return;
     }
+    await _handlePageActionById(targetPageId, action);
+  }
+
+  Future<void> _handlePageActionById(String targetPageId, String action) async {
+    final liveIndex = _pages.indexWhere((p) => p.pageId == targetPageId);
+    if (liveIndex < 0) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(_quickFeedback('目标图片已被移除，操作已取消'));
+      }
+      return;
+    }
+    await _handlePageAction(liveIndex, action);
   }
 
   Future<void> _handlePageAction(int index, String action) async {
+    if (index < 0 || index >= _pages.length) return;
+    final anchorId = _pages[index].pageId;
     switch (action) {
       case 'insert_before':
-        await _insertImagesAt(index);
+        await _insertImagesAt(
+          index,
+          anchorPageId: anchorId,
+          insertBeforeAnchor: true,
+        );
       case 'insert_after':
-        await _insertImagesAt(index + 1);
+        await _insertImagesAt(
+          index + 1,
+          anchorPageId: anchorId,
+          insertBeforeAnchor: false,
+        );
       case 'replace':
         await _replacePageImage(index);
       case 'delete':
@@ -4209,23 +6034,86 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         .push<List<ImagePage>>(route);
   }
 
-  Future<void> _resolveDocumentFonts() async {
+  Future<void> _resolveFontsOnCandidatePages(
+    List<ImagePage> candidates,
+    Map<String, Uint8List> extraFontBytes,
+  ) async {
     await FontLibrary.instance.ensureFallbackFontsLoaded();
-    for (final page in _pages) {
+    for (final page in candidates) {
       for (var i = 0; i < page.placements.length; i++) {
         final bubble = page.placements[i];
-        final result = await FontLibrary.instance.resolve(bubble.fontFamily,
-            assetId: bubble.fontAssetId, text: bubble.caption.text);
+        final result = await FontLibrary.instance.resolve(
+          bubble.fontFamily,
+          assetId: bubble.fontAssetId,
+          text: bubble.caption.text,
+        );
         final asset = result.asset;
         if (asset == null || result.missingFont) continue;
         page.placements[i] = bubble.copyWith(
-            fontFamily: asset.runtimeFamily,
-            fontAssetId: asset.id,
-            fontDisplayName: asset.displayName);
+          fontFamily: asset.runtimeFamily,
+          fontAssetId: asset.id,
+          fontDisplayName: asset.displayName,
+        );
         if (asset.record.source != FontSource.builtIn) {
-          _fontBytes[asset.runtimeFamily] = asset.bytes;
-          _structureDirty = true;
+          extraFontBytes[asset.runtimeFamily] = asset.bytes;
         }
+      }
+    }
+  }
+
+  Future<void> _resolveDocumentFonts() async {
+    // R11: Snapshot (epoch, pageId, bubbleId, fontFamily, fontAssetId) before
+    // awaiting font lookups and patch ONLY typography metadata onto the live
+    // bubble so concurrent user text/geometry edits are never overwritten.
+    final epoch = _projectSessionEpoch;
+    final targets = <({
+      String pageId,
+      String bubbleId,
+      String fontFamily,
+      String? fontAssetId,
+      String text,
+    })>[
+      for (final page in _pages)
+        for (final bubble in page.placements)
+          (
+            pageId: page.pageId,
+            bubbleId: bubble.caption.bubbleId,
+            fontFamily: bubble.fontFamily,
+            fontAssetId: bubble.fontAssetId,
+            text: bubble.caption.text,
+          ),
+    ];
+    await FontLibrary.instance.ensureFallbackFontsLoaded();
+    for (final target in targets) {
+      if (!mounted || _projectSessionEpoch != epoch) return;
+      final result = await FontLibrary.instance.resolve(
+        target.fontFamily,
+        assetId: target.fontAssetId,
+        text: target.text,
+      );
+      if (!mounted || _projectSessionEpoch != epoch) return;
+      final asset = result.asset;
+      if (asset == null || result.missingFont) continue;
+      final page =
+          _pages.where((p) => p.pageId == target.pageId).firstOrNull;
+      if (page == null) continue;
+      final liveIdx = page.placements
+          .indexWhere((b) => b.caption.bubbleId == target.bubbleId);
+      if (liveIdx < 0) continue;
+      final liveBubble = page.placements[liveIdx];
+      // Skip if user already changed the bubble's font during async lookup.
+      if (liveBubble.fontFamily != target.fontFamily ||
+          liveBubble.fontAssetId != target.fontAssetId) {
+        continue;
+      }
+      page.placements[liveIdx] = liveBubble.copyWith(
+        fontFamily: asset.runtimeFamily,
+        fontAssetId: asset.id,
+        fontDisplayName: asset.displayName,
+      );
+      if (asset.record.source != FontSource.builtIn) {
+        _fontBytes[asset.runtimeFamily] = asset.bytes;
+        _structureDirty = true;
       }
     }
   }
@@ -4432,7 +6320,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         _syncPlacedImagesForMergedBubbles(page, oldPlacements, placements);
         if (changed) page.approved = false;
       }
-      _ensureBubbleIds(candidates);
+      // M9-02 (Round 11): Never allow newly added script bubbles to reuse
+      // retired/reserved bubble IDs from previously deleted/replaced pages.
+      _ensureBubbleIds(
+        candidates,
+        allowedExistingIds: existingById.keys.toSet(),
+      );
       final merged = mergeLinkedStyleChanges(
           beforeFlat, candidates.expand((p) => p.placements).toList(),
           applyStyle: options.style);
@@ -4482,8 +6375,22 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       return false;
     }
     final oldPages = List<ImagePage>.of(_pages);
+    final oldIds = <String>{
+      for (final p in oldPages)
+        for (final b in p.placements)
+          if (b.caption.bubbleId.isNotEmpty) b.caption.bubbleId,
+    };
+    final nextIds = <String>{
+      for (final p in candidates)
+        for (final b in p.placements)
+          if (b.caption.bubbleId.isNotEmpty) b.caption.bubbleId,
+    };
     _remember(label: '应用字幕脚本');
     setState(() {
+      for (final id in oldIds.difference(nextIds)) {
+        _recordBubbleRemoved(id);
+      }
+      _cancelActiveDrag();
       _pages
         ..clear()
         ..addAll(candidates);
@@ -4554,6 +6461,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _resetCurrentPageLayout() {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     final page = _page;
     if (page == null || page.placements.isEmpty) return;
     _finishEdit();
@@ -4567,12 +6478,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _runLayoutStep() async {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     if (_pages.every((p) => p.placements.isEmpty)) {
       ScaffoldMessenger.of(context)
           .showSnackBar(_quickFeedback('当前没有可排版字幕，请先导入脚本或添加文字'));
       return;
     }
     var scope = 'page';
+    final dialogEpoch = _projectSessionEpoch;
+    final dialogProjectId = _activeProjectId;
+    final dialogPageId = _page?.pageId;
     final confirmed = await showDialog<bool>(
         context: context,
         builder: (c) => StatefulBuilder(
@@ -4604,12 +6522,39 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           onPressed: () => Navigator.pop(c, true),
                           child: const Text('开始排版'))
                     ])));
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true ||
+        !mounted ||
+        _isReadOnlyProtected ||
+        _switchingProjectLocked ||
+        _processing ||
+        McpBridgeController.instance.isClosingWindow ||
+        dialogEpoch != _projectSessionEpoch ||
+        dialogProjectId != _activeProjectId) {
+      return;
+    }
+    // M8-03: Resolve the pinned target pageId rather than live `_page!` so an
+    // MCP `select_page` or `delete_page` while the dialog was open can neither
+    // rearrange the wrong page nor throw a null-check crash.
+    List<ImagePage> targetPages;
+    if (scope == 'page') {
+      final livePage = dialogPageId == null
+          ? null
+          : _pages.where((p) => p.pageId == dialogPageId).firstOrNull;
+      if (livePage == null) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(_quickFeedback('目标页面已被移除，已取消重新排版'));
+        return;
+      }
+      targetPages = [livePage];
+    } else {
+      if (_pages.isEmpty) return;
+      targetPages = _pages;
+    }
     _finishEdit();
     _remember(label: '重新排版');
     var count = 0;
     setState(() {
-      count = _applyGeometricLayout(scope == 'page' ? [_page!] : _pages,
+      count = _applyGeometricLayout(targetPages,
           ids: scope == 'selected' ? _multiSelected : null);
       _selectedBubble = 0;
       _selectionVisible = false;
@@ -4636,11 +6581,29 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     if (label != null) _commandLabel = label;
   }
 
-  void _undo() {
-    if (!mounted || _processing || _exporting) return;
+  bool _undo() {
+    if (!mounted || _processing || _exporting || _switchingProjectLocked) {
+      return false;
+    }
     _finishEdit();
     final command = _history.undoCommand();
-    if (command == null) return;
+    if (command == null) return false;
+    if (identical(command, _mcpCommitCommand)) {
+      _mcpCommitCommandUndone = true;
+    }
+    final wasProtected = _isReadOnlyProtected;
+    if (command.beforeEmbeddedState != null) {
+      _applyEmbeddedStyleState(command.beforeEmbeddedState);
+      if (!_isReadOnlyProtected) {
+        _embeddedStyleRevision++;
+        _structureDirty = true;
+      }
+    }
+    if (_isReadOnlyProtected != wasProtected) {
+      // M-02 & L7-01: Invalidate any in-flight async MCP/UI operations across a
+      // read-only protection OR load-failed boundary transition.
+      _projectSessionEpoch++;
+    }
     _restoreDocument(command.before);
     if (command.beforeAiCheckpointStates != null) {
       McpBridgeController.instance.restoreWorkspaceCheckpointStates(
@@ -4651,13 +6614,30 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     McpBridgeController.instance.notifyHistoryChanged();
     ScaffoldMessenger.of(context)
         .showSnackBar(_quickFeedback('已撤销：${command.label}'));
+    return true;
   }
 
-  void _redo() {
-    if (!mounted || _processing || _exporting) return;
+  bool _redo() {
+    if (!mounted || _processing || _exporting || _switchingProjectLocked) {
+      return false;
+    }
     _finishEdit();
     final command = _history.redoCommand();
-    if (command == null) return;
+    if (command == null) return false;
+    if (identical(command, _mcpCommitCommand)) {
+      _mcpCommitCommandUndone = false;
+    }
+    final wasProtected = _isReadOnlyProtected;
+    if (command.afterEmbeddedState != null) {
+      _applyEmbeddedStyleState(command.afterEmbeddedState);
+      if (!_isReadOnlyProtected) {
+        _embeddedStyleRevision++;
+        _structureDirty = true;
+      }
+    }
+    if (_isReadOnlyProtected != wasProtected) {
+      _projectSessionEpoch++;
+    }
     _restoreDocument(command.after);
     if (command.afterAiCheckpointStates != null) {
       McpBridgeController.instance.restoreWorkspaceCheckpointStates(
@@ -4668,22 +6648,50 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     McpBridgeController.instance.notifyHistoryChanged();
     ScaffoldMessenger.of(context)
         .showSnackBar(_quickFeedback('已重做：${command.label}'));
+    return true;
   }
 
-  void _restoreDocument(ProjectDocument document,
-      {bool record = false, String label = '恢复保存版本'}) {
+  void _restoreDocument(
+    ProjectDocument document, {
+    bool record = false,
+    String label = '恢复保存版本',
+    Object? beforeEmbeddedState,
+    Object? afterEmbeddedState,
+    bool forceRecordHistory = false,
+  }) {
+    _cancelActiveDrag();
     _finishEdit();
     if (record) _remember(label: label);
     final oldPages = List<ImagePage>.of(_pages);
+    final oldBubbleIds = <String>{
+      for (final p in oldPages)
+        for (final b in p.placements)
+          if (b.caption.bubbleId.isNotEmpty) b.caption.bubbleId,
+    };
     final oldFirstKey =
         oldPages.isEmpty ? null : _pageBytesCacheKey(oldPages.first);
     final oldSelectedKey =
         _page == null ? null : _pageBytesCacheKey(_page!);
     _restoringDocument = !record;
     setState(() {
+      final restoredPages = document.toPages();
+      final nextBubbleIds = <String>{
+        for (final p in restoredPages)
+          for (final b in p.placements)
+            if (b.caption.bubbleId.isNotEmpty) b.caption.bubbleId,
+      };
+      // M9-02 (Round 11): Retire every bubble ID disappearing in this document
+      // swap (e.g. reverting `import_images` / undoing page creation), while
+      // distinguishing historical restoration of the SAME object back into
+      // `nextBubbleIds` (still guarded by live uniqueness on `add_bubble`).
+      for (final id in oldBubbleIds.difference(nextBubbleIds)) {
+        _recordBubbleRemoved(id);
+      }
+      _retiredSessionBubbleIds.removeAll(nextBubbleIds);
       _pages
         ..clear()
-        ..addAll(document.toPages());
+        ..addAll(restoredPages);
+      _syncSessionBubbleIdSeq(_pages);
       _pruneMultiSelected();
       _fontBytes
         ..clear()
@@ -4704,10 +6712,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           !_persistedImageKeys.contains(_pageBytesCacheKey(p)) ||
           p.placedImages.any((img) => !_persistedAssetKeys
               .contains('${img.id}:${identityHashCode(img.bytes)}')));
-      if (hasUnpersistedAsset) {
+      if (hasUnpersistedAsset && !_overwriteSaveBlocked && !_loadFailed) {
         _structureDirty = true;
       }
-      _markDirty();
+      _markDirty(
+        beforeEmbeddedState: beforeEmbeddedState,
+        afterEmbeddedState: afterEmbeddedState,
+        forceRecordHistory: forceRecordHistory,
+      );
     });
     _restoringDocument = false;
     final newFirstKey =
@@ -4730,7 +6742,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   ProjectDocument? get _rollbackCheckpoint =>
       _dirty ? _lastSavedCheckpoint : _previousSavedCheckpoint;
 
+  Object? get _rollbackCheckpointEmbedded =>
+      _dirty ? _lastSavedCheckpointEmbedded : _previousSavedCheckpointEmbedded;
+
   bool get _canRollbackToLastSave {
+    if (_isReadOnlyProtected || _applyingVersionRestore) return false;
     final checkpoint = _rollbackCheckpoint;
     return checkpoint != null &&
         checkpoint.pages.length == _pages.length &&
@@ -4739,10 +6755,38 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _rollbackToLastSave() {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
+    if (_switchingProjectLocked || _processing || _applyingVersionRestore) {
+      return;
+    }
+    // M8-10: Commit any pending debounced text/drag edit BEFORE selecting
+    // `_rollbackCheckpoint` so `_dirty` accurately reflects uncommitted edits
+    // and rollback restores the most recent saved state B instead of older A!
+    if (_dragMutated) _finishEdit();
     final checkpoint = _rollbackCheckpoint;
     if (checkpoint == null) return;
+    final targetEmbedded = _rollbackCheckpointEmbedded;
+    final beforeEmbedded = _captureEmbeddedStyleState();
+    final embeddedChanged = targetEmbedded != null &&
+        !_sameEmbeddedStyleState(beforeEmbedded, targetEmbedded);
     _finishEdit();
-    _restoreDocument(checkpoint, record: true);
+    if (targetEmbedded != null) {
+      _applyEmbeddedStyleState(targetEmbedded);
+    }
+    if (embeddedChanged) {
+      _embeddedStyleRevision++;
+      _structureDirty = true;
+    }
+    _restoreDocument(
+      checkpoint,
+      record: true,
+      beforeEmbeddedState: targetEmbedded != null ? beforeEmbedded : null,
+      afterEmbeddedState: targetEmbedded,
+      forceRecordHistory: embeddedChanged,
+    );
     ScaffoldMessenger.of(context)
         .showSnackBar(_quickFeedback('已恢复保存版本，正在保存；可用撤销恢复操作前的修改'));
   }
@@ -4752,6 +6796,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     bool remember = false,
     bool deferCommit = false,
   }) {
+    if (_isReadOnlyProtected) {
+      if (!deferCommit) _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     final page = _page;
     if (page == null || page.placements.isEmpty) return;
     final previous = page.placements[_selectedBubble];
@@ -4843,6 +6891,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _replaceBubbleDuringDrag(BubblePlacement bubble) {
+    if (_isReadOnlyProtected) return;
     final page = _page;
     if (page == null || page.placements.isEmpty) return;
     final previous = page.placements[_selectedBubble];
@@ -4875,6 +6924,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _applySelectedStyleToAll(BubblePlacement source) async {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     final selected = <_BubbleStyleProperty>{};
     var scope = 'all';
     var selectedTextSizeMode = TextSizeMode.fit;
@@ -4910,6 +6963,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _BubbleStyleProperty.tailLength: '尾巴长度',
       _BubbleStyleProperty.fillOpacity: '白底透明度',
     };
+    final dialogEpoch = _projectSessionEpoch;
+    final dialogProjectId = _activeProjectId;
+    final dialogPageId = _page?.pageId;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
@@ -5130,12 +7186,34 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         ),
       ),
     );
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true ||
+        !mounted ||
+        _isReadOnlyProtected ||
+        _switchingProjectLocked ||
+        _processing ||
+        McpBridgeController.instance.isClosingWindow ||
+        dialogEpoch != _projectSessionEpoch ||
+        dialogProjectId != _activeProjectId) {
+      return;
+    }
+    // M8-03: Resolve pinned pageId when scope is `'page'` so MCP `select_page`
+    // or `delete_page` while the dialog was open cannot mutate the wrong page.
+    ImagePage? pinnedScopePage;
+    if (scope == 'page') {
+      pinnedScopePage = dialogPageId == null
+          ? null
+          : _pages.where((p) => p.pageId == dialogPageId).firstOrNull;
+      if (pinnedScopePage == null) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(_quickFeedback('目标页面已被移除，已取消批量应用样式'));
+        return;
+      }
+    }
     _finishEdit();
     final changes = <({ImagePage page, int index, BubblePlacement bubble})>[];
     final applyMode = selected.contains(_BubbleStyleProperty.textSizeMode);
     for (final page in _pages) {
-      if (scope == 'page' && page != _page) continue;
+      if (scope == 'page' && page != pinnedScopePage) continue;
       if (scope == 'pages' && !chosenPageIds.contains(page.pageId)) continue;
       for (var i = 0; i < page.placements.length; i++) {
         final target = page.placements[i];
@@ -5318,6 +7396,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _deleteSelection() {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     _finishEdit();
     if (_canvasSelection == _CanvasSelection.image) {
       _deletePlacedImage();
@@ -5327,6 +7409,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _pickTextStrokeColor(BubblePlacement bubble) async {
+    final pin = _pinCurrentBubbleTarget();
     var color = Color(bubble.textStrokeColorValue);
     final selected = await showDialog<Color>(
         context: context,
@@ -5346,10 +7429,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       onPressed: () => Navigator.pop(c, color),
                       child: const Text('应用'))
                 ]));
-    if (selected != null && mounted) {
-      final current = _bubble;
-      if (current == null ||
-          current.caption.bubbleId != bubble.caption.bubbleId) {
+    if (selected != null && mounted && pin != null) {
+      final current = _resolvePinnedBubbleTarget(pin);
+      if (current == null) {
         return;
       }
       _replaceBubble(current.copyWith(textStrokeColorValue: selected.value),
@@ -5457,7 +7539,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                 child: const Text('保存'))
                           ]));
               // Controller ownership ends when the route transition completes.
-              if (name == null || !mounted) return;
+              if (name == null || !mounted || _isReadOnlyProtected) return;
               _finishEdit();
               _remember(label: '更新关联文字样式');
               setState(() {
@@ -5602,6 +7684,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _duplicateSelection() {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     _finishEdit();
     if (_canvasSelection == _CanvasSelection.bubble) {
       _duplicateBubble();
@@ -5618,6 +7704,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           x: image.x + 12,
           y: image.y + 12));
       _selectedImage = _page!.placedImages.length - 1;
+      _bumpSelectionMutationEpoch();
       _structureDirty = true;
       _markDirty();
     });
@@ -5626,6 +7713,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   void _addPlainText() => _addBubble(shape: BubbleShape.plainText);
 
   void _addBubble({BubbleShape shape = BubbleShape.ellipse}) {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     final page = _page;
     if (page == null) return;
     _finishEdit();
@@ -5635,7 +7726,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final caption = CaptionLine(
       speaker: '',
       text: trArgs('新字幕 {index}', {'index': index + 1}),
-      bubbleId: '${page.pageId}-b${DateTime.now().microsecondsSinceEpoch}',
+      bubbleId: _nextUniqueBubbleId(page),
     );
     final width = page.originalWidth * .30;
     final height = page.originalHeight * .16;
@@ -5664,7 +7755,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _selectedBubble = page.placements.length - 1;
       _canvasSelection = _CanvasSelection.bubble;
       _selectionVisible = true;
-      _tailEditMode = false;
+      if (_tailEditMode) {
+        _tailEditMode = false;
+        _tailEditModeEpoch++;
+      }
+      _bumpSelectionMutationEpoch();
       _showRendered = true;
       _inspectorVisible = true;
       page.approved = false;
@@ -5682,8 +7777,45 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       RegExp(r'\.(png|jpe?g|webp)$', caseSensitive: false).hasMatch(name);
 
   Future<void> _addImageElement({bool insideBubble = false}) async {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
+    if (_processing || _switchingProjectLocked) return;
+    final page = _page;
+    if (page == null) return;
+    final targetBubble = insideBubble ? _bubble : null;
+    if (insideBubble && targetBubble == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        _quickFeedback('请先选择一个气泡，再把图片放进气泡'),
+      );
+      return;
+    }
+    // M-06: Pin page, target bubble, epoch, and project ID BEFORE opening the
+    // file picker so concurrent MCP page switches/edits during picking cannot
+    // retarget the insertion onto a different page or project.
+    final pickEpoch = _projectSessionEpoch;
+    final pickProjectId = _activeProjectId;
+    final pickBubbleDelGen = targetBubble == null
+        ? 0
+        : (_bubbleRemovalGeneration[targetBubble.caption.bubbleId] ?? 0);
     final files = await pickImageFiles();
     if (files == null || files.isEmpty || !mounted) return;
+    if (pickEpoch != _projectSessionEpoch ||
+        pickProjectId != _activeProjectId ||
+        _switchingProjectLocked ||
+        _processing ||
+        _isReadOnlyProtected ||
+        !identical(_page, page) ||
+        (targetBubble != null &&
+            (_bubbleRemovalGeneration[targetBubble.caption.bubbleId] ?? 0) !=
+                pickBubbleDelGen)) {
+      if (mounted && !_switchingProjectLocked) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(_quickFeedback('页面或目标气泡已变化，图片未添加，请重新选择'));
+      }
+      return;
+    }
     final file = files.firstWhere(
       (item) => _supportedPlacedImageName(item.name),
       orElse: () => files.first,
@@ -5698,6 +7830,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       name: file.name,
       bytes: file.bytes,
       insideBubble: insideBubble,
+      pinnedPage: page,
+      pinnedBubble: targetBubble,
+      pinnedBubbleDelGen: pickBubbleDelGen,
+      pinnedEpoch: pickEpoch,
+      pinnedProjectId: pickProjectId,
     );
   }
 
@@ -5705,11 +7842,28 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     required String name,
     required Uint8List bytes,
     required bool insideBubble,
+    ImagePage? pinnedPage,
+    BubblePlacement? pinnedBubble,
+    int? pinnedBubbleDelGen,
+    int? pinnedEpoch,
+    String? pinnedProjectId,
   }) async {
-    final page = _page;
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
+    if (_processing || _switchingProjectLocked) return;
+    final page = pinnedPage ?? _page;
     if (page == null) return;
-    var targetBubble = insideBubble ? _bubble : null;
-    final insertionProjectId = _activeProjectId;
+    var targetBubble = insideBubble ? (pinnedBubble ?? _bubble) : null;
+    // R4-M02, M-06 & M6-05: Preserve caller-pinned session epoch/project/page
+    // AND bubble removal generation across both file-picking and async decode.
+    final insertionEpoch = pinnedEpoch ?? _projectSessionEpoch;
+    final insertionProjectId = pinnedProjectId ?? _activeProjectId;
+    final insertionBubbleDelGen = targetBubble == null
+        ? 0
+        : (pinnedBubbleDelGen ??
+            (_bubbleRemovalGeneration[targetBubble.caption.bubbleId] ?? 0));
     if (insideBubble && targetBubble == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         _quickFeedback('请先选择一个气泡，再把图片放进气泡'),
@@ -5728,12 +7882,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       return;
     }
     if (!mounted ||
+        insertionEpoch != _projectSessionEpoch ||
         insertionProjectId != _activeProjectId ||
-        !identical(_page, page)) {
+        _switchingProjectLocked ||
+        _processing ||
+        _isReadOnlyProtected ||
+        !identical(_page, page) ||
+        (targetBubble != null &&
+            (_bubbleRemovalGeneration[targetBubble.caption.bubbleId] ?? 0) !=
+                insertionBubbleDelGen)) {
       decoded.dispose();
-      if (mounted) {
+      if (mounted && !_switchingProjectLocked) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(_quickFeedback('页面已切换或回退，图片未添加，请重新选择'));
+            .showSnackBar(_quickFeedback('页面或目标气泡已变化，图片未添加，请重新选择'));
       }
       return;
     }
@@ -5781,6 +7942,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _canvasSelection = _CanvasSelection.image;
       _selectionVisible = true;
       _inspectorVisible = true;
+      _bumpSelectionMutationEpoch();
       page.approved = false;
       _structureDirty = true;
       _markDirty();
@@ -5836,11 +7998,59 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
   }
 
+  Future<bool> _commitStickerLibraryMutation(
+    List<StickerAsset> nextStickers, {
+    String failurePrefix = '保存表情包库失败',
+  }) async {
+    // M7-06: Reject immediately when window close write gate is closed without
+    // mutating UI state or corrupting in-flight mutation rollback order.
+    if (isStickerLibraryClosing) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('$failurePrefix：窗口正在保存并关闭，请稍候')),
+        );
+      }
+      return false;
+    }
+    final seq = ++_stickerMutationSeq;
+    final entry = (seq: seq, list: nextStickers);
+    _pendingStickerMutations.add(entry);
+    _stickers = nextStickers;
+    try {
+      await saveStickerLibrary(nextStickers);
+      _lastPersistedStickers = nextStickers;
+      _pendingStickerMutations.removeWhere((e) => e.seq == seq);
+      if (_pendingStickerMutations.isEmpty) {
+        _stickers = _lastPersistedStickers;
+      }
+      return true;
+    } catch (error) {
+      // M-12, M6-10 & M7-06: Remove this failed entry from the pending stack;
+      // if older/newer in-flight writes remain, display the newest surviving
+      // pending state and keep Dart's sticky error intact. Once ALL in-flight
+      // writes settle, restore `_stickers = _lastPersistedStickers` (true disk
+      // baseline) and clear Dart's sticky save error cleanly!
+      _pendingStickerMutations.removeWhere((e) => e.seq == seq);
+      if (_pendingStickerMutations.isNotEmpty) {
+        _stickers = _pendingStickerMutations.last.list;
+      } else {
+        _stickers = _lastPersistedStickers;
+        clearUnresolvedStickerSaveErrorAfterRollback();
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('$failurePrefix：$error')),
+        );
+      }
+      return false;
+    }
+  }
+
   Future<void> _importStickers(String category) async {
     final files = await pickImageFiles();
     if (files == null || files.isEmpty) return;
     final supported =
-        files.where((file) => _supportedPlacedImageName(file.name));
+        files.where((file) => _supportedPlacedImageName(file.name)).toList();
     if (supported.isEmpty) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -5849,19 +8059,36 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       }
       return;
     }
+    // M8-06: Skip empty/zero-byte image files so they can never poison the
+    // sticker library on disk and cause strict startup validation fallback.
+    final validFiles = supported.where((file) => file.bytes.isNotEmpty).toList();
+    if (validFiles.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          _quickFeedback('所选图片文件为空或损坏，未导入表情包库'),
+        );
+      }
+      return;
+    }
     final now = DateTime.now().toUtc();
     final additions = [
-      for (final file in supported)
+      for (var i = 0; i < validFiles.length; i++)
         StickerAsset(
-          id: 'sticker-${now.microsecondsSinceEpoch}-${file.name.hashCode}',
-          name: file.name.replaceFirst(RegExp(r'\.[^.]+$'), ''),
+          id: 'sticker-${now.microsecondsSinceEpoch}-$i-${validFiles[i].name.hashCode}',
+          name: validFiles[i].name.replaceFirst(RegExp(r'\.[^.]+$'), ''),
           category: category.isEmpty ? '未分类' : category,
-          bytes: Uint8List.fromList(file.bytes),
+          bytes: Uint8List.fromList(validFiles[i].bytes),
           createdAt: now,
         ),
     ];
-    _stickers = [...additions, ..._stickers];
-    await saveStickerLibrary(_stickers);
+    final skippedEmpty = supported.length - validFiles.length;
+    final saved = await _commitStickerLibraryMutation([...additions, ..._stickers]);
+    // L9-04: Only show partial-import success feedback when persistence actually succeeded.
+    if (saved && skippedEmpty > 0 && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        _quickFeedback('已跳过 $skippedEmpty 个空文件，其余表情包已导入'),
+      );
+    }
   }
 
   Future<void> _showStickerLibrary() async {
@@ -5902,21 +8129,41 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 return b.createdAt.compareTo(a.createdAt);
               });
 
-            Future<void> persist() => saveStickerLibrary(_stickers);
-
             Future<void> useAsset(StickerAsset asset, bool insideBubble) async {
-              final used = asset.copyWith(lastUsedAt: DateTime.now().toUtc());
-              _stickers = [
+              final pinPage = _page;
+              final pinBubble = insideBubble ? _bubble : null;
+              final pinBubbleDelGen = pinBubble == null
+                  ? 0
+                  : (_bubbleRemovalGeneration[pinBubble.caption.bubbleId] ?? 0);
+              final pinEpoch = _projectSessionEpoch;
+              final pinProjectId = _activeProjectId;
+              // M8-05: Always read the LIVE sticker entry from `_stickers` by ID
+              // instead of the stale UI-closure `asset` so tapping a sticker
+              // right after toggling favorite never reverts `favorite: true`!
+              final liveAsset =
+                  _stickers.where((item) => item.id == asset.id).firstOrNull ??
+                      asset;
+              final used = liveAsset.copyWith(lastUsedAt: DateTime.now().toUtc());
+              final nextStickers = [
                 for (final item in _stickers)
                   item.id == asset.id ? used : item,
               ];
-              await persist();
+              final saved = await _commitStickerLibraryMutation(nextStickers);
+              if (!saved) {
+                if (dialogContext.mounted) setDialogState(() {});
+                return;
+              }
               if (!dialogContext.mounted || !mounted) return;
               Navigator.pop(dialogContext);
               await _insertPlacedImage(
                 name: asset.name,
                 bytes: asset.bytes,
                 insideBubble: insideBubble,
+                pinnedPage: pinPage,
+                pinnedBubble: pinBubble,
+                pinnedBubbleDelGen: pinBubbleDelGen,
+                pinnedEpoch: pinEpoch,
+                pinnedProjectId: pinProjectId,
               );
             }
 
@@ -6079,7 +8326,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                                     ? '取消收藏'
                                                     : '收藏'),
                                                 onPressed: () async {
-                                                  _stickers = [
+                                                  final nextStickers = [
                                                     for (final item
                                                         in _stickers)
                                                       item.id == asset.id
@@ -6088,7 +8335,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                                                   .favorite)
                                                           : item,
                                                   ];
-                                                  await persist();
+                                                  // M8-05: Rebuild dialog right
+                                                  // after optimistic update AND
+                                                  // after settlement so stale
+                                                  // card snapshots refresh fast.
+                                                  final commitFuture =
+                                                      _commitStickerLibraryMutation(
+                                                          nextStickers);
+                                                  if (dialogContext.mounted) {
+                                                    setDialogState(() {});
+                                                  }
+                                                  await commitFuture;
                                                   if (dialogContext.mounted) {
                                                     setDialogState(() {});
                                                   }
@@ -6112,6 +8369,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                                     await useAsset(asset, true);
                                                     return;
                                                   }
+                                                  List<StickerAsset>? nextStickers;
                                                   if (value == 'rename') {
                                                     final name =
                                                         await _askShortText(
@@ -6121,7 +8379,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                                     );
                                                     if (name != null &&
                                                         name.isNotEmpty) {
-                                                      _stickers = [
+                                                      nextStickers = [
                                                         for (final item
                                                             in _stickers)
                                                           item.id == asset.id
@@ -6141,7 +8399,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                                     );
                                                     if (value != null &&
                                                         value.isNotEmpty) {
-                                                      _stickers = [
+                                                      nextStickers = [
                                                         for (final item
                                                             in _stickers)
                                                           item.id == asset.id
@@ -6153,7 +8411,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                                     }
                                                   } else if (value ==
                                                       'delete') {
-                                                    _stickers = [
+                                                    nextStickers = [
                                                       for (final item
                                                           in _stickers)
                                                         if (item.id !=
@@ -6161,9 +8419,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                                           item,
                                                     ];
                                                   }
-                                                  await persist();
-                                                  if (dialogContext.mounted) {
-                                                    setDialogState(() {});
+                                                  if (nextStickers != null) {
+                                                    await _commitStickerLibraryMutation(
+                                                        nextStickers);
+                                                    if (dialogContext.mounted) {
+                                                      setDialogState(() {});
+                                                    }
                                                   }
                                                 },
                                                 itemBuilder: (_) => [
@@ -6228,6 +8489,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     bool remember = false,
     bool deferCommit = false,
   }) {
+    if (_isReadOnlyProtected) {
+      if (!deferCommit) _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     final page = _page;
     if (page == null || page.placedImages.isEmpty) return;
     if (remember) {
@@ -6258,6 +8523,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _replacePlacedImageDuringDrag(PlacedImage image) {
+    if (_isReadOnlyProtected) return;
     final page = _page;
     if (page == null || page.placedImages.isEmpty) return;
     final safeIdx = _selectedImage.clamp(0, page.placedImages.length - 1);
@@ -6275,6 +8541,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _deletePlacedImage() {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     _finishEdit();
     final page = _page;
     final image = _placedImage;
@@ -6284,6 +8554,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     late final PlacedImage removed;
     setState(() {
       removed = page.placedImages.removeAt(safeIdx);
+      _cancelActiveDrag();
       _selectedImage = page.placedImages.isEmpty
           ? 0
           : safeIdx.clamp(0, page.placedImages.length - 1);
@@ -6297,6 +8568,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _movePlacedImageLayer(int delta) {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     final page = _page;
     if (page == null || page.placedImages.length < 2) return;
     _finishEdit();
@@ -6315,6 +8590,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _duplicateBubble() {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     _finishEdit();
     final page = _page;
     final source = _bubble;
@@ -6322,7 +8601,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     _remember(currentPageOnly: true);
     final caption = source.caption.copyWith(
       text: '${source.caption.text}${tr('（副本）')}',
-      bubbleId: '${page.pageId}-b${DateTime.now().microsecondsSinceEpoch}',
+      bubbleId: _nextUniqueBubbleId(page),
     );
     final bubble = source.copyWith(
       caption: caption,
@@ -6388,6 +8667,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
     setState(() {
       _tailEditMode = next;
+      _tailEditModeEpoch++;
+      _clearTailTipTapRecord();
       if (next) _secTailOpen = true;
       _dragMode = null;
       _hoverMode = null;
@@ -6477,6 +8758,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _deleteBubble() {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     _finishEdit();
     final page = _page;
     if (page == null || page.placements.isEmpty) return;
@@ -6485,6 +8770,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     setState(() {
       page.placements.removeAt(_selectedBubble);
       page.captions.removeAt(_selectedBubble);
+      _recordBubbleRemoved(removedBubbleId);
+      _cancelActiveDrag();
       _multiSelected.remove(removedBubbleId);
       page.placedImages = [
         for (final image in page.placedImages)
@@ -6504,6 +8791,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _moveLayer(int delta) {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     _finishEdit();
     final page = _page;
     if (page == null || page.placements.length < 2) return;
@@ -6525,6 +8816,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _selectPage(int index) {
+    _cancelActiveDrag();
     _finishEdit();
     _canvasTransformController.value = Matrix4.identity();
     setState(() {
@@ -6543,22 +8835,43 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     List<int>? retryIndexes,
     Map<int, String>? retryFileNames,
     ProjectDocument? retrySnapshot,
+    FrozenCustomStyleSnapshot? retryFrozenStyles,
   }) async {
-    if (_pages.isEmpty) return;
+    // R23: Retrying from a frozen snapshot must NOT abort just because the live
+    // workspace pages were later emptied.
+    if (retrySnapshot == null && _pages.isEmpty) return;
     final leaseId = _tryAcquireExportLease();
-    if (leaseId == null) return;
+    if (leaseId == null) {
+      retryFrozenStyles?.dispose();
+      return;
+    }
     _finishEdit();
-    // Freeze ONE immutable snapshot shared across preview dialog, large-export
-    // warning, preflight, rendering, and retry (fixing D06 & D34).
+    // Freeze ONE immutable snapshot + frozen custom bubble/tail handles shared
+    // across preview dialog, preflight, rendering, and retry (D06, D34, R22).
     final snapshot = retrySnapshot ?? (_document ?? _captureDocument());
+    if (snapshot.pages.isEmpty) {
+      retryFrozenStyles?.dispose();
+      _releaseExportLease(leaseId);
+      return;
+    }
     _activeExportSnapshot = snapshot;
     final pages = snapshot.toPages();
+    FrozenCustomStyleSnapshot? frozenStyles = retryFrozenStyles;
+    var transferFrozenToRetry = false;
+    var transferFrozenToManualList = false;
     BuildContext? progressContext;
     var dialogVisible = false;
     List<int>? retryToRun;
+    List<int>? manualListIndexes;
+    List<ImagePage>? manualListPages;
     Map<int, String> fileNamesByIndex =
         retryFileNames ?? const <int, String>{};
     try {
+      frozenStyles ??= await FrozenCustomStyleSnapshot.capture(
+        pages,
+        fallbackBubbles: _sessionCustomBubbles,
+        fallbackTails: _sessionCustomTails,
+      );
       List<int>? selectedIndexes = retryIndexes;
       if (selectedIndexes == null) {
         final chosen = await _chooseExportPages(pages);
@@ -6592,7 +8905,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             warnings.add(
                 '${index + 1} · ${bubble.caption.bubbleId}：字体缺失/缺字，将使用替代字形');
           }
-          final layout = const TextLayoutService().layout(bubble);
+          final layout = frozenStyles.run(
+            () => const TextLayoutService().layout(bubble),
+          );
           if (layout.overflow) {
             warnings
                 .add('${index + 1} · ${bubble.caption.bubbleId}：文字超框，可遮挡其他内容');
@@ -6716,9 +9031,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             overwriteAll = choice == _ExistingImageChoice.overwriteAll;
             overwrite = true;
           }
-          final rendered = await renderPageForExport(pages[index], index,
-              numbered: _settings.numberedExportNames,
-              fileNameOverride: customFileName);
+          final rendered = await renderPageForExport(
+            pages[index],
+            index,
+            numbered: _settings.numberedExportNames,
+            fileNameOverride: customFileName,
+            frozenStyles: frozenStyles,
+          );
           if (_cancelExport) break;
           await writeExportImage(directory, rendered.fileName, rendered.bytes,
               overwrite: overwrite);
@@ -6754,12 +9073,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       if (isBrowserDownloadExport(directory))
                         TextButton(
                             onPressed: () {
+                              // M10: Keep frozen custom styles alive for manual
+                              // per-image download list instead of disposing early.
+                              manualListIndexes = List<int>.of(selectedIndexes!);
+                              manualListPages = snapshot.toPages();
                               Navigator.pop(c);
-                              _showManualDownloadList(
-                                pages,
-                                selectedIndexes!,
-                                fileNamesByIndex: fileNamesByIndex,
-                              );
                             },
                             child: const Text('逐图保存列表')),
                       if (_failedExportIndexes.isNotEmpty)
@@ -6784,18 +9102,45 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       }
     } finally {
       _disposePagesSafely(pages);
-      if (retryToRun == null || retryToRun.isEmpty || !mounted) {
+      if (retryToRun != null && retryToRun.isNotEmpty && mounted) {
+        transferFrozenToRetry = true;
+      } else if (manualListIndexes != null &&
+          manualListPages != null &&
+          mounted) {
+        transferFrozenToManualList = true;
+      } else {
+        if (manualListPages != null) _disposePages(manualListPages!);
+        frozenStyles?.dispose();
         if (identical(_activeExportSnapshot, snapshot)) {
           _activeExportSnapshot = null;
         }
       }
       _releaseExportLease(leaseId);
     }
-    if (retryToRun != null && retryToRun.isNotEmpty && mounted) {
+    if (transferFrozenToManualList &&
+        manualListIndexes != null &&
+        manualListPages != null &&
+        mounted) {
+      unawaited(
+        _showManualDownloadList(
+          manualListPages!,
+          manualListIndexes!,
+          fileNamesByIndex: fileNamesByIndex,
+          frozenStyles: frozenStyles,
+          ownedSnapshot: snapshot,
+        ),
+      );
+      return;
+    }
+    if (transferFrozenToRetry &&
+        retryToRun != null &&
+        retryToRun.isNotEmpty &&
+        mounted) {
       unawaited(_exportAll(
         retryIndexes: retryToRun,
         retryFileNames: fileNamesByIndex,
         retrySnapshot: snapshot,
+        retryFrozenStyles: frozenStyles,
       ));
     }
   }
@@ -6804,14 +9149,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     List<ImagePage> pages,
     List<int> indexes, {
     Map<int, String> fileNamesByIndex = const <int, String>{},
+    FrozenCustomStyleSnapshot? frozenStyles,
+    ProjectDocument? ownedSnapshot,
   }) async {
-    // Retain pixels independently from the job which may have completed.
-    final copy = ProjectDocument.capture(pages, _documentAssets,
-            revision: _editRevision,
-            script: buildBcsScript(pages),
-            selectedPage: 0,
-            selectedBubble: 0)
-        .toPages();
+    // M10 & R3-M08: Reuse the exact frozen pages & FrozenCustomStyleSnapshot
+    // captured for this export batch, and defer disposal until ALL in-flight
+    // single-page renders triggered from the list have settled.
+    final copy = pages;
+    final inFlightExports = <Future<void>>{};
     try {
       if (!mounted) return;
       await showDialog<void>(
@@ -6832,33 +9177,43 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                   : null,
                               trailing: IconButton(
                                   icon: const Icon(Icons.download),
-                                  onPressed: () async {
-                                    final jobPage = DocumentPage.capture(
-                                            copy[index], _documentAssets)
-                                        .toPage();
-                                    try {
-                                      final rendered =
-                                          await renderPageForExport(
-                                              jobPage, index,
-                                              numbered: _settings
-                                                  .numberedExportNames,
-                                              fileNameOverride:
-                                                  fileNamesByIndex[index]);
-                                      await writeExportImage(
-                                          'browser-download:manual',
-                                          rendered.fileName,
-                                          rendered.bytes,
-                                          overwrite: true);
-                                    } catch (error) {
-                                      if (mounted) {
-                                        ScaffoldMessenger.of(context)
-                                            .showSnackBar(SnackBar(
-                                                content:
-                                                    Text('单张导出失败：$error')));
+                                  onPressed: () {
+                                    late final Future<void> job;
+                                    job = () async {
+                                      final jobPage = DocumentPage.capture(
+                                              copy[index], _documentAssets)
+                                          .toPage();
+                                      try {
+                                        final rendered =
+                                            await renderPageForExport(
+                                                jobPage, index,
+                                                numbered: _settings
+                                                    .numberedExportNames,
+                                                fileNameOverride:
+                                                    fileNamesByIndex[index],
+                                                frozenStyles: frozenStyles);
+                                        await writeExportImage(
+                                            'browser-download:manual',
+                                            rendered.fileName,
+                                            rendered.bytes,
+                                            overwrite: true);
+                                      } catch (error) {
+                                        if (mounted) {
+                                          ScaffoldMessenger.of(context)
+                                              .showSnackBar(SnackBar(
+                                                  content: Text(
+                                                      '单张导出失败：$error')));
+                                        }
+                                      } finally {
+                                        jobPage.dispose();
                                       }
-                                    } finally {
-                                      jobPage.dispose();
-                                    }
+                                    }();
+                                    inFlightExports.add(job);
+                                    unawaited(
+                                      job.whenComplete(
+                                        () => inFlightExports.remove(job),
+                                      ),
+                                    );
                                   }))
                       ])),
                   actions: [
@@ -6867,7 +9222,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                         child: const Text('关闭'))
                   ]));
     } finally {
+      if (inFlightExports.isNotEmpty) {
+        await Future.wait(List.of(inFlightExports))
+            .catchError((_) => const <void>[]);
+      }
       _disposePages(copy);
+      frozenStyles?.dispose();
+      if (ownedSnapshot != null &&
+          identical(_activeExportSnapshot, ownedSnapshot)) {
+        _activeExportSnapshot = null;
+      }
     }
   }
 
@@ -6922,13 +9286,30 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       projectName: _projectName,
       settings: _settings,
       onPersistNamingSettings: (updated) async {
-        final latest = await loadAppSettings();
-        final next = latest.copyWith(exportNaming: updated);
-        await saveAppSettings(next);
+        final next = await updateAppSettings(
+          (latest) => latest.copyWith(exportNaming: updated),
+        );
         if (mounted) {
           setState(() => _settings = _settings.copyWith(
-                aiBubblePolicy: latest.aiBubblePolicy,
-                exportNaming: updated,
+                aiBubblePolicy: next.aiBubblePolicy,
+                exportNaming: next.exportNaming,
+              ));
+        }
+      },
+      onPersistActiveRule: (activePresetId, activeRule) async {
+        final next = await updateAppSettings(
+          (latest) => latest.copyWith(
+            exportNaming: latest.exportNaming.copyWith(
+              activePresetId: activePresetId,
+              clearActivePresetId: activePresetId == null,
+              activeRule: activeRule,
+            ),
+          ),
+        );
+        if (mounted) {
+          setState(() => _settings = _settings.copyWith(
+                aiBubblePolicy: next.aiBubblePolicy,
+                exportNaming: next.exportNaming,
               ));
         }
       },
@@ -6970,22 +9351,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _saveProject() async {
-    if (_loadFailed) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          _quickFeedback('当前工程加载失败，已禁止覆盖保存原工程'),
-        );
-      }
+    if (_loadFailed || _overwriteSaveBlocked) {
+      _notifyReadOnlyProtectionBlocked();
       return;
     }
-    if (_pages.isEmpty && !_hadPersistedPages) return;
+    if (_applyingVersionRestore || _switchingProjectLocked) return;
+    if (_pages.isEmpty && !_canPersistEmptyProject) return;
     _finishEdit();
     _autoSaveTimer?.cancel();
     try {
       await _persistLocalProject(
         includeManifest: true,
         recordHistory: true,
-        allowEmpty: _hadPersistedPages,
+        allowEmpty: _canPersistEmptyProject,
       );
       await _saveQueue.flush();
       if (mounted) {
@@ -7001,9 +9379,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _showSavedVersions() async {
+    if (_switchingProjectLocked || _processing || _applyingVersionRestore) {
+      return;
+    }
     try {
       _finishEdit();
-      if (_dirty) await _persistLocalProject(includeManifest: true);
+      if (_dirty && !_loadFailed && !_overwriteSaveBlocked) {
+        await _persistLocalProject(includeManifest: true);
+      }
       await _saveQueue.flush();
       final versions = await listLocalProjectVersions(_activeProjectId);
       if (!mounted) return;
@@ -7040,34 +9423,223 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   ]));
       if (selected == null || !mounted) return;
       final projectId = _activeProjectId;
+      final restoreEpoch = _projectSessionEpoch;
       final bytes = await loadLocalProjectVersion(projectId, selected.id);
       if (bytes == null) throw StateError('版本不存在，当前项目未改动');
       final payload = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
       final isManifest = payload['format'] == 'bubble-caption-studio-manifest';
+      // F20 & L7-06: Decode history candidate with registerEmbedded=false and
+      // guard candidate pages with immediate `try/finally` disposal so any
+      // pre-flush error, switch, or abort can NEVER leak GPU textures.
       final project = isManifest
           ? await decodeProjectManifest(
               bytes,
               (pageId) => loadLocalProjectImage(projectId, pageId),
-              (assetId) => loadLocalProjectAsset(projectId, assetId))
-          : await decodeProject(bytes);
-      if (!mounted || projectId != _activeProjectId) {
-        _disposePages(project.pages);
-        return;
+              (assetId) => loadLocalProjectAsset(projectId, assetId),
+              false,
+            )
+          : await decodeProject(bytes, registerEmbedded: false);
+      var pagesDisposed = false;
+      void disposeCandidatePagesOnce() {
+        if (!pagesDisposed) {
+          pagesDisposed = true;
+          _disposePages(project.pages);
+        }
       }
-      _ensureBubbleIds(project.pages);
-      final document = ProjectDocument.capture(project.pages, _documentAssets,
-          revision: _editRevision,
-          script: buildBcsScript(project.pages),
-          selectedPage: 0,
-          selectedBubble: 0,
-          fonts: project.fonts);
-      _restoredFontRefs.addAll(project.fontAssetReferences);
-      _restoreDocument(document, record: true);
-      _disposePages(project.pages);
-      await _persistLocalProject(includeManifest: true, recordHistory: true);
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(_quickFeedback('已恢复该保存版本；可撤销'));
+
+      try {
+        if (!mounted ||
+            projectId != _activeProjectId ||
+            _projectSessionEpoch != restoreEpoch ||
+            _switchingProjectLocked ||
+            _processing) {
+          return;
+        }
+        // R4-H01: Reject any history candidate with missing or unreadable placed
+        // image assets BEFORE clearing protection or persisting back to disk!
+        if (project.hasIncompleteAssets) {
+          final failedCount = project.failedPlacedImageWarnings.length;
+          throw FormatException(
+            '该历史版本包含 $failedCount 个缺失或损坏的贴图素材，已中止恢复以保护当前工程',
+          );
+        }
+        // H6-03 & H7-02: Drain outgoing dirty edits/autosaves in a bounded loop
+        // BEFORE mutating embedded styles, then re-verify session/epoch/dirty
+        // cleanly before entering the exclusive restore transaction!
+        _autoSaveTimer?.cancel();
+        for (var pass = 0; pass < 4; pass++) {
+          if (_dragMutated) _finishEdit();
+          if (_dirty && !_loadFailed && !_overwriteSaveBlocked) {
+            await _persistLocalProject(
+              includeManifest: true,
+              allowEmpty: _canPersistEmptyProject,
+            );
+          }
+          await _saveQueue.flush();
+          if ((!_dirty && !_dragMutated) || _loadFailed || _overwriteSaveBlocked) break;
+        }
+        if (!mounted ||
+            projectId != _activeProjectId ||
+            _projectSessionEpoch != restoreEpoch ||
+            _switchingProjectLocked ||
+            _processing ||
+            _applyingVersionRestore ||
+            ((_dirty || _dragMutated) && !_loadFailed && !_overwriteSaveBlocked)) {
+          return;
+        }
+        // H11, R4-H01, H-05, H6-03, H7-02 & M6-04: Hold `restoreOwner` lock
+        // across BOTH atomic swap AND initial persistence of the restored
+        // version so Ctrl+Z / exit / MCP mutations can NEVER interleave before
+        // restored version H finishes writing to disk!
+        final restoreOwner =
+            'restore-version:${DateTime.now().microsecondsSinceEpoch}';
+        final restoreDone = Completer<void>();
+        _activeVersionRestore = restoreDone.future;
+        _applyingVersionRestore = true;
+        _autoSaveTimer?.cancel();
+        _projectSessionEpoch++;
+        _acquireSwitchLock(restoreOwner);
+        final beforeEmbedded = _captureEmbeddedStyleState();
+        var documentCommitted = false;
+        try {
+          try {
+            // H9-03 (Round 10): Inspect ALL surviving primary & backup artifacts
+            // independently BEFORE clearing embedded styles or writing manifest!
+            // Missing or confirmed-corrupt candidates are skipped inside the
+            // store helper, while genuine read locks / disk I/O errors propagate
+            // here and abort history recovery cleanly with zero state mutation.
+            final maxPersistedRev =
+                await inspectLocalProjectMaxPersistedRevision(projectId);
+            var minRevision = math.max(_editRevision, project.revision ?? 0);
+            if (maxPersistedRev != null && maxPersistedRev > minRevision) {
+              minRevision = maxPersistedRev;
+            }
+            if (!mounted || projectId != _activeProjectId) {
+              return;
+            }
+            CustomBubbleLibrary.instance.clearEmbeddedStyles();
+            CustomTailLibrary.instance.clearEmbedded();
+            if (project.customBubbleStyles.isNotEmpty) {
+              await CustomBubbleLibrary.instance
+                  .registerEmbeddedStyles(project.customBubbleStyles);
+            }
+            if (project.customTailStyles.isNotEmpty) {
+              await CustomTailLibrary.instance
+                  .registerEmbedded(project.customTailStyles);
+            }
+            if (!mounted || projectId != _activeProjectId) {
+              return;
+            }
+            _originalEmbeddedBubbles
+              ..clear()
+              ..addEntries(
+                  project.customBubbleStyles.map((s) => MapEntry(s.id, s)));
+            _originalEmbeddedTails
+              ..clear()
+              ..addEntries(
+                  project.customTailStyles.map((t) => MapEntry(t.id, t)));
+            _sessionCustomBubbles
+              ..clear()
+              ..addEntries(
+                  project.customBubbleStyles.map((s) => MapEntry(s.id, s)));
+            _sessionCustomTails
+              ..clear()
+              ..addEntries(
+                  project.customTailStyles.map((t) => MapEntry(t.id, t)));
+            _knownSessionCustomStyleIds
+              ..clear()
+              ..addAll(_sessionCustomBubbles.keys)
+              ..addAll(_sessionCustomTails.keys);
+            _loadFailed = false;
+            _overwriteSaveBlocked = false;
+            _overwriteSaveBlockReason = null;
+            _hadPersistedPages = true;
+            _editRevision = minRevision;
+            final afterEmbedded = _captureEmbeddedStyleState();
+            _ensureBubbleIds(project.pages);
+            final document = ProjectDocument.capture(
+                project.pages, _documentAssets,
+                revision: _editRevision,
+                script: buildBcsScript(project.pages),
+                selectedPage: 0,
+                selectedBubble: 0,
+                fonts: project.fonts);
+            _restoredFontRefs.addAll(project.fontAssetReferences);
+            final embeddedChanged =
+                !_sameEmbeddedStyleState(beforeEmbedded, afterEmbedded);
+            if (embeddedChanged) {
+              _embeddedStyleRevision++;
+              _structureDirty = true;
+            }
+            // R3-H05, R4-H01 & M6-04: Pass embedded+protection+loadFailed snapshots
+            // into `_restoreDocument` -> `_history.recordCommand` so undo/redo
+            // restores protection/loadFailed state cleanly.
+            _restoreDocument(
+              document,
+              record: true,
+              beforeEmbeddedState: beforeEmbedded,
+              afterEmbeddedState: afterEmbedded,
+              forceRecordHistory: embeddedChanged,
+            );
+            documentCommitted = true;
+            disposeCandidatePagesOnce();
+          } catch (_) {
+            if (!documentCommitted && mounted) {
+              try {
+                final rollbackBubbles = <String, CustomBubbleStyle>{
+                  ...beforeEmbedded.origBubbles,
+                  ...beforeEmbedded.sessBubbles,
+                };
+                final rollbackTails = <String, CustomTailStyle>{
+                  ...beforeEmbedded.origTails,
+                  ...beforeEmbedded.sessTails,
+                };
+                CustomBubbleLibrary.instance.clearEmbeddedStyles();
+                CustomTailLibrary.instance.clearEmbedded();
+                if (rollbackBubbles.isNotEmpty) {
+                  await CustomBubbleLibrary.instance
+                      .registerEmbeddedStyles(rollbackBubbles.values);
+                }
+                if (rollbackTails.isNotEmpty) {
+                  await CustomTailLibrary.instance
+                      .registerEmbedded(rollbackTails.values);
+                }
+              } catch (_) {}
+            }
+            rethrow;
+          } finally {
+            disposeCandidatePagesOnce();
+            _applyingVersionRestore = false;
+          }
+          if (!documentCommitted || !mounted || projectId != _activeProjectId) {
+            return;
+          }
+          // L8-04: Refresh cover thumbnail from the restored first page BEFORE
+          // persisting so `manifest` + `catalog.json` store the restored cover.
+          await _refreshProjectThumbnail();
+          if (!mounted || projectId != _activeProjectId) {
+            return;
+          }
+          await _persistLocalProject(
+            includeManifest: true,
+            recordHistory: true,
+            allowEmpty: true,
+          );
+          if (mounted) {
+            ScaffoldMessenger.of(context)
+                .showSnackBar(_quickFeedback('已恢复该保存版本；可撤销'));
+          }
+        } finally {
+          _releaseSwitchLock(restoreOwner);
+          if (!restoreDone.isCompleted) {
+            restoreDone.complete();
+          }
+          if (identical(_activeVersionRestore, restoreDone.future)) {
+            _activeVersionRestore = null;
+          }
+        }
+      } finally {
+        disposeCandidatePagesOnce();
       }
     } catch (error) {
       if (mounted) {
@@ -7101,21 +9673,67 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _openProject() async {
-    if (_processing || _exporting) return;
+    if (_processing ||
+        _exporting ||
+        _switchingProjectLocked ||
+        _openingProjectDialog ||
+        _activeOpenProject != null ||
+        McpBridgeController.instance.isClosingWindow) {
+      return;
+    }
+    _openingProjectDialog = true;
+    final startProjectId = _activeProjectId;
+    final startEpoch = _projectSessionEpoch;
     _finishEdit();
     _autoSaveTimer?.cancel();
     ProjectData? decodedProject;
+    final openOwner = 'open-project:${DateTime.now().microsecondsSinceEpoch}';
+    var lockedForOpen = false;
+    Completer<void>? openDone;
     try {
-      if (_dirty && (_pages.isNotEmpty || _hadPersistedPages)) {
+      if (_dirty &&
+          !_loadFailed &&
+          !_overwriteSaveBlocked &&
+          (_pages.isNotEmpty || _canPersistEmptyProject)) {
         await _persistLocalProject(
           includeManifest: true,
-          allowEmpty: _hadPersistedPages,
+          allowEmpty: _canPersistEmptyProject,
         );
       }
       await _saveQueue.flush();
+      if (!mounted ||
+          startProjectId != _activeProjectId ||
+          startEpoch != _projectSessionEpoch ||
+          _switchingProjectLocked ||
+          _processing ||
+          McpBridgeController.instance.isClosingWindow) {
+        return;
+      }
       final file = await openProjectFile();
-      if (file == null || !mounted) return;
-      setState(() => _processing = true);
+      if (file == null ||
+          !mounted ||
+          startProjectId != _activeProjectId ||
+          startEpoch != _projectSessionEpoch ||
+          _switchingProjectLocked ||
+          _processing ||
+          McpBridgeController.instance.isClosingWindow) {
+        return;
+      }
+      // H04, R3-H01, R4-H03 & M7-07: Invalidate session epoch, register
+      // `_activeOpenProject` so close/switch/delete waits for open+initial
+      // persistence, and acquire owner-scoped switch lock BEFORE flushing A.
+      openDone = Completer<void>();
+      _activeOpenProject = openDone.future;
+      _projectSessionEpoch++;
+      _acquireSwitchLock(openOwner);
+      _setProcessing(true);
+      lockedForOpen = true;
+      await _flushBeforeMcpProjectSwitch(
+        lockAfterFlush: true,
+        lockOwner: openOwner,
+        ignoreActiveOpen: openDone.future,
+      );
+      if (!mounted) return;
       // Defer registering embedded styles until the switch commits so we never
       // corrupt the active project on failure or immediately wipe new styles.
       final project = decodedProject =
@@ -7123,7 +9741,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       final thumbnail = project.pages.isEmpty
           ? null
           : await encodeThumbnailBase64(project.pages.first.image);
-      _ensureBubbleIds(project.pages);
       if (!mounted) {
         _disposePages(project.pages);
         decodedProject = null;
@@ -7133,6 +9750,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           .replaceFirst(RegExp(r'\.bcs\.json$', caseSensitive: false), '')
           .replaceFirst(RegExp(r'\.[^.]+$'), '');
       final newProject = await createLocalProject(cleanProjectName);
+      final openedProjectGen = await readLocalProjectGeneration(newProject.id);
       if (!mounted) {
         _disposePages(project.pages);
         decodedProject = null;
@@ -7145,7 +9763,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _pendingBefore = null;
       _document = null;
       _lastSavedCheckpoint = null;
+      _lastSavedCheckpointEmbedded = null;
       _previousSavedCheckpoint = null;
+      _previousSavedCheckpointEmbedded = null;
       _documentAssets.dispose();
       _storedFontAssets.clear();
       _fontStorageReferences.clear();
@@ -7154,25 +9774,58 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _persistedAssetKeys.clear();
       _multiSelected.clear();
       _lastHistorySnapshotAt = null;
-      CustomBubbleLibrary.instance.clearEmbeddedStyles();
-      CustomTailLibrary.instance.clearEmbedded();
-      if (project.customBubbleStyles.isNotEmpty) {
-        await CustomBubbleLibrary.instance
-            .registerEmbeddedStyles(project.customBubbleStyles);
-      }
-      if (project.customTailStyles.isNotEmpty) {
-        await CustomTailLibrary.instance
-            .registerEmbedded(project.customTailStyles);
+      _applyingVersionRestore = true;
+      try {
+        CustomBubbleLibrary.instance.clearEmbeddedStyles();
+        CustomTailLibrary.instance.clearEmbedded();
+        if (project.customBubbleStyles.isNotEmpty) {
+          await CustomBubbleLibrary.instance
+              .registerEmbeddedStyles(project.customBubbleStyles);
+        }
+        if (project.customTailStyles.isNotEmpty) {
+          await CustomTailLibrary.instance
+              .registerEmbedded(project.customTailStyles);
+        }
+      } finally {
+        _applyingVersionRestore = false;
       }
       if (!mounted) {
         _disposePages(project.pages);
         decodedProject = null;
         return;
       }
+      _projectSessionEpoch++;
+      // M9-02 (Round 12): Isolate bubble retirement/reservation sets, deletion
+      // generations, and sequence counters per project session once the new
+      // project commits takeover, THEN normalize incoming pages' bubble IDs
+      // against the fresh session!
+      _resetProjectBubbleSessionTracking();
+      _ensureBubbleIds(project.pages);
+      // H08: Populate BOTH original-embedded and session-embedded maps on Ctrl+O
+      // so temporary global overrides never overwrite original embedded assets.
+      _originalEmbeddedBubbles
+        ..clear()
+        ..addEntries(project.customBubbleStyles.map((s) => MapEntry(s.id, s)));
+      _originalEmbeddedTails
+        ..clear()
+        ..addEntries(project.customTailStyles.map((t) => MapEntry(t.id, t)));
+      _sessionCustomBubbles
+        ..clear()
+        ..addEntries(project.customBubbleStyles.map((s) => MapEntry(s.id, s)));
+      _sessionCustomTails
+        ..clear()
+        ..addEntries(project.customTailStyles.map((t) => MapEntry(t.id, t)));
+      _knownSessionCustomStyleIds
+        ..clear()
+        ..addAll(_sessionCustomBubbles.keys)
+        ..addAll(_sessionCustomTails.keys);
+      _retainSessionCustomStyles(project.pages);
       _clearActiveSourceImage(clearCache: true);
       _canvasTransformController.value = Matrix4.identity();
       setState(() {
         _activeProjectId = newProject.id;
+        _boundProjectGenerationId = newProject.id;
+        _boundProjectGeneration = openedProjectGen;
         _projectName = newProject.name;
         _fontBytes
           ..clear()
@@ -7193,10 +9846,20 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         _canvasSelection = _CanvasSelection.none;
         _selectionVisible = false;
         _tailEditMode = false;
-        _hadPersistedPages = _pages.isNotEmpty;
+        // M6-03: A valid opened project (including `allowEmptyPages: true` with
+        // 0 pages) has been created in the local catalog and must be allowed to
+        // persist and drain cleanly before returning to the Project Hub.
+        _hadPersistedPages = true;
+        _allowEmptyProjectPersist = true;
         _structureDirty = true;
         _isDemoProject = false;
         _loadFailed = false;
+        _overwriteSaveBlocked = project.hasIncompleteAssets;
+        _overwriteSaveBlockReason = project.hasIncompleteAssets
+            ? '导入的工程文件包含无法读取的贴图素材，已暂停覆盖保存'
+            : null;
+        _embeddedStyleRevision = 0;
+        _persistedEmbeddedStyleRevision = 0;
         _processing = false;
         _markDirty();
         _history.clear();
@@ -7204,19 +9867,30 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       unawaited(_loadSelectedPageSource());
       _disposePagesSafely(replacedPages);
       decodedProject = null;
-      await _persistLocalProject(
-        forceFull: true,
-        includeManifest: true,
-        recordHistory: true,
-      );
+      if (!project.hasIncompleteAssets) {
+        await _persistLocalProject(
+          forceFull: true,
+          includeManifest: true,
+          recordHistory: true,
+          allowEmpty: true,
+        );
+      }
+      if (lockedForOpen) {
+        lockedForOpen = false;
+        _releaseSwitchLock(openOwner);
+      }
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(_quickFeedback('已打开工程：${file.name}'));
     } catch (error) {
       if (decodedProject != null) _disposePages(decodedProject.pages);
+      if (lockedForOpen) {
+        lockedForOpen = false;
+        _releaseSwitchLock(openOwner);
+      }
+      _setProcessing(false);
       if (!mounted) return;
-      setState(() => _processing = false);
       showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
@@ -7230,10 +9904,26 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ],
         ),
       );
+    } finally {
+      if (lockedForOpen) {
+        lockedForOpen = false;
+        _releaseSwitchLock(openOwner);
+      }
+      if (openDone != null && !openDone.isCompleted) {
+        openDone.complete();
+      }
+      if (openDone != null && identical(_activeOpenProject, openDone.future)) {
+        _activeOpenProject = null;
+      }
+      _openingProjectDialog = false;
     }
   }
 
   Future<void> _showScriptEditor() async {
+    if (_isReadOnlyProtected) {
+      _notifyReadOnlyProtectionBlocked();
+      return;
+    }
     _finishEdit();
     final baselineScript = buildBcsScript(_pages);
     final baselinePageIds = [for (final p in _pages) p.pageId];
@@ -7352,6 +10042,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           );
                           return;
                         }
+                        if (_isReadOnlyProtected) {
+                          _notifyReadOnlyProtectionBlocked();
+                          return;
+                        }
                         final previousLiveScript = _script.text;
                         deferredWarnings.clear();
                         _remember(label: '应用字幕脚本');
@@ -7398,7 +10092,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         );
       }
       try {
-        setState(() => _processing = true);
+        _setProcessing(true);
         await _resolveDocumentFonts();
         final customIds = <String>{
           for (final p in _pages)
@@ -7452,7 +10146,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           );
         }
       } finally {
-        if (mounted && _processing) setState(() => _processing = false);
+        _setProcessing(false);
       }
     } finally {
       // Controller ownership ends when the route transition completes.
@@ -7966,24 +10660,44 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       child: CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.keyS, control: true): () {
-          if (!_processing && !_exporting) _saveProject();
+          if (!_processing && !_exporting && !_switchingProjectLocked) {
+            _saveProject();
+          }
         },
         const SingleActivator(LogicalKeyboardKey.keyO, control: true): () {
-          if (!_processing && !_exporting) _openProject();
+          if (!_processing && !_exporting && !_switchingProjectLocked) {
+            _openProject();
+          }
         },
         const SingleActivator(LogicalKeyboardKey.keyZ, control: true): () {
-          if (!_processing && !_exporting && !_isTextInputFocused()) _undo();
+          if (!_processing &&
+              !_exporting &&
+              !_switchingProjectLocked &&
+              !_isTextInputFocused()) {
+            _undo();
+          }
         },
         const SingleActivator(LogicalKeyboardKey.keyY, control: true): () {
-          if (!_processing && !_exporting && !_isTextInputFocused()) _redo();
+          if (!_processing &&
+              !_exporting &&
+              !_switchingProjectLocked &&
+              !_isTextInputFocused()) {
+            _redo();
+          }
         },
         const SingleActivator(LogicalKeyboardKey.keyD, control: true): () {
-          if (!_processing && !_exporting && !_isTextInputFocused()) {
+          if (!_processing &&
+              !_exporting &&
+              !_switchingProjectLocked &&
+              !_isTextInputFocused()) {
             _duplicateSelection();
           }
         },
         const SingleActivator(LogicalKeyboardKey.delete): () {
-          if (!_processing && !_exporting && !_isTextInputFocused()) {
+          if (!_processing &&
+              !_exporting &&
+              !_switchingProjectLocked &&
+              !_isTextInputFocused()) {
             _deleteSelection();
           }
         },
@@ -7993,17 +10707,29 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           }
         },
         const SingleActivator(LogicalKeyboardKey.keyZ, meta: true): () {
-          if (!_processing && !_exporting && !_isTextInputFocused()) _undo();
+          if (!_processing &&
+              !_exporting &&
+              !_switchingProjectLocked &&
+              !_isTextInputFocused()) {
+            _undo();
+          }
         },
         const SingleActivator(LogicalKeyboardKey.keyZ,
             control: true, shift: true): () {
-          if (!_processing && !_exporting && !_isTextInputFocused()) _redo();
+          if (!_processing &&
+              !_exporting &&
+              !_switchingProjectLocked &&
+              !_isTextInputFocused()) {
+            _redo();
+          }
         },
       },
       child: Focus(
         focusNode: _commandFocus,
         autofocus: true,
-        child: Scaffold(
+        child: AbsorbPointer(
+          absorbing: _switchingProjectLocked,
+          child: Scaffold(
           bottomNavigationBar:
               portrait && !_processing ? _mobileNavigationBar() : null,
           body: SafeArea(
@@ -8013,6 +10739,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     children: [
                       desktop ? _header(true) : _mobileHeader(portrait),
                       const Divider(height: 1),
+                      if (_overwriteSaveBlocked ||
+                          (_loadFailed && !_loadFailedDialogOpen))
+                        _readOnlyProtectionBanner(),
                       Expanded(
                         child: switch (layoutMode) {
                           WorkspaceLayoutMode.desktop => _desktopBody(),
@@ -8026,6 +10755,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   ),
           ),
         ),
+      ),
       ),
     ),
     );
@@ -8439,7 +11169,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 ),
                 PopupMenuItem(
                     value: 'versions',
-                    enabled: _pages.isNotEmpty,
+                    enabled: _pages.isNotEmpty ||
+                        _hadPersistedPages ||
+                        _loadFailed ||
+                        _overwriteSaveBlocked,
                     child: ListTile(
                         leading: const Icon(Icons.history),
                         title: LText('保存版本历史'))),
@@ -8487,6 +11220,75 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         ),
       );
 
+  Widget _readOnlyProtectionBanner() => Material(
+        key: const ValueKey('workspace-readonly-protection-banner'),
+        color: AppColors.warning.withValues(alpha: 0.14),
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          decoration: BoxDecoration(
+            border: Border(
+              bottom: BorderSide(
+                color: AppColors.warning.withValues(alpha: 0.45),
+              ),
+            ),
+          ),
+          child: Wrap(
+            spacing: 10,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              const Icon(
+                Icons.shield_outlined,
+                size: 18,
+                color: AppColors.warning,
+              ),
+              Text(
+                _overwriteSaveBlockReason ??
+                    '当前工程存在读取异常，已进入只读保护模式（禁止编辑与覆盖原工程）',
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              if (_pages.isNotEmpty)
+                FilledButton.tonalIcon(
+                  onPressed: _exportProjectCopy,
+                  icon: const Icon(Icons.save_as_outlined, size: 15),
+                  label: LText('另存工程副本'),
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                ),
+              FilledButton.tonalIcon(
+                onPressed: _showSavedVersions,
+                icon: const Icon(Icons.history, size: 15),
+                label: LText('恢复历史版本'),
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+              ),
+              OutlinedButton.icon(
+                onPressed: _returnToProjects,
+                icon: const Icon(Icons.home_outlined, size: 15),
+                label: LText('返回项目中心'),
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+
+  Widget _maybeReadOnlyInspector(Widget child) {
+    if (!_isReadOnlyProtected) return child;
+    return AbsorbPointer(
+      absorbing: true,
+      child: Opacity(opacity: 0.62, child: child),
+    );
+  }
+
   Widget _desktopBody() => Row(
         children: [
           RepaintBoundary(
@@ -8511,10 +11313,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 ),
                 child: ValueListenableBuilder<int>(
                   valueListenable: _inspectorUiRevision,
-                  builder: (context, _, __) =>
-                      _canvasSelection == _CanvasSelection.image
-                          ? _imageInspector()
-                          : _inspector(),
+                  builder: (context, _, __) => _maybeReadOnlyInspector(
+                    _canvasSelection == _CanvasSelection.image
+                        ? _imageInspector()
+                        : _inspector(),
+                  ),
                 ),
               ),
             ),
@@ -8545,10 +11348,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   width: inspectorWidth,
                   child: ValueListenableBuilder<int>(
                     valueListenable: _inspectorUiRevision,
-                    builder: (context, _, __) =>
-                        _canvasSelection == _CanvasSelection.image
-                            ? _imageInspector(compact: true, allowClose: false)
-                            : _inspector(compact: true, allowClose: false),
+                    builder: (context, _, __) => _maybeReadOnlyInspector(
+                      _canvasSelection == _CanvasSelection.image
+                          ? _imageInspector(compact: true, allowClose: false)
+                          : _inspector(compact: true, allowClose: false),
+                    ),
                   ),
                 ),
               ),
@@ -8656,17 +11460,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               _inspectorUiRevision,
             ]),
             builder: (context, child) => _mobileSheet(
-                  child: _canvasSelection == _CanvasSelection.image
-                      ? _imageInspector(
-                          compact: true,
-                          controller: controller,
-                          onClose: () => Navigator.pop(sheetContext),
-                        )
-                      : _inspector(
-                          compact: true,
-                          controller: controller,
-                          onClose: () => Navigator.pop(sheetContext),
-                        ),
+                child: _maybeReadOnlyInspector(
+                    _canvasSelection == _CanvasSelection.image
+                        ? _imageInspector(
+                            compact: true,
+                            controller: controller,
+                            onClose: () => Navigator.pop(sheetContext),
+                          )
+                        : _inspector(
+                            compact: true,
+                            controller: controller,
+                            onClose: () => Navigator.pop(sheetContext),
+                          ),
+                  ),
                 )),
       ),
     );
@@ -8837,9 +11643,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                       Icons.more_vert,
                                       color: AppColors.muted,
                                     ),
-                                    onSelected: (value) =>
-                                        _handlePageAction(index, value),
-                                    itemBuilder: (_) => _pageActionMenuItems(),
+                                    onSelected: _handleFrozenPageActionPayload,
+                                    itemBuilder: (_) => _pageActionMenuItems(
+                                      freezeForPageId: page.pageId,
+                                    ),
                                   ),
                                 ),
                               ],
@@ -9070,10 +11877,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                           Icons.more_vert,
                                           color: AppColors.muted,
                                         ),
-                                        onSelected: (value) =>
-                                            _handlePageAction(index, value),
+                                        onSelected:
+                                            _handleFrozenPageActionPayload,
                                         itemBuilder: (_) =>
-                                            _pageActionMenuItems(),
+                                            _pageActionMenuItems(
+                                          freezeForPageId: page.pageId,
+                                        ),
                                       ),
                                     ),
                                   ],
@@ -9160,43 +11969,50 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   position: PopupMenuPosition.under,
                   offset: const Offset(0, 4),
                   tooltip: tr('更多图片选项'),
-                  onSelected: (value) {
-                    if (value == 'replace_all') {
-                      _pickImages(replaceProject: true);
-                    } else if (_pages.isNotEmpty) {
-                      final currentIndex =
-                          _selectedPage.clamp(0, _pages.length - 1);
-                      _handlePageAction(currentIndex, value);
-                    }
-                  },
-                  itemBuilder: (context) => [
-                    if (_pages.isNotEmpty) ...[
-                      PopupMenuItem(
-                        value: 'insert_before',
-                        child: LText('在当前图前插入图片'),
-                      ),
-                      PopupMenuItem(
-                        value: 'insert_after',
-                        child: LText('在当前图后插入图片'),
-                      ),
-                      PopupMenuItem(
-                        value: 'replace',
-                        child: LText('替换当前图片'),
-                      ),
-                      PopupMenuItem(
-                        value: 'delete',
-                        child: LText(
-                          '删除当前图片',
-                          style: const TextStyle(color: AppColors.warning),
+                  onSelected: _handleFrozenPageActionPayload,
+                  itemBuilder: (context) {
+                    final currentPageId = _page?.pageId ?? '';
+                    return [
+                      if (_pages.isNotEmpty) ...[
+                        PopupMenuItem(
+                          value: _encodeFrozenPageAction(
+                            'insert_before',
+                            currentPageId,
+                          ),
+                          child: LText('在当前图前插入图片'),
                         ),
+                        PopupMenuItem(
+                          value: _encodeFrozenPageAction(
+                            'insert_after',
+                            currentPageId,
+                          ),
+                          child: LText('在当前图后插入图片'),
+                        ),
+                        PopupMenuItem(
+                          value: _encodeFrozenPageAction(
+                            'replace',
+                            currentPageId,
+                          ),
+                          child: LText('替换当前图片'),
+                        ),
+                        PopupMenuItem(
+                          value: _encodeFrozenPageAction(
+                            'delete',
+                            currentPageId,
+                          ),
+                          child: LText(
+                            '删除当前图片',
+                            style: const TextStyle(color: AppColors.warning),
+                          ),
+                        ),
+                        const PopupMenuDivider(),
+                      ],
+                      PopupMenuItem(
+                        value: 'replace_all',
+                        child: LText('清空图片并重新导入'),
                       ),
-                      const PopupMenuDivider(),
-                    ],
-                    PopupMenuItem(
-                      value: 'replace_all',
-                      child: LText('清空图片并重新导入'),
-                    ),
-                  ],
+                    ];
+                  },
                 ),
                 Expanded(
                   child: FilledButton.tonalIcon(
@@ -9285,7 +12101,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   constraints: compactBtnConstraints,
                   onPressed: () => setState(() {
                     _showRendered = !_showRendered;
-                    if (!_showRendered) _tailEditMode = false;
+                    if (!_showRendered && _tailEditMode) {
+                      _tailEditMode = false;
+                      _tailEditModeEpoch++;
+                      _clearTailTipTapRecord();
+                    }
                   }),
                   tooltip: tr(_showRendered ? '查看原图' : '查看渲染'),
                   icon: Icon(
@@ -9478,7 +12298,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           TextButton(
                             onPressed: () => setState(() {
                               _showRendered = false;
-                              _tailEditMode = false;
+                              if (_tailEditMode) {
+                                _tailEditMode = false;
+                                _tailEditModeEpoch++;
+                                _clearTailTipTapRecord();
+                              }
                             }),
                             style: TextButton.styleFrom(
                               foregroundColor: !_showRendered
@@ -9494,7 +12318,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                             value: _showRendered,
                             onChanged: (value) => setState(() {
                               _showRendered = value;
-                              if (!value) _tailEditMode = false;
+                              if (!value && _tailEditMode) {
+                                _tailEditMode = false;
+                                _tailEditModeEpoch++;
+                                _clearTailTipTapRecord();
+                              }
                             }),
                           ),
                           TextButton(
@@ -10075,10 +12903,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     }
                     setState(() {
                       _selectionVisible = false;
-                      _tailEditMode = false;
+                      if (_tailEditMode) {
+                        _tailEditMode = false;
+                        _tailEditModeEpoch++;
+                      }
                       _canvasSelection = _CanvasSelection.none;
                       _dragMode = null;
                       _hoverMode = null;
+                      _bumpSelectionMutationEpoch();
                     });
                     updateCanvasCursor();
                     return;
@@ -10089,8 +12921,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           ? _selectedBubble == interaction.$2
                           : _selectedImage == interaction.$2);
                   if (alreadySelected) {
-                    if (beginDrag) {
+                    if (beginDrag && !_isReadOnlyProtected) {
                       _dragMode = interaction.$3;
+                      _dragPageId = page.pageId;
+                      _dragTargetType = interaction.$1;
+                      _dragTargetId = interaction.$1 == _CanvasSelection.bubble
+                          ? page.placements[interaction.$2].caption.bubbleId
+                          : page.placedImages[interaction.$2].id;
+                      _dragGestureEpoch = _canvasGestureEpoch;
                       _hoverMode = interaction.$3;
                       updateCanvasCursor();
                     }
@@ -10104,10 +12942,20 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       _selectedImage = interaction.$2;
                     }
                     _selectionVisible = true;
-                    _tailEditMode = false;
+                    if (_tailEditMode) {
+                      _tailEditMode = false;
+                      _tailEditModeEpoch++;
+                    }
+                    _bumpSelectionMutationEpoch();
                     _inspectorVisible = true;
-                    if (beginDrag) {
+                    if (beginDrag && !_isReadOnlyProtected) {
                       _dragMode = interaction.$3;
+                      _dragPageId = page.pageId;
+                      _dragTargetType = interaction.$1;
+                      _dragTargetId = interaction.$1 == _CanvasSelection.bubble
+                          ? page.placements[interaction.$2].caption.bubbleId
+                          : page.placedImages[interaction.$2].id;
+                      _dragGestureEpoch = _canvasGestureEpoch;
                       _hoverMode = interaction.$3;
                     }
                   });
@@ -10159,49 +13007,203 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                               child: Listener(
                             behavior: HitTestBehavior.opaque,
                             onPointerDown: (event) {
+                              // M9-03 (Round 11): Track every pressed pointer
+                              // individually. If a second pointer touches down
+                              // while an earlier (or invalidated) pointer is
+                              // still held, invalidate the whole gesture until
+                              // ALL pointers are released so an old pointer can
+                              // NEVER borrow a newer pointer's binding!
+                              _downCanvasPointers.add(event.pointer);
                               _suppressNextTapUp = false;
+                              if (_downCanvasPointers.length > 1 ||
+                                  _invalidatedCanvasPointers.isNotEmpty) {
+                                _cancelActiveDrag();
+                                _suppressNextTapUp = true;
+                                return;
+                              }
+                              _lastTapDownValid = true;
                               if (isTailModeBodyShield(event.localPosition)) {
+                                _clearTailTipTapRecord();
+                                _pointerBindings[event.pointer] = (
+                                  epoch: _canvasGestureEpoch,
+                                  pageId: page.pageId,
+                                  targetType: null,
+                                  targetId: null,
+                                  startedOnEmptyCanvas: false,
+                                );
                                 return;
                               }
                               final hit = interactionAt(event.localPosition);
+                              _pointerBindings[event.pointer] = (
+                                epoch: _canvasGestureEpoch,
+                                pageId: page.pageId,
+                                targetType: hit?.$1,
+                                targetId: hit == null
+                                    ? null
+                                    : (hit.$1 == _CanvasSelection.bubble
+                                        ? page.placements[hit.$2].caption
+                                            .bubbleId
+                                        : page.placedImages[hit.$2].id),
+                                startedOnEmptyCanvas: hit == null,
+                              );
                               if (hit != null &&
                                   hit.$1 == _CanvasSelection.bubble &&
                                   hit.$3 == _DragMode.tailTip) {
+                                final current = page.placements[hit.$2];
+                                final bid = current.caption.bubbleId;
+                                final delGen =
+                                    _bubbleRemovalGeneration[bid] ?? 0;
                                 final now = DateTime.now();
-                                if (_lastTailTipTapAt != null &&
-                                    now.difference(_lastTailTipTapAt!) <
-                                        const Duration(milliseconds: 340)) {
-                                  _lastTailTipTapAt = null;
-                                  _suppressNextTapUp = true;
-                                  final current =
-                                      page.placements[hit.$2];
-                                  _replaceBubble(
-                                    current.copyWith(
-                                      tailTipOffsetX: null,
-                                      tailTipOffsetY: null,
-                                      tailBaseAngle: null,
-                                      tailBend: TextStyleLimits.defaultTailBend,
-                                      tailWidth:
-                                          TextStyleLimits.defaultTailWidth,
-                                      tailLength:
-                                          TextStyleLimits.defaultTailLength,
-                                    ),
-                                    remember: true,
-                                  );
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    _quickFeedback('已双击重置尾巴为默认形态'),
-                                  );
-                                  return;
-                                }
-                                _lastTailTipTapAt = now;
+                                final prevTap = _lastCompletedTailTipTap;
+                                final matchesPrevTap = !_isReadOnlyProtected &&
+                                    prevTap != null &&
+                                    prevTap.projectId == _activeProjectId &&
+                                    prevTap.projectEpoch ==
+                                        _projectSessionEpoch &&
+                                    prevTap.pageId == page.pageId &&
+                                    prevTap.bubbleId == bid &&
+                                    prevTap.delGen == delGen &&
+                                    prevTap.selectionEpoch ==
+                                        _selectionMutationEpoch &&
+                                    prevTap.tailEditEpoch ==
+                                        _tailEditModeEpoch &&
+                                    now.difference(prevTap.completedAt) <
+                                        const Duration(milliseconds: 340);
+                                _lastCompletedTailTipTap = null;
+                                _pendingTailTipTapPointers[event.pointer] = (
+                                  projectId: _activeProjectId,
+                                  projectEpoch: _projectSessionEpoch,
+                                  pageId: page.pageId,
+                                  bubbleId: bid,
+                                  delGen: delGen,
+                                  selectionEpoch: _selectionMutationEpoch,
+                                  tailEditEpoch: _tailEditModeEpoch,
+                                  downLocalPos: event.localPosition,
+                                  downAt: now,
+                                  isSecondTap: matchesPrevTap,
+                                );
+                              } else {
+                                _clearTailTipTapRecord();
                               }
                               _suppressNextTapUp = true;
                               applyPointerSelection(hit);
+                            },
+                            onPointerMove: (event) {
+                              _lastMovedCanvasPointer = event.pointer;
+                              final pendingTip =
+                                  _pendingTailTipTapPointers[event.pointer];
+                              if (pendingTip != null &&
+                                  (event.localPosition -
+                                              pendingTip.downLocalPos)
+                                          .distance >
+                                      10.0) {
+                                _pendingTailTipTapPointers
+                                    .remove(event.pointer);
+                              }
+                            },
+                            onPointerUp: (event) {
+                              final wasInvalidated = _invalidatedCanvasPointers
+                                  .contains(event.pointer);
+                              final pendingTip = _pendingTailTipTapPointers
+                                  .remove(event.pointer);
+                              final pointerCountBeforeUp =
+                                  _downCanvasPointers.length;
+                              _downCanvasPointers.remove(event.pointer);
+                              _invalidatedCanvasPointers.remove(event.pointer);
+                              _pointerBindings.remove(event.pointer);
+                              if (_lastMovedCanvasPointer == event.pointer) {
+                                _lastMovedCanvasPointer = null;
+                              }
+                              if (_dragPointerId == event.pointer) {
+                                _dragPointerId = null;
+                              }
+                              if (pendingTip != null &&
+                                  !wasInvalidated &&
+                                  _dragMode == null &&
+                                  pointerCountBeforeUp == 1 &&
+                                  (event.localPosition -
+                                              pendingTip.downLocalPos)
+                                          .distance <=
+                                      10.0 &&
+                                  pendingTip.projectId == _activeProjectId &&
+                                  pendingTip.projectEpoch ==
+                                      _projectSessionEpoch &&
+                                  _page?.pageId == pendingTip.pageId &&
+                                  _bubble?.caption.bubbleId ==
+                                      pendingTip.bubbleId &&
+                                  (_bubbleRemovalGeneration[
+                                              pendingTip.bubbleId] ??
+                                          0) ==
+                                      pendingTip.delGen &&
+                                  pendingTip.selectionEpoch ==
+                                      _selectionMutationEpoch &&
+                                  pendingTip.tailEditEpoch ==
+                                      _tailEditModeEpoch) {
+                                final now = DateTime.now();
+                                if (pendingTip.isSecondTap) {
+                                  if (!_isReadOnlyProtected &&
+                                      now.difference(pendingTip.downAt) <
+                                          const Duration(milliseconds: 340)) {
+                                    final liveBubble = _bubble;
+                                    if (liveBubble != null &&
+                                        liveBubble.caption.bubbleId ==
+                                            pendingTip.bubbleId) {
+                                      _clearTailTipTapRecord();
+                                      _replaceBubble(
+                                        liveBubble.copyWith(
+                                          tailTipOffsetX: null,
+                                          tailTipOffsetY: null,
+                                          tailBaseAngle: null,
+                                          tailBend:
+                                              TextStyleLimits.defaultTailBend,
+                                          tailWidth:
+                                              TextStyleLimits.defaultTailWidth,
+                                          tailLength:
+                                              TextStyleLimits.defaultTailLength,
+                                        ),
+                                        remember: true,
+                                      );
+                                      ScaffoldMessenger.of(context)
+                                          .showSnackBar(
+                                        _quickFeedback('已双击重置尾巴为默认形态'),
+                                      );
+                                    }
+                                  }
+                                } else {
+                                  _lastCompletedTailTipTap = (
+                                    completedAt: now,
+                                    projectId: pendingTip.projectId,
+                                    projectEpoch: pendingTip.projectEpoch,
+                                    pageId: pendingTip.pageId,
+                                    bubbleId: pendingTip.bubbleId,
+                                    delGen: pendingTip.delGen,
+                                    selectionEpoch: pendingTip.selectionEpoch,
+                                    tailEditEpoch: pendingTip.tailEditEpoch,
+                                  );
+                                }
+                              }
+                            },
+                            onPointerCancel: (event) {
+                              _pendingTailTipTapPointers.remove(event.pointer);
+                              _downCanvasPointers.remove(event.pointer);
+                              _invalidatedCanvasPointers.remove(event.pointer);
+                              _pointerBindings.remove(event.pointer);
+                              if (_lastMovedCanvasPointer == event.pointer) {
+                                _lastMovedCanvasPointer = null;
+                              }
+                              // Cancel any active drag, tail-tip tap state, and
+                              // invalidate any remaining held pointers until all release.
+                              _cancelActiveDrag();
                             },
                             child: GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           dragStartBehavior: DragStartBehavior.down,
                           onTapUp: (details) {
+                            if (!_lastTapDownValid ||
+                                _invalidatedCanvasPointers.isNotEmpty) {
+                              _suppressNextTapUp = false;
+                              return;
+                            }
                             if (_suppressNextTapUp) {
                               _suppressNextTapUp = false;
                               return;
@@ -10214,8 +13216,27 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                             );
                           },
                           onPanStart: (details) {
+                            // M9-03 (Round 11): Verify the EXACT moving pointer
+                            // is the sole valid pressed pointer and matches the
+                            // active gesture epoch, pageId, and target identity.
+                            if (_downCanvasPointers.length != 1 ||
+                                _invalidatedCanvasPointers.isNotEmpty) {
+                              return;
+                            }
+                            final ptr = _lastMovedCanvasPointer ??
+                                _downCanvasPointers.single;
+                            if (_invalidatedCanvasPointers.contains(ptr)) {
+                              return;
+                            }
+                            final binding = _pointerBindings[ptr];
+                            if (binding == null ||
+                                binding.epoch != _canvasGestureEpoch ||
+                                binding.pageId != page.pageId) {
+                              return;
+                            }
                             _suppressNextTapUp = false;
-                            _lastTailTipTapAt = null;
+                            _clearTailTipTapRecord();
+                            _invalidateActiveSliderDrag();
                             if (isTailModeBodyShield(details.localPosition)) {
                               return;
                             }
@@ -10223,10 +13244,21 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                               details.localPosition,
                             );
                             if (interaction == null) return;
+                            final panTargetId =
+                                interaction.$1 == _CanvasSelection.bubble
+                                    ? page.placements[interaction.$2].caption
+                                        .bubbleId
+                                    : page.placedImages[interaction.$2].id;
+                            if (binding.targetType != interaction.$1 ||
+                                binding.targetId != panTargetId) {
+                              return;
+                            }
+                            _dragPointerId = ptr;
                             applyPointerSelection(
                               interaction,
                               beginDrag: true,
                             );
+                            if (_isReadOnlyProtected) return;
                             _finishEdit();
                             _commandGroup =
                                 'drag:${page.pageId}:$_selectedBubble:$_selectedImage';
@@ -10234,7 +13266,53 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           },
                           onPanUpdate: (details) {
                             final mode = _dragMode;
+                            // M9-03 (Round 11): Abort stale drag immediately if
+                            // another/invalidated pointer moved, gesture epoch,
+                            // page, object type (bubble vs image), or target ID
+                            // changed mid-gesture!
+                            if (mode != null &&
+                                (_downCanvasPointers.length != 1 ||
+                                    _invalidatedCanvasPointers.isNotEmpty ||
+                                    _dragPointerId == null ||
+                                    (_lastMovedCanvasPointer != null &&
+                                        _lastMovedCanvasPointer !=
+                                            _dragPointerId) ||
+                                    _dragGestureEpoch != _canvasGestureEpoch ||
+                                    _dragPageId != page.pageId ||
+                                    _dragTargetType == null ||
+                                    _canvasSelection == _CanvasSelection.none ||
+                                    _canvasSelection != _dragTargetType ||
+                                    (_canvasSelection ==
+                                            _CanvasSelection.bubble &&
+                                        _bubble?.caption.bubbleId !=
+                                            _dragTargetId) ||
+                                    (_canvasSelection ==
+                                            _CanvasSelection.image &&
+                                        _placedImage?.id != _dragTargetId))) {
+                              _cancelActiveDrag();
+                              return;
+                            }
                             if (mode == null) {
+                              // Round 12: Never let an invalidated/stale pointer
+                              // (e.g. downed on a bubble deleted mid-gesture)
+                              // fall through into zoomed canvas panning!
+                              final panPtr = _lastMovedCanvasPointer ??
+                                  (_downCanvasPointers.length == 1
+                                      ? _downCanvasPointers.single
+                                      : null);
+                              final panBinding = panPtr == null
+                                  ? null
+                                  : _pointerBindings[panPtr];
+                              if (_downCanvasPointers.length != 1 ||
+                                  _invalidatedCanvasPointers.isNotEmpty ||
+                                  panPtr == null ||
+                                  _invalidatedCanvasPointers.contains(panPtr) ||
+                                  panBinding == null ||
+                                  !panBinding.startedOnEmptyCanvas ||
+                                  panBinding.epoch != _canvasGestureEpoch ||
+                                  panBinding.pageId != page.pageId) {
+                                return;
+                              }
                               final scale = _canvasTransformController.value
                                   .getMaxScaleOnAxis();
                               if (scale > 1.001) {
@@ -10646,13 +13724,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           },
                           onPanEnd: (_) {
                             _finishEdit();
-                            _dragMode = null;
+                            _cancelActiveDrag();
                             updateCanvasCursor();
                           },
                           onPanCancel: () {
-                            _finishEdit();
-                            _dragMode = null;
-                            updateCanvasCursor();
+                            if (_dragMode != null || _dragPointerId != null) {
+                              _finishEdit();
+                              _cancelActiveDrag();
+                              updateCanvasCursor();
+                            }
                           },
                           child: SizedBox(
                             width: width,
@@ -11286,13 +14366,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                   ),
                                 ),
                                 onPressed: () async {
+                                  final pin = _pinCurrentBubbleTarget();
                                   final picked =
                                       await showCustomBubbleManagerDialog(
                                     context,
                                     activeStyleId: bubble.customBubbleStyleId,
                                   );
-                                  if (picked == null || !mounted) return;
-                                  await _applyCustomBubbleCombo(picked);
+                                  if (picked == null || !mounted || pin == null) {
+                                    return;
+                                  }
+                                  await _applyCustomBubbleCombo(
+                                    picked,
+                                    pinnedTarget: pin,
+                                  );
                                 },
                                 icon: const Icon(
                                   Icons.auto_awesome_mosaic_outlined,
@@ -11319,10 +14405,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                       const EdgeInsets.symmetric(horizontal: 8),
                                 ),
                                 onPressed: () async {
+                                  final pin = _pinCurrentBubbleTarget();
                                   final created =
                                       await showBubbleFrameEditorDialog(context);
-                                  if (created == null || !mounted) return;
-                                  await _applyCustomBubbleCombo(created);
+                                  if (created == null || !mounted || pin == null) {
+                                    return;
+                                  }
+                                  await _applyCustomBubbleCombo(
+                                    created,
+                                    pinnedTarget: pin,
+                                  );
                                 },
                                 child: const Icon(Icons.draw_outlined, size: 15),
                               ),
@@ -11602,6 +14694,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                             ),
                                           ),
                                           onPressed: () async {
+                                            final pin = _pinCurrentBubbleTarget();
                                             final messenger =
                                                 ScaffoldMessenger.of(context);
                                             final saved =
@@ -11611,7 +14704,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                             if (saved == null || !mounted) {
                                               return;
                                             }
-                                            final current = _bubble;
+                                            if (pin == null) return;
+                                            final current =
+                                                _resolvePinnedBubbleTarget(pin);
                                             if (current == null || !mounted) {
                                               return;
                                             }
@@ -11656,6 +14751,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                             ),
                                           ),
                                           onPressed: () async {
+                                            final pin = _pinCurrentBubbleTarget();
                                             final saved = activeCustomTail !=
                                                         null &&
                                                     activeCustomTail.isImage
@@ -11672,7 +14768,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                             }
                                             await CustomTailLibrary.instance
                                                 .ensureDecoded(saved);
-                                            final current = _bubble;
+                                            if (pin == null) return;
+                                            final current =
+                                                _resolvePinnedBubbleTarget(pin);
                                             if (current == null || !mounted) {
                                               return;
                                             }
@@ -11718,6 +14816,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                             ),
                                           ),
                                           onPressed: () async {
+                                            final pin = _pinCurrentBubbleTarget();
                                             final picked =
                                                 await showCustomTailManagerDialog(
                                               context,
@@ -11729,7 +14828,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                             }
                                             await CustomTailLibrary.instance
                                                 .ensureDecoded(picked);
-                                            final current = _bubble;
+                                            if (pin == null) return;
+                                            final current =
+                                                _resolvePinnedBubbleTarget(pin);
                                             if (current == null || !mounted) {
                                               return;
                                             }
@@ -11771,6 +14872,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                             ),
                                           ),
                                           onPressed: () async {
+                                            final pin = _pinCurrentBubbleTarget();
                                             final messenger =
                                                 ScaffoldMessenger.of(context);
                                             try {
@@ -11786,7 +14888,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                               final first = imported.first;
                                               await CustomTailLibrary.instance
                                                   .ensureDecoded(first);
-                                              final current = _bubble;
+                                              final current = pin == null
+                                                  ? null
+                                                  : _resolvePinnedBubbleTarget(
+                                                      pin,
+                                                      notifyOnDrift: false,
+                                                    );
                                               if (current != null && mounted) {
                                                 _replaceBubble(
                                                   current.copyWith(
@@ -11799,7 +14906,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                               if (mounted) {
                                                 messenger.showSnackBar(
                                                   _quickFeedback(
-                                                    '已导入 ${imported.length} 款尾巴并应用「${first.name}」',
+                                                    current != null
+                                                        ? '已导入 ${imported.length} 款尾巴并应用「${first.name}」'
+                                                        : '已导入 ${imported.length} 款尾巴到尾巴库',
                                                   ),
                                                 );
                                               }
@@ -12479,17 +15588,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           percent: false,
           suffix: null,
           formatter: formatter,
-          onChangeStart: (_) {
-            _finishEdit();
-            _commandGroup = 'slider:$label:${_placedImage?.id ?? image.id}';
-            _remember(currentPageOnly: true, label: '修改$label');
-          },
+          onChangeStart: (_) => _beginImageSliderDrag(label),
+          validateDrag: _validateImageSliderDrag,
           onChanged: changed,
-          onChangeEnd: (_) {
-            _finishEdit();
-            _inspectorUiRevision.value++;
-          },
+          onChangeEnd: (_, dragId) => _endSliderDrag(dragId, isImage: true),
+          onCancelDrag: _cancelSliderDrag,
           onTapValue: (currentVal) async {
+            final pinPage = _page;
+            final pinImageId = _placedImage?.id;
+            final pinEpoch = _projectSessionEpoch;
+            final pinProjectId = _activeProjectId;
+            if (pinPage == null || pinImageId == null) return null;
             final ctrl = TextEditingController(
               text: currentVal.toStringAsFixed(2),
             );
@@ -12527,7 +15636,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 ],
               ),
             );
-            if (changedVal == null || !mounted) return null;
+            if (changedVal == null ||
+                !mounted ||
+                _isReadOnlyProtected ||
+                _switchingProjectLocked ||
+                _processing ||
+                pinEpoch != _projectSessionEpoch ||
+                pinProjectId != _activeProjectId ||
+                !identical(_page, pinPage) ||
+                _placedImage?.id != pinImageId) {
+              return null;
+            }
             _finishEdit();
             _remember(currentPageOnly: true, label: '修改$label');
             changed(changedVal);
@@ -12908,7 +16027,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     );
   }
 
-  Future<void> _applyCustomBubbleCombo(CustomBubbleStyle combo) async {
+  Future<void> _applyCustomBubbleCombo(
+    CustomBubbleStyle combo, {
+    ({
+      ImagePage page,
+      String bubbleId,
+      int delGen,
+      int epoch,
+      String projectId,
+    })? pinnedTarget,
+  }) async {
+    final pin = pinnedTarget ?? _pinCurrentBubbleTarget();
+    if (pin == null) return;
     await CustomBubbleLibrary.instance.ensureDecoded(combo);
     if (combo.supportsTail &&
         combo.resolvedDefaultTailStyle == TailStyle.custom &&
@@ -12916,7 +16046,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       await CustomTailLibrary.instance
           .ensureDecodedById(combo.defaultCustomTailStyleId);
     }
-    final current = _bubble;
+    final current = _resolvePinnedBubbleTarget(pin);
     if (current == null || !mounted) return;
     _replaceBubble(
       current.copyWith(
@@ -13002,6 +16132,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   Future<void> _saveCurrentBubbleAsCombo(BubblePlacement bubble) async {
     if (bubble.shape == BubbleShape.plainText) return;
+    final pin = _pinCurrentBubbleTarget();
     final existingCustom = bubble.shape == BubbleShape.custom
         ? CustomBubbleLibrary.instance.styleFor(bubble.customBubbleStyleId)
         : null;
@@ -13222,7 +16353,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       );
     }
     if (!mounted) return;
-    await _applyCustomBubbleCombo(savedCombo);
+    if (pin != null) {
+      await _applyCustomBubbleCombo(savedCombo, pinnedTarget: pin);
+    }
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       _quickFeedback('已保存复用组合「${savedCombo.name}」（$badgeText）'),
@@ -13405,8 +16538,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         child: InkWell(
           borderRadius: BorderRadius.circular(8),
           onTap: () async {
+            final pin = _pinCurrentBubbleTarget();
+            if (pin == null) return;
             await CustomTailLibrary.instance.ensureDecoded(style);
-            final current = _bubble;
+            final current = _resolvePinnedBubbleTarget(pin);
             if (current == null || !mounted) return;
             _replaceBubble(
               current.copyWith(
@@ -13471,17 +16606,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         max: max,
         percent: percent,
         suffix: suffix,
-        onChangeStart: (_) {
-          _finishEdit();
-          _commandGroup = 'slider:$label:${_bubble?.caption.bubbleId}';
-          _remember(currentPageOnly: true, label: '修改$label');
-        },
+        onChangeStart: (_) => _beginBubbleSliderDrag(label),
+        validateDrag: _validateBubbleSliderDrag,
         onChanged: onChanged,
-        onChangeEnd: (_) {
-          _finishEdit();
-          _inspectorUiRevision.value++;
-        },
+        onChangeEnd: (_, dragId) => _endSliderDrag(dragId, isImage: false),
+        onCancelDrag: _cancelSliderDrag,
         onTapValue: (currentVal) async {
+          // M7-02: Pin target bubble/page/epoch/projectId BEFORE opening the
+          // async numeric input dialog so concurrent MCP page switches can
+          // NEVER mutate another bubble's tail/typography/appearance!
+          final pin = _pinCurrentBubbleTarget();
+          if (pin == null) return null;
           final controller =
               TextEditingController(text: currentVal.toStringAsFixed(2));
           final changed = await _showTextDialog<double>(
@@ -13515,7 +16650,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               ],
             ),
           );
-          if (changed == null || !mounted) return null;
+          if (changed == null ||
+              !mounted ||
+              _resolvePinnedBubbleTarget(pin) == null) {
+            return null;
+          }
           _finishEdit();
           _remember(label: '修改$label');
           onChanged(changed);
@@ -13536,8 +16675,10 @@ class _LiveSliderRow extends StatefulWidget {
     required this.suffix,
     this.formatter,
     required this.onChangeStart,
+    required this.validateDrag,
     required this.onChanged,
     required this.onChangeEnd,
+    this.onCancelDrag,
     required this.onTapValue,
   });
 
@@ -13548,9 +16689,11 @@ class _LiveSliderRow extends StatefulWidget {
   final bool percent;
   final String? suffix;
   final String Function(double)? formatter;
-  final ValueChanged<double> onChangeStart;
+  final int? Function(double) onChangeStart;
+  final bool Function(int dragId) validateDrag;
   final ValueChanged<double> onChanged;
-  final ValueChanged<double> onChangeEnd;
+  final void Function(double value, int dragId) onChangeEnd;
+  final VoidCallback? onCancelDrag;
   final Future<double?> Function(double current) onTapValue;
 
   @override
@@ -13559,6 +16702,8 @@ class _LiveSliderRow extends StatefulWidget {
 
 class _LiveSliderRowState extends State<_LiveSliderRow> {
   late double _value = widget.value.clamp(widget.min, widget.max);
+  int? _activeDragId;
+  bool _dragRejected = false;
 
   @override
   void didUpdateWidget(covariant _LiveSliderRow oldWidget) {
@@ -13603,9 +16748,41 @@ class _LiveSliderRowState extends State<_LiveSliderRow> {
               value: clamped,
               min: widget.min,
               max: widget.max,
-              onChangeStart: widget.onChangeStart,
-              onChangeEnd: widget.onChangeEnd,
+              onChangeStart: (v) {
+                _dragRejected = false;
+                _activeDragId = widget.onChangeStart(v);
+                if (_activeDragId == null) {
+                  _dragRejected = true;
+                }
+              },
+              onChangeEnd: (v) {
+                final id = _activeDragId;
+                final rejected = _dragRejected;
+                _activeDragId = null;
+                _dragRejected = false;
+                if (!rejected && id != null && widget.validateDrag(id)) {
+                  widget.onChangeEnd(v, id);
+                } else {
+                  widget.onCancelDrag?.call();
+                  final synced = widget.value.clamp(widget.min, widget.max);
+                  if (synced != _value) {
+                    setState(() => _value = synced);
+                  }
+                }
+              },
               onChanged: (v) {
+                if (_dragRejected) return;
+                final id = _activeDragId;
+                if (id != null && !widget.validateDrag(id)) {
+                  _dragRejected = true;
+                  _activeDragId = null;
+                  widget.onCancelDrag?.call();
+                  final synced = widget.value.clamp(widget.min, widget.max);
+                  if (synced != _value) {
+                    setState(() => _value = synced);
+                  }
+                  return;
+                }
                 if (v != _value) {
                   setState(() => _value = v);
                 }

@@ -189,6 +189,80 @@ void _validateJson(Uint8List bytes, String format) {
   if (value is! Map<String, dynamic> || value['format'] != format) {
     throw FormatException('Invalid project storage payload: $format');
   }
+  if (format == 'bubble-caption-studio-manifest' ||
+      format == 'bubble-caption-studio' ||
+      format == 'bubble-caption-studio-edits') {
+    // M7-04 & H8-02: Align Web/IndexedDB validation with Electron & IO storage
+    // and `project_codec.dart` mandatory rejection conditions.
+    final sv = value['schemaVersion'];
+    if (format == 'bubble-caption-studio-manifest') {
+      if (sv != 2 && sv != 3) {
+        throw FormatException('Invalid manifest schemaVersion: $sv');
+      }
+    } else if (sv != 1 && sv != 2 && sv != 3) {
+      throw FormatException('Invalid project schemaVersion: $sv');
+    }
+    final rev = value['revision'];
+    if (rev != null && (rev is! int || rev < 0)) {
+      throw FormatException('Invalid project revision: $rev');
+    }
+    final pages = value['pages'];
+    if (pages is! List) {
+      throw FormatException('Invalid project storage pages: $format');
+    }
+    if (pages.isEmpty &&
+        format != 'bubble-caption-studio-edits' &&
+        value['allowEmptyPages'] != true) {
+      throw FormatException('Invalid empty project without allowEmptyPages: $format');
+    }
+    final seenPageIds = <String>{};
+    for (final p in pages) {
+      if (p is! Map<String, dynamic>) {
+        throw FormatException('Invalid project page entry: $format');
+      }
+      final pageId = p['pageId'];
+      if (pageId is! String || pageId.isEmpty || !seenPageIds.add(pageId)) {
+        throw FormatException('Invalid or duplicate pageId: $format');
+      }
+      // H9-01: Align 1:1 with `project_codec.dart` (`P:685–699,714–727,1375,1391,1403–1405`).
+      final captions = p['captions'];
+      final placements = p['placements'];
+      if (format == 'bubble-caption-studio-edits') {
+        if (captions is! List || placements is! List) {
+          throw FormatException('Edits page missing captions/placements: $format');
+        }
+      }
+      if (captions != null &&
+          (captions is! List ||
+              captions.any((c) => c is! Map<String, dynamic>))) {
+        throw FormatException('Invalid page captions: $format');
+      }
+      if (placements != null &&
+          (placements is! List ||
+              placements.any((b) => b is! Map<String, dynamic>))) {
+        throw FormatException('Invalid page placements: $format');
+      }
+      final capLen = captions is List ? captions.length : 0;
+      final plcLen = placements is List ? placements.length : 0;
+      if (capLen != plcLen) {
+        throw FormatException('Mismatched captions/placements count: $format');
+      }
+      final hasPlacedImages = p.containsKey('placedImages');
+      final placedImages = p['placedImages'];
+      // H9-01 (Round 10): For `edits`, distinguish key absence vs explicit
+      // `placedImages: null` 1:1 with `project_codec.dart:714-718`.
+      if ((format == 'bubble-caption-studio-edits' && hasPlacedImages) ||
+          placedImages != null) {
+        if (placedImages is! List ||
+            placedImages.any((img) =>
+                img is! Map<String, dynamic> ||
+                img['id'] is! String ||
+                (img['id'] as String).trim().isEmpty)) {
+          throw FormatException('Invalid page placedImages: $format');
+        }
+      }
+    }
+  }
 }
 
 bool _sameBytes(Uint8List first, Uint8List second) {
@@ -427,7 +501,12 @@ Future<void> _saveBinary(String id, String kind, Uint8List bytes,
   }
   _store(tx, 'binary').callMethod<JSObject>(
       'put'.toJS, _toJsBytes(bytes), _binaryKey(id, kind, assetId).toJS);
-  if (thumbnailBase64 != null && thumbnailBase64.isNotEmpty) {
+  final clearThumb = thumbnailBase64 == '';
+  if (clearThumb) {
+    // L9-02: Explicit empty string deletes stale thumbnail in IndexedDB.
+    _store(tx, 'binary').callMethod<JSObject>(
+        'delete'.toJS, _binaryKey(id, 'thumbnail').toJS);
+  } else if (thumbnailBase64 != null && thumbnailBase64.isNotEmpty) {
     try {
       _store(tx, 'binary').callMethod<JSObject>(
           'put'.toJS,
@@ -438,38 +517,53 @@ Future<void> _saveBinary(String id, String kind, Uint8List bytes,
     }
   }
   if (name != null) {
-    final hasThumb = (thumbnailBase64 != null && thumbnailBase64.isNotEmpty) ||
-        (previous?.hasThumbnail ?? false);
+    final hasThumb = clearThumb
+        ? false
+        : ((thumbnailBase64 != null && thumbnailBase64.isNotEmpty) ||
+            (previous?.hasThumbnail ?? false));
     final summary = LocalProjectSummary(
         id: id,
         name: name,
         updatedAt: DateTime.now().toUtc(),
         hasData: true,
         hasThumbnail: hasThumb,
-        thumbnailVersion: (thumbnailBase64 != null && thumbnailBase64.isNotEmpty)
-            ? DateTime.now().millisecondsSinceEpoch.toString()
-            : previous?.thumbnailVersion);
+        thumbnailVersion: clearThumb
+            ? null
+            : ((thumbnailBase64 != null && thumbnailBase64.isNotEmpty)
+                ? DateTime.now().millisecondsSinceEpoch.toString()
+                : previous?.thumbnailVersion));
     _store(tx, 'projects').callMethod<JSObject>(
         'put'.toJS, jsonEncode(summary.toJson()).toJS, id.toJS);
   }
   await committed;
 }
 
+void _assertBridgeSaveOk(JSAny? result, String action) {
+  if (result == null) return;
+  if (result.isA<JSString>() && (result as JSString).toDart == 'deleted') {
+    throw StateError('项目已被删除，$action 已中止');
+  }
+}
+
+Future<int?> readLocalProjectGeneration(String id) async => null;
+
 Future<void> saveLocalProjectImage(
-    String id, String pageId, Uint8List bytes) async {
+    String id, String pageId, Uint8List bytes, {int? expectedGeneration}) async {
   if (_desktopBridge != null) {
-    await _invokeBridgeAny('saveProjectImage',
+    final res = await _invokeBridgeAny('saveProjectImage',
         {'id': id, 'pageId': pageId, 'bytes': _toJsBytes(bytes)}.jsify());
+    _assertBridgeSaveOk(res, '保存原图');
   } else {
     await _saveBinary(id, 'image', bytes, assetId: pageId);
   }
 }
 
 Future<void> saveLocalProjectAsset(
-    String id, String assetId, Uint8List bytes) async {
+    String id, String assetId, Uint8List bytes, {int? expectedGeneration}) async {
   if (_desktopBridge != null) {
-    await _invokeBridgeAny('saveProjectAsset',
+    final res = await _invokeBridgeAny('saveProjectAsset',
         {'id': id, 'assetId': assetId, 'bytes': _toJsBytes(bytes)}.jsify());
+    _assertBridgeSaveOk(res, '保存素材');
   } else {
     await _saveBinary(id, 'asset', bytes, assetId: assetId);
   }
@@ -498,14 +592,14 @@ Future<void> _saveJson(String id, String name, Uint8List bytes, String kind,
     {int? revision,
     bool recordHistory = true,
     bool preValidated = false}) async {
-  if (!preValidated) {
-    _validateJson(bytes, format);
-  }
+  // M7-04: Always validate candidate structure before persisting to browser
+  // IndexedDB or desktop bridge, even if `preValidated` was passed.
+  _validateJson(bytes, format);
   if (kind == 'manifest' || kind == 'packed') {
     await _preserveLegacyVersions(id, name, kind);
   }
   if (_desktopBridge != null) {
-    await _invokeBridgeAny(
+    final res = await _invokeBridgeAny(
         bridgeMethod,
         {
           'id': id,
@@ -513,6 +607,7 @@ Future<void> _saveJson(String id, String name, Uint8List bytes, String kind,
           'bytes': _toJsBytes(bytes),
           if (thumbnail != null) 'thumbnailBase64': thumbnail
         }.jsify());
+    _assertBridgeSaveOk(res, '保存工程');
   } else {
     await _saveBinary(id, kind, bytes, name: name, thumbnailBase64: thumbnail);
   }
@@ -529,7 +624,8 @@ Future<void> saveLocalProjectManifest(String id, String name, Uint8List bytes,
         {String? thumbnailBase64,
         int? revision,
         bool recordHistory = true,
-        bool preValidated = false}) =>
+        bool preValidated = false,
+        int? expectedGeneration}) =>
     _saveJson(id, name, bytes, 'manifest', 'bubble-caption-studio-manifest',
         'saveProjectManifest', thumbnailBase64,
         revision: revision,
@@ -540,7 +636,8 @@ Future<void> saveLocalProject(String id, String name, Uint8List bytes,
         {String? thumbnailBase64,
         int? revision,
         bool recordHistory = true,
-        bool preValidated = false}) =>
+        bool preValidated = false,
+        int? expectedGeneration}) =>
     _saveJson(id, name, bytes, 'packed', 'bubble-caption-studio',
         'saveProjectData', thumbnailBase64,
         revision: revision,
@@ -553,8 +650,51 @@ Future<Uint8List?> loadLocalProjectEdits(String id) async =>
             await _invokeBridgeAny('loadProjectEdits', {'id': id}.jsify()))
         : _loadBinary(id, 'edits');
 
+Future<int?> inspectLocalProjectMaxPersistedRevision(String id) async {
+  if (_desktopBridge != null) {
+    final result = await _invokeBridgeAny(
+      'inspectProjectMaxRevision',
+      {'id': id}.jsify(),
+    );
+    if (result == null) return null;
+    if (result.typeofEquals('number')) {
+      final n = (result as JSNumber).toDartDouble;
+      if (n.isFinite && n >= 0 && n == n.truncateToDouble()) {
+        return n.toInt();
+      }
+    }
+    return null;
+  }
+  int? maxRevision;
+  for (final pair in const <(String, String)>[
+    ('edits', 'bubble-caption-studio-edits'),
+    ('manifest', 'bubble-caption-studio-manifest'),
+    ('packed', 'bubble-caption-studio'),
+  ]) {
+    final bytes = await _loadBinary(id, pair.$1);
+    if (bytes == null) continue;
+    try {
+      _validateJson(bytes, pair.$2);
+      final decoded = jsonDecode(utf8.decode(bytes));
+      if (decoded is Map<String, dynamic>) {
+        final rev = decoded['revision'];
+        if (rev is int && rev >= 0) {
+          if (maxRevision == null || rev > maxRevision) {
+            maxRevision = rev;
+          }
+        }
+      }
+    } on FormatException {
+      // Confirmed format corruption is skipped; IndexedDB errors propagate.
+    }
+  }
+  return maxRevision;
+}
+
 Future<void> saveLocalProjectEdits(String id, String name, Uint8List bytes,
-        {String? thumbnailBase64, bool preValidated = false}) =>
+        {String? thumbnailBase64,
+        bool preValidated = false,
+        int? expectedGeneration}) =>
     _saveJson(id, name, bytes, 'edits', 'bubble-caption-studio-edits',
         'saveProjectEdits', thumbnailBase64,
         preValidated: preValidated);
@@ -775,7 +915,22 @@ Future<void> _recordBridgeVersion(
       throw StateError('保存历史正文回读校验失败');
     }
   }
-  if (previous.isNotEmpty) {
+  // M02 & R3-H04: Capture previous backup catalog IDs before rotating so we
+  // only delete snapshots referenced by NEITHER new primary NOR effective backup.
+  // If an existing backup catalog fails validation, skip online pruning safely.
+  List<LocalProjectVersion> oldBackup = const [];
+  var canPrune = !permanent;
+  if (!permanent) {
+    try {
+      final rawOldBak = await _optionalBridgeAsset(id, '$prefix-catalog-backup');
+      if (rawOldBak != null) oldBackup = _decodeHistory(rawOldBak);
+    } catch (_) {
+      oldBackup = const [];
+      canPrune = false;
+    }
+  }
+  final rotatedBackup = previous.isNotEmpty;
+  if (rotatedBackup) {
     await _invokeBridgeAny(
         'saveProjectAsset',
         {
@@ -794,7 +949,8 @@ Future<void> _recordBridgeVersion(
         isMigrationBackup: permanent),
     ...previous
   ];
-  final catalog = _encodeHistory(permanent ? next : next.take(20).toList());
+  final kept = permanent ? next : next.take(20).toList();
+  final catalog = _encodeHistory(kept);
   await _invokeBridgeAny(
       'saveProjectAsset',
       {
@@ -808,10 +964,23 @@ Future<void> _recordBridgeVersion(
       throw StateError('保存历史目录回读校验失败');
     }
   }
-  if (!permanent && next.length > 20) {
-    for (final expired in next.skip(20)) {
+  if (canPrune) {
+    // R3-H04: When `previous.isEmpty`, backup was NOT rotated so `oldBackup`
+    // remains the active backup catalog and MUST be retained!
+    final retainedIds = <String>{
+      for (final v in kept) v.id,
+      for (final v in previous) v.id,
+      if (!rotatedBackup)
+        for (final v in oldBackup) v.id,
+    };
+    final candidateExpired = <String>{
+      for (final v in next.skip(20)) v.id,
+      for (final v in oldBackup) v.id,
+    };
+    for (final expiredId in candidateExpired) {
+      if (retainedIds.contains(expiredId)) continue;
       try {
-        await deleteLocalProjectAsset(id, '$prefix-${expired.id}');
+        await deleteLocalProjectAsset(id, '$prefix-$expiredId');
       } catch (_) {
         // Best-effort cleanup of expired history snapshots.
       }
@@ -827,6 +996,14 @@ bool _isLegacySchema(Uint8List bytes) {
 
 final Set<String> _legacyPreservedChecked = <String>{};
 
+bool _isCorruptArtifactReadError(Object error) {
+  if (error is FormatException) return true;
+  final msg = error.toString();
+  return msg.contains('CORRUPT_ARTIFACT:') ||
+      msg.contains('无法通过格式校验') ||
+      msg.contains('项目数据格式或结构无效');
+}
+
 Future<void> _preserveLegacyVersions(
     String id, String name, String kind) async {
   final checkKey = '$id:$kind';
@@ -836,28 +1013,39 @@ Future<void> _preserveLegacyVersions(
       : await _browserHistory(id, permanent: true);
   final packedAlreadyProtected = kind == 'manifest' &&
       protected.any((version) => version.kind == 'packed');
-  final sources = <(Uint8List?, String, String)>[
+  final sourceSpecs = <(Future<Uint8List?> Function(), String, String)>[
     if (kind == 'manifest')
       (
-        await loadLocalProjectManifest(id),
+        () => loadLocalProjectManifest(id),
         'manifest',
         'bubble-caption-studio-manifest'
       ),
     // Manifest saves do not overwrite packed originals. Avoid loading embedded
     // images repeatedly after their independent permanent snapshot was committed.
     if (!packedAlreadyProtected)
-      (await loadLocalProject(id), 'packed', 'bubble-caption-studio'),
+      (() => loadLocalProject(id), 'packed', 'bubble-caption-studio'),
   ];
-  for (final source in sources) {
-    final bytes = source.$1;
-    if (bytes == null) continue;
-    _validateJson(bytes, source.$3);
+  for (final spec in sourceSpecs) {
+    Uint8List? bytes;
+    try {
+      bytes = await spec.$1();
+      if (bytes == null) continue;
+      _validateJson(bytes, spec.$3);
+    } catch (error) {
+      // H8-03: Match `project_store_io.dart` — skip corrupt format/schema
+      // primaries so recovering healthy history can persist over doubly
+      // corrupted storage, while still aborting on genuine disk I/O errors!
+      if (_isCorruptArtifactReadError(error)) {
+        continue;
+      }
+      rethrow;
+    }
     if (!_isLegacySchema(bytes)) continue;
     if (_desktopBridge != null) {
-      await _recordBridgeVersion(id, name, bytes, source.$2, null,
+      await _recordBridgeVersion(id, name, bytes, spec.$2, null,
           permanent: true);
     } else {
-      await _recordBrowserVersion(id, name, bytes, source.$2, null,
+      await _recordBrowserVersion(id, name, bytes, spec.$2, null,
           permanent: true);
     }
   }

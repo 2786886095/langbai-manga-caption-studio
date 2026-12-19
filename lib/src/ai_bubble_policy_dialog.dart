@@ -46,6 +46,15 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
   late bool _customFollowDefault;
   late bool _enforceStrict;
   late Map<String, String> _builtInUsageOverrides;
+  // F22 & M11: Track exact per-item add/remove deltas so saving merges only
+  // the individual checkboxes/fields toggled by the user into the latest policy.
+  final Set<BubbleShape> _addedBuiltins = <BubbleShape>{};
+  final Set<BubbleShape> _removedBuiltins = <BubbleShape>{};
+  final Set<String> _addedCustomIds = <String>{};
+  final Set<String> _removedCustomIds = <String>{};
+  bool _customModeExplicitlySet = false;
+  bool _enforceStrictChanged = false;
+  final Set<String> _editedBuiltInUsageShapes = <String>{};
   bool _saving = false;
 
   @override
@@ -107,6 +116,7 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
         await Navigator.of(context, rootNavigator: true).push<String>(route);
     if (result == null || !mounted) return;
     setState(() {
+      _editedBuiltInUsageShapes.add(shape.name);
       if (result.isEmpty || result == defaultBuiltInBubbleUsageGuide(shape)) {
         _builtInUsageOverrides.remove(shape.name);
       } else {
@@ -147,39 +157,84 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
   }
 
   Future<void> _save() async {
-    final installedStyles = CustomBubbleLibrary.instance.styles;
-    final installedIds = {for (final s in installedStyles) s.id};
-    final validAllowedCustomIds =
-        _allowedCustomIds.intersection(installedIds);
-    if (_allowedBuiltins.isEmpty && validAllowedCustomIds.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请至少勾选 1 种允许 AI 使用的气泡')),
-      );
-      return;
-    }
     setState(() => _saving = true);
     try {
-      final allBuiltinsSelected =
-          _allowedBuiltins.length == builtInAiBubbleShapes.length;
-      final policy = AiBubblePolicy(
-        allowedBuiltinShapeNames: allBuiltinsSelected
-            ? null
-            : [
-                for (final s in builtInAiBubbleShapes)
-                  if (_allowedBuiltins.contains(s)) s.name,
-              ],
-        allowedCustomBubbleIds: _customFollowDefault
-            ? null
-            : validAllowedCustomIds.toList(growable: false),
-        enforceStrict: _enforceStrict,
-        builtInUsageOverrides: Map.unmodifiable(_builtInUsageOverrides),
-      );
-      final latest = await loadAppSettings();
-      final updatedSettings = latest.copyWith(
-        aiBubblePolicy: policy,
-      );
-      await saveAppSettings(updatedSettings);
-      McpBridgeController.instance.notifyPolicyChanged(policy);
+      late AiBubblePolicy mergedPolicy;
+      final updatedSettings = await updateAppSettings((latest) {
+        final base = latest.aiBubblePolicy;
+        // M11 & R3-L02: Merge per-item add/remove deltas onto the LIVE persisted
+        // sets inside the serialized settings lock. Validate non-empty strictly
+        // against the merged live policy (never rejecting early on stale UI),
+        // and preserve uninstalled IDs in an explicit custom allowlist.
+        final liveInstalled = CustomBubbleLibrary.instance.styles;
+        final liveInstalledIds = {for (final s in liveInstalled) s.id};
+        final liveBuiltins =
+            Set<BubbleShape>.of(base.resolvedAllowedBuiltins())
+              ..addAll(_addedBuiltins)
+              ..removeAll(_removedBuiltins);
+        final builtinsTouched =
+            _addedBuiltins.isNotEmpty || _removedBuiltins.isNotEmpty;
+        final nextBuiltins = builtinsTouched
+            ? (liveBuiltins.length == builtInAiBubbleShapes.length
+                ? null
+                : [
+                    for (final s in builtInAiBubbleShapes)
+                      if (liveBuiltins.contains(s)) s.name,
+                  ])
+            : base.allowedBuiltinShapeNames;
+
+        final liveCustomIds = (base.allowedCustomBubbleIds != null
+            ? Set<String>.of(base.allowedCustomBubbleIds!)
+            : {
+                for (final s in liveInstalled)
+                  if (base.isCustomAllowed(s)) s.id,
+              })
+          ..addAll(_addedCustomIds)
+          ..removeAll(_removedCustomIds);
+        final customTouched = _customModeExplicitlySet ||
+            _addedCustomIds.isNotEmpty ||
+            _removedCustomIds.isNotEmpty;
+        final List<String>? nextCustomIds;
+        if (!customTouched) {
+          nextCustomIds = base.allowedCustomBubbleIds;
+        } else if (_customFollowDefault && base.allowedCustomBubbleIds == null) {
+          // R4-L05: Only keep follow-default (`null`) when live policy was also
+          // in follow-default mode; never clobber an explicit allowlist (which
+          // may retain temporarily uninstalled custom bubble IDs).
+          nextCustomIds = null;
+        } else {
+          nextCustomIds = liveCustomIds.toList(growable: false);
+        }
+
+        // Authoritative non-empty check against merged live policy + installed styles.
+        final finalCustomAllowedCount = nextCustomIds == null
+            ? liveInstalled.where((s) => s.allowAiUse).length
+            : liveCustomIds.intersection(liveInstalledIds).length;
+        if (liveBuiltins.isEmpty && finalCustomAllowedCount == 0) {
+          throw StateError('请至少勾选 1 种允许 AI 使用的气泡');
+        }
+
+        final nextStrict =
+            _enforceStrictChanged ? _enforceStrict : base.enforceStrict;
+        final nextOverrides =
+            Map<String, String>.of(base.builtInUsageOverrides);
+        for (final shapeName in _editedBuiltInUsageShapes) {
+          final edited = _builtInUsageOverrides[shapeName];
+          if (edited == null || edited.trim().isEmpty) {
+            nextOverrides.remove(shapeName);
+          } else {
+            nextOverrides[shapeName] = edited;
+          }
+        }
+        mergedPolicy = AiBubblePolicy(
+          allowedBuiltinShapeNames: nextBuiltins,
+          allowedCustomBubbleIds: nextCustomIds,
+          enforceStrict: nextStrict,
+          builtInUsageOverrides: Map.unmodifiable(nextOverrides),
+        );
+        return latest.copyWith(aiBubblePolicy: mergedPolicy);
+      });
+      McpBridgeController.instance.notifyPolicyChanged(mergedPolicy);
       if (mounted) Navigator.pop(context, updatedSettings);
     } catch (error) {
       if (mounted) {
@@ -254,30 +309,56 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     ActionChip(
+                      key: const ValueKey('ai-policy-preset-select-all'),
                       label: LText('全选 ($totalCount)'),
                       onPressed: () => setState(() {
+                        _addedBuiltins.addAll(builtInAiBubbleShapes);
+                        _removedBuiltins.clear();
                         _allowedBuiltins = builtInAiBubbleShapes.toSet();
-                        _customFollowDefault =
+                        _customModeExplicitlySet = true;
+                        // R4-L05: If already in explicit allowlist mode, keep
+                        // explicit mode and add all installed IDs without
+                        // switching to `null` (which would drop uninstalled IDs).
+                        _customFollowDefault = _customFollowDefault &&
                             customStyles.every((s) => s.allowAiUse);
-                        _allowedCustomIds = {for (final s in customStyles) s.id};
+                        _addedCustomIds.addAll(customStyles.map((s) => s.id));
+                        _removedCustomIds.clear();
+                        _allowedCustomIds.addAll(customStyles.map((s) => s.id));
                       }),
                     ),
                     ActionChip(
                       key: const ValueKey('ai-policy-preset-basic3'),
                       label: LText('仅常用 3 款（对话+心理+旁白）'),
                       onPressed: () => setState(() {
-                        _allowedBuiltins = {
+                        const basic3 = {
                           BubbleShape.ellipse,
                           BubbleShape.thought,
                           BubbleShape.rounded,
                         };
+                        _allowedBuiltins = Set<BubbleShape>.of(basic3);
+                        _addedBuiltins
+                          ..clear()
+                          ..addAll(basic3);
+                        _removedBuiltins
+                          ..clear()
+                          ..addAll(builtInAiBubbleShapes
+                              .where((s) => !basic3.contains(s)));
+                        _customModeExplicitlySet = true;
                         _customFollowDefault = false;
+                        _addedCustomIds.clear();
+                        _removedCustomIds
+                          ..clear()
+                          ..addAll(customStyles.map((s) => s.id));
                         _allowedCustomIds.clear();
                       }),
                     ),
                     ActionChip(
                       label: LText('仅清空内置'),
-                      onPressed: () => setState(() => _allowedBuiltins.clear()),
+                      onPressed: () => setState(() {
+                        _addedBuiltins.clear();
+                        _removedBuiltins.addAll(builtInAiBubbleShapes);
+                        _allowedBuiltins.clear();
+                      }),
                     ),
                     FilledButton.tonalIcon(
                       onPressed: _createNewCustomBubble,
@@ -330,11 +411,16 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
                               value: _allowedCustomIds.contains(style.id),
                               controlAffinity: ListTileControlAffinity.leading,
                               onChanged: (v) => setState(() {
+                                _customModeExplicitlySet = true;
                                 _customFollowDefault = false;
                                 if (v == true) {
                                   _allowedCustomIds.add(style.id);
+                                  _addedCustomIds.add(style.id);
+                                  _removedCustomIds.remove(style.id);
                                 } else {
                                   _allowedCustomIds.remove(style.id);
+                                  _removedCustomIds.add(style.id);
+                                  _addedCustomIds.remove(style.id);
                                 }
                               }),
                               secondary: Row(
@@ -416,8 +502,12 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
                             onChanged: (v) => setState(() {
                               if (v == true) {
                                 _allowedBuiltins.add(shape);
+                                _addedBuiltins.add(shape);
+                                _removedBuiltins.remove(shape);
                               } else {
                                 _allowedBuiltins.remove(shape);
+                                _removedBuiltins.add(shape);
+                                _addedBuiltins.remove(shape);
                               }
                             }),
                             secondary: Row(
@@ -480,7 +570,10 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
                     style: const TextStyle(fontSize: 11),
                   ),
                   value: _enforceStrict,
-                  onChanged: (v) => setState(() => _enforceStrict = v),
+                  onChanged: (v) => setState(() {
+                    _enforceStrictChanged = true;
+                    _enforceStrict = v;
+                  }),
                 ),
               ],
             );

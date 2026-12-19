@@ -10,6 +10,7 @@ Uint8List _manifest(String text, {int schemaVersion = 3}) =>
     Uint8List.fromList(utf8.encode(jsonEncode({
       'format': 'bubble-caption-studio-manifest',
       'schemaVersion': schemaVersion,
+      'allowEmptyPages': true,
       'pages': [],
       'script': text,
     })));
@@ -147,6 +148,7 @@ void main() {
     final packed = Uint8List.fromList(utf8.encode(jsonEncode({
       'format': 'bubble-caption-studio',
       'schemaVersion': 2,
+      'allowEmptyPages': true,
       'pages': [],
       'script': '旧 packed 原文',
     })));

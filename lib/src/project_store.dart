@@ -141,19 +141,34 @@ Future<Uint8List> loadLocalProjectImage(String id, String pageId) =>
 Future<Uint8List> loadLocalProjectAsset(String id, String assetId) =>
     implementation.loadLocalProjectAsset(id, assetId);
 
+Future<int?> readLocalProjectGeneration(String id) =>
+    implementation.readLocalProjectGeneration(id);
+
 Future<void> saveLocalProjectImage(
   String id,
   String pageId,
-  Uint8List bytes,
-) =>
-    implementation.saveLocalProjectImage(id, pageId, bytes);
+  Uint8List bytes, {
+  int? expectedGeneration,
+}) =>
+    implementation.saveLocalProjectImage(
+      id,
+      pageId,
+      bytes,
+      expectedGeneration: expectedGeneration,
+    );
 
 Future<void> saveLocalProjectAsset(
   String id,
   String assetId,
-  Uint8List bytes,
-) =>
-    implementation.saveLocalProjectAsset(id, assetId, bytes);
+  Uint8List bytes, {
+  int? expectedGeneration,
+}) =>
+    implementation.saveLocalProjectAsset(
+      id,
+      assetId,
+      bytes,
+      expectedGeneration: expectedGeneration,
+    );
 
 Future<void> deleteLocalProjectAsset(String id, String assetId) =>
     implementation.deleteLocalProjectAsset(id, assetId);
@@ -166,6 +181,7 @@ Future<void> saveLocalProjectManifest(
   int? revision,
   bool recordHistory = true,
   bool preValidated = false,
+  int? expectedGeneration,
 }) =>
     implementation.saveLocalProjectManifest(
       id,
@@ -175,6 +191,7 @@ Future<void> saveLocalProjectManifest(
       revision: revision,
       recordHistory: recordHistory,
       preValidated: preValidated,
+      expectedGeneration: expectedGeneration,
     );
 
 Future<void> saveLocalProject(
@@ -185,6 +202,7 @@ Future<void> saveLocalProject(
   int? revision,
   bool recordHistory = true,
   bool preValidated = false,
+  int? expectedGeneration,
 }) =>
     implementation.saveLocalProject(
       id,
@@ -194,10 +212,14 @@ Future<void> saveLocalProject(
       revision: revision,
       recordHistory: recordHistory,
       preValidated: preValidated,
+      expectedGeneration: expectedGeneration,
     );
 
 Future<Uint8List?> loadLocalProjectEdits(String id) =>
     implementation.loadLocalProjectEdits(id);
+
+Future<int?> inspectLocalProjectMaxPersistedRevision(String id) =>
+    implementation.inspectLocalProjectMaxPersistedRevision(id);
 
 Future<void> saveLocalProjectEdits(
   String id,
@@ -205,6 +227,7 @@ Future<void> saveLocalProjectEdits(
   Uint8List bytes, {
   String? thumbnailBase64,
   bool preValidated = false,
+  int? expectedGeneration,
 }) =>
     implementation.saveLocalProjectEdits(
       id,
@@ -212,6 +235,7 @@ Future<void> saveLocalProjectEdits(
       bytes,
       thumbnailBase64: thumbnailBase64,
       preValidated: preValidated,
+      expectedGeneration: expectedGeneration,
     );
 
 Future<void> deleteLocalProject(String id) =>

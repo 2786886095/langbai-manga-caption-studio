@@ -372,30 +372,30 @@ Future<AppSettingsDialogResult?> showAppSettingsDialog(
                         saveError = null;
                       });
                       try {
-                        // Re-read latest persisted settings so concurrent MCP
-                        // changes (e.g. aiBubblePolicy or user naming presets)
-                        // are never clobbered by stale dialog state.
-                        final latest = await loadAppSettings();
-                        final mergedExportNaming = exportNamingTouched
-                            ? latest.exportNaming.copyWith(
-                                activePresetId:
-                                    settings.exportNaming.activePresetId,
-                                clearActivePresetId:
-                                    settings.exportNaming.activePresetId ==
-                                        null,
-                                activeRule: settings.exportNaming.activeRule,
-                              )
-                            : latest.exportNaming;
-                        final toSave = latest.copyWith(
-                          languageCode: settings.languageCode,
-                          defaultTextSizeMode: settings.defaultTextSizeMode,
-                          defaultManualFontSize: settings.defaultManualFontSize,
-                          exportDirectory: settings.exportDirectory,
-                          askExportLocation: settings.askExportLocation,
-                          numberedExportNames: settings.numberedExportNames,
-                          exportNaming: mergedExportNaming,
-                        );
-                        await saveAppSettings(toSave);
+                        // R25: Perform serialized load -> field-level merge -> save
+                        // transaction so concurrent MCP/preset writes never clobber.
+                        final toSave = await updateAppSettings((latest) {
+                          final mergedExportNaming = exportNamingTouched
+                              ? latest.exportNaming.copyWith(
+                                  activePresetId:
+                                      settings.exportNaming.activePresetId,
+                                  clearActivePresetId:
+                                      settings.exportNaming.activePresetId ==
+                                          null,
+                                  activeRule: settings.exportNaming.activeRule,
+                                )
+                              : latest.exportNaming;
+                          return latest.copyWith(
+                            languageCode: settings.languageCode,
+                            defaultTextSizeMode: settings.defaultTextSizeMode,
+                            defaultManualFontSize:
+                                settings.defaultManualFontSize,
+                            exportDirectory: settings.exportDirectory,
+                            askExportLocation: settings.askExportLocation,
+                            numberedExportNames: settings.numberedExportNames,
+                            exportNaming: mergedExportNaming,
+                          );
+                        });
                         AppLocaleController.instance
                             .setLanguage(toSave.languageCode);
                         if (context.mounted) {

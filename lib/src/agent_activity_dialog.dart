@@ -208,9 +208,15 @@ class _AgentActivityDialogState extends State<_AgentActivityDialog> {
     setState(() => _actionBusy = true);
     try {
       String? msg;
+      AgentTimelineConflictException? pendingConflict;
       try {
         msg = await action(forceOverwrite: false);
       } on AgentTimelineConflictException catch (conflict) {
+        pendingConflict = conflict;
+      }
+      while (pendingConflict != null && mounted) {
+        final conflict = pendingConflict;
+        pendingConflict = null;
         if (!mounted) return;
         final confirm = await showDialog<bool>(
           context: context,
@@ -236,13 +242,27 @@ class _AgentActivityDialogState extends State<_AgentActivityDialog> {
         );
         if (confirm != true || !mounted) return;
         final lockedId = conflict.activityId;
-        if (lockedId != null && lockedId.isNotEmpty) {
-          final controller = McpBridgeController.instance;
-          msg = conflict.isRevert
-              ? await controller.revertActivity(lockedId, forceOverwrite: true)
-              : await controller.restoreActivity(lockedId, forceOverwrite: true);
-        } else {
-          msg = await action(forceOverwrite: true);
+        try {
+          if (lockedId != null && lockedId.isNotEmpty) {
+            final controller = McpBridgeController.instance;
+            msg = conflict.isRevert
+                ? await controller.revertActivity(
+                    lockedId,
+                    forceOverwrite: true,
+                    expectedConflictToken: conflict.conflictToken,
+                  )
+                : await controller.restoreActivity(
+                    lockedId,
+                    forceOverwrite: true,
+                    expectedConflictToken: conflict.conflictToken,
+                  );
+          } else {
+            msg = await action(forceOverwrite: true);
+          }
+        } on AgentTimelineConflictException catch (updatedConflict) {
+          // R17: Document or timeline changed while confirmation dialog was open;
+          // re-confirm with refreshed conflicts instead of blindly clobbering.
+          pendingConflict = updatedConflict;
         }
       }
       if (mounted && msg != null && msg.isNotEmpty) {

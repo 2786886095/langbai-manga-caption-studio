@@ -11,6 +11,7 @@ Uint8List _json(String format, {String text = '完整正文：不截断。'}) =>
     Uint8List.fromList(utf8.encode(jsonEncode({
       'format': format,
       'schemaVersion': 3,
+      'allowEmptyPages': true,
       'pages': [],
       'script': text,
     }))).asUnmodifiableView();

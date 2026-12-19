@@ -433,9 +433,15 @@ String _expandRegexReplacement(String replacement, Match match) {
 }
 
 String sanitizeExportSegment(String raw, {String fallback = ''}) {
-  final cleaned = raw
-      .replaceAll(_illegalFileNameChars, '_')
-      .replaceAll(RegExp(r'^[. ]+|[. ]+$'), '');
+  var cleaned = raw.replaceAll(_illegalFileNameChars, '_');
+  // R13: Strip ALL leading/trailing Unicode whitespace (including U+3000 full-
+  // width spaces) AND dots iteratively so the planned name is idempotent with
+  // `.trim()` and never collapses into a duplicate during export rendering.
+  while (true) {
+    final next = cleaned.trim().replaceAll(RegExp(r'^\.+|\.+$'), '');
+    if (next == cleaned) break;
+    cleaned = next;
+  }
   if (cleaned.isEmpty || cleaned == '.' || cleaned == '..') {
     return fallback;
   }

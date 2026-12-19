@@ -222,6 +222,75 @@ List<BubblePlacement> mergeScriptPlacements(
     );
   }
 
+  String styleConflictSignature(BubblePlacement b) => jsonEncode([
+        b.shape.name,
+        b.tailDirection.name,
+        b.tailStyle.name,
+        b.customTailStyleId,
+        double.parse(b.tailLength.toStringAsFixed(3)),
+        double.parse(b.tailBend.toStringAsFixed(3)),
+        double.parse(b.tailWidth.toStringAsFixed(3)),
+        b.customBubbleStyleId,
+        b.fontAssetId ?? b.fontFamily,
+        b.fontDisplayName,
+        b.fontColorValue,
+        b.textSizeMode == TextSizeMode.fit
+            ? TextStyleLimits.maxFontSize
+            : double.parse(b.fontSize.toStringAsFixed(3)),
+        double.parse(b.lineHeight.toStringAsFixed(3)),
+        double.parse(b.strokeWidth.toStringAsFixed(3)),
+        double.parse(b.fillOpacity.toStringAsFixed(3)),
+        b.textSizeMode.name,
+        double.parse(b.textStrokeWidth.toStringAsFixed(3)),
+        b.textStrokeColorValue,
+        double.parse(b.letterSpacing.toStringAsFixed(3)),
+        b.textAlign.name,
+        b.styleId,
+      ]);
+
+  // R12 & F11: Shared concurrent same-ID add conflict guard for ALL import
+  // modes (both text=true and text=false), checking all enabled field groups.
+  void verifyNoConcurrentAddConflict(
+    BubblePlacement old,
+    BubblePlacement incoming,
+    CaptionLine? before,
+  ) {
+    final id = incoming.caption.bubbleId;
+    if (before != null || id.isEmpty) return;
+    // H07: If this bubble did not exist in baseline and was concurrently added
+    // on a DIFFERENT page (`!byId.containsKey(id)`), block cross-page hijack
+    // even when text/style happen to match!
+    if (!byId.containsKey(id) && globalCurrentById?.containsKey(id) == true) {
+      throw FormatException(
+        '检测到跨页并发新增冲突：气泡 ID「$id」已在其他页面被独立新增，请修改草稿中的 @气泡ID 后再应用。',
+      );
+    }
+    final candidate = mergeOne(old, incoming, null);
+    final textConflict = options.text &&
+        (old.caption.text != incoming.caption.text ||
+            old.caption.speaker != incoming.caption.speaker);
+    final geometryConflict = options.geometry &&
+        ((old.x - incoming.x).abs() >= 0.01 ||
+            (old.y - incoming.y).abs() >= 0.01 ||
+            (old.width - incoming.width).abs() >= 0.01 ||
+            (old.height - incoming.height).abs() >= 0.01 ||
+            (old.x - candidate.x).abs() >= 0.01 ||
+            (old.y - candidate.y).abs() >= 0.01 ||
+            (old.width - candidate.width).abs() >= 0.01 ||
+            (old.height - candidate.height).abs() >= 0.01 ||
+            old.tailTipOffsetX != candidate.tailTipOffsetX ||
+            old.tailTipOffsetY != candidate.tailTipOffsetY ||
+            old.tailBaseAngle != candidate.tailBaseAngle);
+    final styleConflict = options.style &&
+        (styleConflictSignature(old) != styleConflictSignature(candidate) ||
+            styleConflictSignature(old) != styleConflictSignature(incoming));
+    if (textConflict || geometryConflict || styleConflict) {
+      throw FormatException(
+        '检测到并发新增冲突：气泡 ID「$id」在草稿和当前画布中均被独立新增且内容不一致，请修改草稿中的 @气泡ID 后再应用。',
+      );
+    }
+  }
+
   // When text/membership import is disabled, never add, remove, or migrate
   // bubbles across pages — only patch style/geometry of bubbles already on
   // this page in their existing order.
@@ -230,18 +299,23 @@ List<BubblePlacement> mergeScriptPlacements(
       for (final inc in generated)
         if (inc.caption.bubbleId.isNotEmpty) inc.caption.bubbleId: inc,
     };
-    return [
-      for (final old in current)
-        if (generatedById[old.caption.bubbleId] case final incoming?)
-          mergeOne(
-            old,
-            incoming,
-            originals[old.caption.bubbleId] ??
-                globalBaselineById?[old.caption.bubbleId],
-          )
-        else
-          old,
-    ];
+    final patched = <BubblePlacement>[];
+    for (final old in current) {
+      final incoming = generatedById[old.caption.bubbleId];
+      if (incoming == null) {
+        patched.add(old);
+        continue;
+      }
+      final before = originals[old.caption.bubbleId] ??
+          globalBaselineById?[old.caption.bubbleId];
+      verifyNoConcurrentAddConflict(old, incoming, before);
+      if (before == null && old.caption.bubbleId.isNotEmpty) {
+        patched.add(old);
+      } else {
+        patched.add(mergeOne(old, incoming, before));
+      }
+    }
+    return patched;
   }
 
   final result = <BubblePlacement>[];
@@ -259,6 +333,11 @@ List<BubblePlacement> mergeScriptPlacements(
         continue;
       }
       result.add(incoming);
+      continue;
+    }
+    if (before == null && id.isNotEmpty) {
+      verifyNoConcurrentAddConflict(old, incoming, before);
+      result.add(old);
       continue;
     }
     result.add(mergeOne(old, incoming, before));

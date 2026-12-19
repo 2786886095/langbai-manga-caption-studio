@@ -604,12 +604,15 @@ class CustomTailStyle {
     Uint8List? bytes;
     if (kind == CustomTailKind.image) {
       final rawB64 = json['imageBase64']?.toString() ?? '';
-      if (rawB64.isEmpty) {
-        throw const FormatException('图片型自定义尾巴缺少 imageBase64');
-      }
       final cleaned =
           rawB64.contains(',') ? rawB64.split(',').last.trim() : rawB64.trim();
+      if (cleaned.isEmpty) {
+        throw const FormatException('图片型自定义尾巴缺少有效 imageBase64');
+      }
       bytes = base64Decode(cleaned);
+      if (bytes.isEmpty) {
+        throw const FormatException('图片型自定义尾巴图片数据为空');
+      }
     }
     final rawRecipe = json['recipe'];
     final recipe = rawRecipe is Map
@@ -689,24 +692,36 @@ CustomTailShareBundle decodeCustomTailShareBundle(String raw) {
   final format = root['format']?.toString();
   final styles = <CustomTailStyle>[];
   if (format == customTailPackFormat || format == customTailLibraryFormat) {
-    for (final item in (root['styles'] as List? ?? const [])) {
-      if (item is Map) {
-        try {
-          styles.add(CustomTailStyle.fromJson(Map<String, dynamic>.from(item)));
-        } catch (_) {
-          // Skip one corrupt item rather than rejecting the whole share pack.
-        }
+    final rawList = root['styles'];
+    if (rawList is! List) {
+      throw const FormatException('尾巴分享包缺少有效的 styles 数组');
+    }
+    for (var i = 0; i < rawList.length; i++) {
+      final item = rawList[i];
+      if (item is! Map) {
+        throw FormatException('第 ${i + 1} 款自定义尾巴格式无效');
+      }
+      try {
+        styles.add(CustomTailStyle.fromJson(Map<String, dynamic>.from(item)));
+      } catch (error) {
+        // R3-M05: Never silently discard corrupted entries in a share pack.
+        throw FormatException('第 ${i + 1} 款自定义尾巴解析失败：$error');
       }
     }
-  } else if (root['bundledTails'] is List) {
-    // Also gracefully import bundled custom tails from a `.bcs-bubble.json` pack!
-    for (final item in (root['bundledTails'] as List)) {
-      if (item is Map) {
-        try {
-          styles.add(CustomTailStyle.fromJson(Map<String, dynamic>.from(item)));
-        } catch (_) {
-          // Skip corrupt bundled tail entry.
-        }
+  } else if (root.containsKey('bundledTails')) {
+    final rawBundled = root['bundledTails'];
+    if (rawBundled is! List) {
+      throw const FormatException('分享包的 bundledTails 字段必须是数组');
+    }
+    for (var i = 0; i < rawBundled.length; i++) {
+      final item = rawBundled[i];
+      if (item is! Map) {
+        throw FormatException('第 ${i + 1} 款配套尾巴格式无效');
+      }
+      try {
+        styles.add(CustomTailStyle.fromJson(Map<String, dynamic>.from(item)));
+      } catch (error) {
+        throw FormatException('第 ${i + 1} 款配套尾巴解析失败：$error');
       }
     }
   } else {
@@ -753,6 +768,29 @@ String customTailImportSpecMarkdown() => '''
 ''';
 
 /// Singleton runtime registry + local store for user-created custom tails.
+/// Staged two-phase commit handle for [CustomTailLibrary] so cross-library
+/// transactions never publish in-memory definitions or bump revisions before
+/// BOTH tail and bubble persistence succeed (F04).
+class StagedCustomTailCommit {
+  StagedCustomTailCommit._({
+    required this.saved,
+    required this.previousById,
+    required this.targetById,
+    required this.decodedById,
+    required this.decodedSourceBytesById,
+    required this.persist,
+  });
+
+  final List<CustomTailStyle> saved;
+  final Map<String, CustomTailStyle?> previousById;
+  final Map<String, CustomTailStyle?> targetById;
+  final Map<String, ui.Image> decodedById;
+  /// R3-M06: Exact image bytes decoded for each staged image so synchronous
+  /// publish can detect any `_embedded` change during partner-library writes.
+  final Map<String, Uint8List> decodedSourceBytesById;
+  final bool persist;
+}
+
 class CustomTailLibrary {
   CustomTailLibrary._();
   static final CustomTailLibrary instance = CustomTailLibrary._();
@@ -761,6 +799,8 @@ class CustomTailLibrary {
   final Map<String, CustomTailStyle> _byId = {};
   final Map<String, CustomTailStyle> _embedded = {};
   final Map<String, ui.Image> _decodedImages = {};
+  /// R3-M07: Exact bytes that produced each cached `ui.Image` in `_decodedImages`.
+  final Map<String, Uint8List> _decodedImageSourceBytes = {};
   final Map<String, Future<ui.Image?>> _decoding = {};
   final Map<String, int> _decodeEpoch = {};
   bool _loaded = false;
@@ -768,14 +808,76 @@ class CustomTailLibrary {
 
   List<CustomTailStyle> get styles => List.unmodifiable(_byId.values);
 
-  CustomTailStyle? styleFor(String? id) =>
-      id == null || id.isEmpty ? null : (_byId[id] ?? _embedded[id]);
+  static const Object _frozenScopeZoneKey = #_bcsFrozenCustomTailScope;
+  static int _frozenScopeSeq = 0;
+
+  /// M8-09: Allocates a process-wide unique frozen scope ID shared by both
+  /// preview and export scopes so negative geometry cache revisions never collide.
+  static int nextFrozenScopeId() => ++_frozenScopeSeq;
+
+  /// Runs [action] in a Zone where [styleFor], [imageFor], and [activeRevision]
+  /// resolve ONLY from the frozen export snapshot maps (R22).
+  static T runWithFrozenStyles<T>({
+    required Map<String, CustomTailStyle> styles,
+    required Map<String, ui.Image> images,
+    int? scopeId,
+    required T Function() action,
+  }) =>
+      runZoned(
+        action,
+        zoneValues: {
+          _frozenScopeZoneKey: (
+            id: scopeId ?? ++_frozenScopeSeq,
+            styles: styles,
+            images: images,
+          ),
+        },
+      );
+
+  ({int id, Map<String, CustomTailStyle> styles, Map<String, ui.Image> images})?
+      get _frozenScope => Zone.current[_frozenScopeZoneKey] as ({
+            int id,
+            Map<String, CustomTailStyle> styles,
+            Map<String, ui.Image> images,
+          })?;
+
+  int get activeRevision {
+    final frozen = _frozenScope;
+    return frozen != null ? -frozen.id : revision.value;
+  }
+
+  CustomTailStyle? styleFor(String? id) {
+    if (id == null || id.isEmpty) return null;
+    final frozen = _frozenScope;
+    if (frozen != null) return frozen.styles[id];
+    return _byId[id] ?? _embedded[id];
+  }
 
   ui.Image? imageFor(String? id) {
     if (id == null || id.isEmpty) return null;
-    final cached = _decodedImages[id];
-    if (cached != null) return cached;
+    final frozen = _frozenScope;
+    if (frozen != null) return frozen.images[id];
     final style = styleFor(id);
+    final cached = _decodedImages[id];
+    if (cached != null) {
+      if (style == null) return cached;
+      final cachedBytes = _decodedImageSourceBytes[id];
+      if (style.isImage &&
+          style.imageBytes != null &&
+          cachedBytes != null &&
+          (identical(cachedBytes, style.imageBytes) ||
+              listEquals(cachedBytes, style.imageBytes))) {
+        if (!identical(cachedBytes, style.imageBytes)) {
+          _decodedImageSourceBytes[id] = style.imageBytes!;
+        }
+        return cached;
+      }
+      // R4-M07: Evict stale decoded texture if effective style bytes changed.
+      _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
+      _decoding.remove(id);
+      _decodedImageSourceBytes.remove(id);
+      _disposeTailImageDeferred(_decodedImages.remove(id));
+    }
     if (style != null && style.isImage && !_decoding.containsKey(id)) {
       ensureDecoded(style);
     }
@@ -793,6 +895,23 @@ class CustomTailLibrary {
       for (final style in loaded) {
         _byId.putIfAbsent(style.id, () => style);
       }
+      // R4-M07: Evict any decoded texture whose bytes no longer match `styleFor(id)`.
+      for (final id in _decodedImages.keys.toList()) {
+        final effective = styleFor(id);
+        final cachedBytes = _decodedImageSourceBytes[id];
+        final matches = effective != null &&
+            effective.isImage &&
+            effective.imageBytes != null &&
+            cachedBytes != null &&
+            (identical(cachedBytes, effective.imageBytes) ||
+                listEquals(cachedBytes, effective.imageBytes));
+        if (!matches) {
+          _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
+          _decoding.remove(id);
+          _decodedImageSourceBytes.remove(id);
+          _disposeTailImageDeferred(_decodedImages.remove(id));
+        }
+      }
       _loaded = true;
       revision.value++;
     } finally {
@@ -804,9 +923,21 @@ class CustomTailLibrary {
     CustomTailStyle style, {
     bool notify = true,
   }) async {
-    if (!style.isImage) return null;
+    if (!style.isImage || style.imageBytes == null) return null;
     final existing = _decodedImages[style.id];
-    if (existing != null) return existing;
+    final existingBytes = _decodedImageSourceBytes[style.id];
+    if (existing != null &&
+        existingBytes != null &&
+        (identical(existingBytes, style.imageBytes) ||
+            listEquals(existingBytes, style.imageBytes))) {
+      return existing;
+    }
+    if (existing != null) {
+      _decodeEpoch[style.id] = (_decodeEpoch[style.id] ?? 0) + 1;
+      _decoding.remove(style.id);
+      _decodedImageSourceBytes.remove(style.id);
+      _disposeTailImageDeferred(_decodedImages.remove(style.id));
+    }
     final epoch = _decodeEpoch[style.id] ?? 0;
     return _decoding.putIfAbsent(style.id, () async {
       try {
@@ -820,6 +951,7 @@ class CustomTailLibrary {
         }
         final prev = _decodedImages[style.id];
         _decodedImages[style.id] = decoded;
+        _decodedImageSourceBytes[style.id] = style.imageBytes!;
         if (notify) revision.value++;
         _disposeTailImageDeferred(prev);
         return decoded;
@@ -854,26 +986,405 @@ class CustomTailLibrary {
   Future<void> Function(List<CustomTailStyle> styles)? debugSaveOverride;
 
   Future<void>? _activeMutation;
+  final List<({Future<void> done, Object? Function() error})> _activeJobs = [];
+  bool _rejectNewWritesForClose = false;
+
+  void setRejectNewWritesForClose(bool reject) {
+    _rejectNewWritesForClose = reject;
+  }
+
+  bool get hasPendingMutations =>
+      _activeJobs.isNotEmpty || _activeMutation != null;
+
   Future<T> _runSerialized<T>(Future<T> Function() action) async {
-    while (_activeMutation != null) {
-      try {
-        await _activeMutation;
-      } catch (_) {}
+    if (_rejectNewWritesForClose) {
+      throw StateError('窗口正在保存并关闭，已拒绝新的自定义尾巴库写入');
     }
     final completer = Completer<void>();
-    _activeMutation = completer.future;
+    Object? caughtError;
+    final job = (done: completer.future, error: () => caughtError);
+    _activeJobs.add(job);
     try {
+      while (_activeMutation != null) {
+        try {
+          await _activeMutation;
+        } catch (_) {}
+      }
+      _activeMutation = completer.future;
       return await action();
+    } catch (error) {
+      caughtError = error;
+      rethrow;
     } finally {
       if (identical(_activeMutation, completer.future)) {
         _activeMutation = null;
       }
       if (!completer.isCompleted) completer.complete();
+      _activeJobs.remove(job);
     }
   }
 
-  Future<void> _persistStyles(List<CustomTailStyle> styles) =>
-      (debugSaveOverride ?? storage.saveCustomTailLibrary)(styles);
+  Future<void> _persistStyles(
+    List<CustomTailStyle> styles, {
+    bool isRollback = false,
+  }) async {
+    if (debugSaveOverride != null) {
+      await debugSaveOverride!(styles);
+      return;
+    }
+    await storage.saveCustomTailLibrary(styles, isRollback: isRollback);
+  }
+
+  /// Waits for any in-flight tail library mutation transaction to settle (H09/R3-M10).
+  Future<void> waitForPendingMutations({bool propagateError = false}) async {
+    Object? firstError;
+    while (_activeJobs.isNotEmpty || _activeMutation != null) {
+      final snapshot = List.of(_activeJobs);
+      if (snapshot.isNotEmpty) {
+        await Future.wait([for (final j in snapshot) j.done]);
+        for (final j in snapshot) {
+          final err = j.error();
+          if (err != null && firstError == null) {
+            firstError = err;
+          }
+        }
+      } else if (_activeMutation != null) {
+        try {
+          await _activeMutation;
+        } catch (_) {}
+      }
+    }
+    if (propagateError && firstError != null) {
+      throw StateError('自定义尾巴库保存事务失败：$firstError');
+    }
+  }
+
+  /// Runs [action] while holding this library's exclusive mutation lock so
+  /// cross-library transactions (Tail -> Bubble fixed lock order) cannot
+  /// interleave with concurrent user edits or swallow rollback errors (R03).
+  Future<T> runWithLock<T>(Future<T> Function() action) =>
+      _runSerialized(() async {
+        await ensureLoaded();
+        return action();
+      });
+
+  /// Unlocked two-phase stage for upserting tails — MUST ONLY be called from
+  /// inside [runWithLock]. Strictly validates/decodes all image tails (F14) and
+  /// writes disk WITHOUT publishing `_byId` / `_decodedImages` / `revision` yet (F04).
+  Future<StagedCustomTailCommit> stageUpsertAllUnlocked(
+    Iterable<CustomTailStyle> items, {
+    bool persist = true,
+  }) async {
+    final dedupedById = <String, CustomTailStyle>{};
+    for (final style in items) {
+      dedupedById[style.id] = style;
+    }
+    final saved = dedupedById.values.toList(growable: false);
+    final previousById = <String, CustomTailStyle?>{
+      for (final style in saved) style.id: _byId[style.id],
+    };
+    final targetById = <String, CustomTailStyle?>{
+      for (final style in saved) style.id: style,
+    };
+    final decodedById = <String, ui.Image>{};
+    final decodedSourceBytesById = <String, Uint8List>{};
+    try {
+      for (final style in saved) {
+        // H10: Always validate kind == image (never bypass via isImage when bytes empty).
+        if (style.kind == CustomTailKind.image) {
+          final bytes = style.imageBytes;
+          if (bytes == null || bytes.isEmpty) {
+            throw FormatException('自定义尾巴「${style.name}」缺少有效图片数据');
+          }
+          try {
+            decodedById[style.id] = await decodeOriginalImage(bytes);
+            decodedSourceBytesById[style.id] = bytes;
+          } catch (error) {
+            throw FormatException('自定义尾巴「${style.name}」图片数据损坏，无法解析：$error');
+          }
+        }
+      }
+      final candidateMap = Map<String, CustomTailStyle>.of(_byId);
+      for (final style in saved) {
+        candidateMap[style.id] = style;
+      }
+      if (persist) {
+        await _persistStyles(candidateMap.values.toList(growable: false));
+      }
+      return StagedCustomTailCommit._(
+        saved: saved,
+        previousById: previousById,
+        targetById: targetById,
+        decodedById: decodedById,
+        decodedSourceBytesById: decodedSourceBytesById,
+        persist: persist,
+      );
+    } catch (_) {
+      for (final img in decodedById.values) {
+        img.dispose();
+      }
+      rethrow;
+    }
+  }
+
+  /// Unlocked two-phase stage for applying a per-ID delta (`null` = delete)
+  /// against LIVE `_byId` INSIDE [runWithLock] (F03/F04/F24).
+  Future<StagedCustomTailCommit> stageDeltaUnlocked(
+    Map<String, CustomTailStyle?> targetById, {
+    bool persist = true,
+  }) async {
+    final previousById = <String, CustomTailStyle?>{
+      for (final id in targetById.keys) id: _byId[id],
+    };
+    final saved = <CustomTailStyle>[
+      for (final v in targetById.values)
+        if (v != null) v,
+    ];
+    final previousEmbeddedById = <String, CustomTailStyle?>{
+      for (final id in targetById.keys) id: _embedded[id],
+    };
+    final candidateMap = Map<String, CustomTailStyle>.of(_byId);
+    final decodedById = <String, ui.Image>{};
+    final decodedSourceBytesById = <String, Uint8List>{};
+    try {
+      for (final entry in targetById.entries) {
+        final style = entry.value;
+        if (style == null) {
+          candidateMap.remove(entry.key);
+          final embedded = previousEmbeddedById[entry.key];
+          if (embedded != null &&
+              embedded.isImage &&
+              embedded.imageBytes != null) {
+            try {
+              decodedById[entry.key] =
+                  await decodeOriginalImage(embedded.imageBytes!);
+              decodedSourceBytesById[entry.key] = embedded.imageBytes!;
+            } catch (_) {}
+          }
+        } else {
+          candidateMap[entry.key] = style;
+          if (style.kind == CustomTailKind.image) {
+            final bytes = style.imageBytes;
+            if (bytes != null && bytes.isNotEmpty) {
+              try {
+                decodedById[entry.key] = await decodeOriginalImage(bytes);
+                decodedSourceBytesById[entry.key] = bytes;
+              } catch (_) {}
+            }
+          }
+        }
+      }
+      if (persist) {
+        await _persistStyles(candidateMap.values.toList(growable: false));
+      }
+      // M08: Re-check if `_embedded[id]` changed while persisting disk; if so,
+      // discard stale decoded fallback and decode the latest embedded bytes.
+      for (final entry in targetById.entries) {
+        if (entry.value == null &&
+            !identical(_embedded[entry.key], previousEmbeddedById[entry.key])) {
+          decodedById.remove(entry.key)?.dispose();
+          decodedSourceBytesById.remove(entry.key);
+          final latestEmbedded = _embedded[entry.key];
+          if (latestEmbedded != null &&
+              latestEmbedded.isImage &&
+              latestEmbedded.imageBytes != null) {
+            try {
+              decodedById[entry.key] =
+                  await decodeOriginalImage(latestEmbedded.imageBytes!);
+              decodedSourceBytesById[entry.key] = latestEmbedded.imageBytes!;
+            } catch (_) {}
+          }
+        }
+      }
+      return StagedCustomTailCommit._(
+        saved: saved,
+        previousById: previousById,
+        targetById: Map<String, CustomTailStyle?>.of(targetById),
+        decodedById: decodedById,
+        decodedSourceBytesById: decodedSourceBytesById,
+        persist: persist,
+      );
+    } catch (_) {
+      for (final img in decodedById.values) {
+        img.dispose();
+      }
+      rethrow;
+    }
+  }
+
+  /// Synchronously publishes a staged commit into memory after all participating
+  /// libraries have persisted cleanly (zero `await`, F04 / R3-M06).
+  void publishStagedCommitUnlocked(StagedCustomTailCommit staged) {
+    if (staged.targetById.isEmpty) return;
+    final toDispose = <ui.Image>[];
+    final staleEmbeddedToDecode = <String>[];
+    for (final entry in staged.targetById.entries) {
+      final id = entry.key;
+      if (entry.value == null) {
+        _byId.remove(id);
+      } else {
+        _byId[id] = entry.value!;
+      }
+      _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
+      _decoding.remove(id);
+      final oldImg = _decodedImages.remove(id);
+      _decodedImageSourceBytes.remove(id);
+      if (oldImg != null) toDispose.add(oldImg);
+      final nextImg = staged.decodedById[id];
+      final stagedBytes = staged.decodedSourceBytesById[id];
+      if (entry.value == null) {
+        // R3-M06: Re-verify synchronously at publish time that `_embedded[id]`
+        // STILL matches the bytes we decoded during stage; if embedded changed
+        // during partner-library disk I/O, discard stale image & re-decode live.
+        final liveEmb = _embedded[id];
+        if (liveEmb != null && liveEmb.isImage && liveEmb.imageBytes != null) {
+          if (nextImg != null &&
+              stagedBytes != null &&
+              listEquals(liveEmb.imageBytes, stagedBytes)) {
+            _decodedImages[id] = nextImg;
+            _decodedImageSourceBytes[id] = stagedBytes;
+          } else {
+            if (nextImg != null) toDispose.add(nextImg);
+            staleEmbeddedToDecode.add(id);
+          }
+        } else if (nextImg != null) {
+          toDispose.add(nextImg);
+        }
+      } else if (nextImg != null && stagedBytes != null) {
+        _decodedImages[id] = nextImg;
+        _decodedImageSourceBytes[id] = stagedBytes;
+      } else if (nextImg != null) {
+        toDispose.add(nextImg);
+      }
+    }
+    revision.value++;
+    for (final img in toDispose) {
+      _disposeTailImageDeferred(img);
+    }
+    for (final id in staleEmbeddedToDecode) {
+      unawaited(ensureDecodedById(id));
+    }
+  }
+
+  /// Reverts disk persistence for a staged commit whose partner library failed
+  /// BEFORE publish (in-memory `_byId` was never modified, F04).
+  Future<void> rollbackStagedCommitUnlocked(
+      StagedCustomTailCommit staged) async {
+    for (final img in staged.decodedById.values) {
+      img.dispose();
+    }
+    if (staged.persist && staged.targetById.isNotEmpty) {
+      // M01: Use isRollback so failed candidate never rotates into `.bak`.
+      await _persistStyles(
+        _byId.values.toList(growable: false),
+        isRollback: true,
+      );
+    }
+  }
+
+  /// R3-H08: Runs existence/kind validation + creation INSIDE the exclusive tail
+  /// lock so concurrent image tail creation can never be clobbered by a vector tail.
+  Future<({CustomTailStyle saved, CustomTailStyle? previous})>
+      createOrUpdateVectorInLock({
+    String? id,
+    required CustomTailStyle Function(CustomTailStyle? liveExisting) build,
+    bool persist = true,
+  }) =>
+      runWithLock(() async {
+        final live = (id != null && id.isNotEmpty)
+            ? (_byId[id] ?? _embedded[id])
+            : null;
+        final built = build(live);
+        final res = await upsertAllUnlocked([built], persist: persist);
+        return (saved: res.saved.first, previous: res.previousById[built.id]);
+      });
+
+  /// H02: Reads live `existing` and commits an updated tail atomically INSIDE
+  /// the library lock so concurrent manual edits are never overwritten.
+  Future<({CustomTailStyle saved, CustomTailStyle? previous})>
+      updateByIdWithDelta(
+    String tailStyleId,
+    Future<CustomTailStyle> Function(CustomTailStyle liveExisting) transform, {
+    bool persist = true,
+  }) =>
+      runWithLock(() async {
+        final live = _byId[tailStyleId] ?? _embedded[tailStyleId];
+        if (live == null) {
+          throw StateError('未找到自定义尾巴：$tailStyleId');
+        }
+        final updated = await transform(live);
+        final res = await upsertAllUnlocked([updated], persist: persist);
+        return (saved: res.saved.first, previous: res.previousById[updated.id]);
+      });
+
+  /// Snapshot of live global tails — MUST ONLY be inspected inside [runWithLock].
+  Map<String, CustomTailStyle> snapshotByIdUnlocked() =>
+      Map<String, CustomTailStyle>.unmodifiable(_byId);
+
+  /// Unlocked upsertAll — MUST ONLY be called from inside [runWithLock].
+  /// Returns a per-ID map of previous values (`null` = did not exist before)
+  /// so cross-library rollback restores ONLY the IDs written by this transaction.
+  Future<({List<CustomTailStyle> saved, Map<String, CustomTailStyle?> previousById})>
+      upsertAllUnlocked(
+    Iterable<CustomTailStyle> items, {
+    bool persist = true,
+  }) async {
+    final staged = await stageUpsertAllUnlocked(items, persist: persist);
+    publishStagedCommitUnlocked(staged);
+    return (saved: staged.saved, previousById: staged.previousById);
+  }
+
+  /// Unlocked scoped rollback — MUST ONLY be called from inside [runWithLock].
+  /// Restores ONLY the keys in [targetById] without touching unrelated tails.
+  Future<void> applyDeltaUnlocked(
+    Map<String, CustomTailStyle?> targetById, {
+    bool persist = true,
+  }) async {
+    if (targetById.isEmpty) return;
+    final staged = await stageDeltaUnlocked(targetById, persist: persist);
+    publishStagedCommitUnlocked(staged);
+  }
+
+  /// Serialized scoped per-ID delta apply (F03).
+  Future<void> applyDelta(
+    Map<String, CustomTailStyle?> targetById, {
+    bool persist = true,
+  }) =>
+      runWithLock(() => applyDeltaUnlocked(targetById, persist: persist));
+
+  /// Serialized upsert that also returns the previous value of [style.id] for
+  /// exact scoped AI checkpoints (R02).
+  Future<({CustomTailStyle saved, CustomTailStyle? previous})> upsertWithDelta(
+    CustomTailStyle style, {
+    bool persist = true,
+  }) =>
+      _runSerialized(() async {
+        await ensureLoaded();
+        final res = await upsertAllUnlocked([style], persist: persist);
+        return (saved: res.saved.first, previous: res.previousById[style.id]);
+      });
+
+  /// Serialized upsertAll that also returns per-ID previous values for exact
+  /// scoped AI checkpoints (R02).
+  Future<({List<CustomTailStyle> saved, Map<String, CustomTailStyle?> previousById})>
+      upsertAllWithDelta(
+    Iterable<CustomTailStyle> items, {
+    bool persist = true,
+  }) =>
+      _runSerialized(() async {
+        await ensureLoaded();
+        return upsertAllUnlocked(items, persist: persist);
+      });
+
+  /// Serialized remove that returns the removed style (or null if absent) for
+  /// exact scoped AI checkpoints (R02).
+  Future<CustomTailStyle?> removeWithDelta(String id) => _runSerialized(() async {
+        await ensureLoaded();
+        final existing = _byId[id];
+        if (existing == null) return null;
+        await applyDeltaUnlocked({id: null}, persist: true);
+        return existing;
+      });
 
   Future<CustomTailStyle> upsert(
     CustomTailStyle style, {
@@ -881,34 +1392,8 @@ class CustomTailLibrary {
   }) =>
       _runSerialized(() async {
         await ensureLoaded();
-        ui.Image? decoded;
-        if (style.isImage && style.imageBytes != null) {
-          try {
-            decoded = await decodeOriginalImage(style.imageBytes!);
-          } catch (_) {
-            decoded = null;
-          }
-        }
-        try {
-          final candidateMap = Map<String, CustomTailStyle>.of(_byId)
-            ..[style.id] = style;
-          if (persist) {
-            await _persistStyles(candidateMap.values.toList(growable: false));
-          }
-          _byId[style.id] = style;
-          _decodeEpoch[style.id] = (_decodeEpoch[style.id] ?? 0) + 1;
-          _decoding.remove(style.id);
-          final oldImg = _decodedImages.remove(style.id);
-          if (decoded != null) {
-            _decodedImages[style.id] = decoded;
-          }
-          revision.value++;
-          _disposeTailImageDeferred(oldImg);
-          return style;
-        } catch (_) {
-          decoded?.dispose();
-          rethrow;
-        }
+        final res = await upsertAllUnlocked([style], persist: persist);
+        return res.saved.first;
       });
 
   Future<List<CustomTailStyle>> upsertAll(
@@ -917,76 +1402,89 @@ class CustomTailLibrary {
   }) =>
       _runSerialized(() async {
         await ensureLoaded();
-        // Deduplicate by ID (last wins) so repeated IDs in a share pack never
-        // dispose the freshly installed ui.Image handle.
-        final dedupedById = <String, CustomTailStyle>{};
-        for (final style in items) {
-          dedupedById[style.id] = style;
-        }
-        final saved = dedupedById.values.toList(growable: false);
-        final decodedById = <String, ui.Image>{};
-        try {
-          for (final style in saved) {
-            if (style.isImage && style.imageBytes != null) {
-              try {
-                final decoded = await decodeOriginalImage(style.imageBytes!);
-                decodedById[style.id] = decoded;
-              } catch (_) {
-                // Keep non-decodable entry without aborting the batch.
-              }
-            }
-          }
-          final candidateMap = Map<String, CustomTailStyle>.of(_byId);
-          for (final style in saved) {
-            candidateMap[style.id] = style;
-          }
-          if (persist) {
-            await _persistStyles(candidateMap.values.toList(growable: false));
-          }
-          final toDispose = <ui.Image>[];
-          for (final style in saved) {
-            _byId[style.id] = style;
-            _decodeEpoch[style.id] = (_decodeEpoch[style.id] ?? 0) + 1;
-            _decoding.remove(style.id);
-            final oldImg = _decodedImages.remove(style.id);
-            if (oldImg != null) toDispose.add(oldImg);
-            final nextImg = decodedById[style.id];
-            if (nextImg != null) {
-              _decodedImages[style.id] = nextImg;
-            }
-          }
-          revision.value++;
-          for (final img in toDispose) {
-            _disposeTailImageDeferred(img);
-          }
-          return saved;
-        } catch (_) {
-          for (final img in decodedById.values) {
-            img.dispose();
-          }
-          rethrow;
-        }
+        final res = await upsertAllUnlocked(items, persist: persist);
+        return res.saved;
       });
 
   /// Registers embedded custom tails from a loaded project without polluting
   /// the user's permanent global library.
+  /// F20 & M09: Deduplicates duplicate IDs (last wins) before parallel decode
+  /// so a live handle is never disposed and re-installed.
   Future<void> registerEmbedded(Iterable<CustomTailStyle> items) async {
     await ensureLoaded();
-    final toDecode = <CustomTailStyle>[];
+    final dedupedById = <String, CustomTailStyle>{};
+    for (final s in items) {
+      dedupedById[s.id] = s;
+    }
+    final list = dedupedById.values.toList(growable: false);
+    if (list.isEmpty) return;
+    final toReplaceImage = <CustomTailStyle>[];
+    final toEvictImageIds = <String>[];
     var changed = false;
-    for (final style in items) {
+    for (final style in list) {
       _embedded[style.id] = style;
-      if (!_byId.containsKey(style.id)) {
-        if (style.isImage) toDecode.add(style);
-        changed = true;
+      if (_byId.containsKey(style.id)) continue;
+      changed = true;
+      if (style.isImage && style.imageBytes != null) {
+        // R3-M07: Compare against the ACTUAL bytes currently cached in
+        // `_decodedImages[id]`, not previous `_embedded` metadata, so
+        // overlapping async registrations never leave stale texture A cached.
+        final cachedBytes = _decodedImageSourceBytes[style.id];
+        final cacheMatches = _decodedImages.containsKey(style.id) &&
+            cachedBytes != null &&
+            listEquals(cachedBytes, style.imageBytes);
+        if (!cacheMatches) {
+          toReplaceImage.add(style);
+        }
+      } else if (_decodedImages.containsKey(style.id)) {
+        toEvictImageIds.add(style.id);
       }
     }
-    if (toDecode.isNotEmpty) {
+    final decodedNext = <String, ui.Image?>{};
+    if (toReplaceImage.isNotEmpty) {
       await Future.wait([
-        for (final s in toDecode) ensureDecoded(s, notify: false),
+        for (final s in toReplaceImage)
+          () async {
+            try {
+              decodedNext[s.id] = await decodeOriginalImage(s.imageBytes!);
+            } catch (_) {
+              decodedNext[s.id] = null;
+            }
+          }(),
       ]);
     }
+    final toDispose = <ui.Image>[];
+    for (final id in toEvictImageIds) {
+      if (_byId.containsKey(id)) continue;
+      _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
+      _decoding.remove(id);
+      final old = _decodedImages.remove(id);
+      _decodedImageSourceBytes.remove(id);
+      if (old != null) toDispose.add(old);
+    }
+    for (final style in toReplaceImage) {
+      final nextImg = decodedNext[style.id];
+      if (_byId.containsKey(style.id) ||
+          !identical(_embedded[style.id], style)) {
+        nextImg?.dispose();
+        continue;
+      }
+      _decodeEpoch[style.id] = (_decodeEpoch[style.id] ?? 0) + 1;
+      _decoding.remove(style.id);
+      final old = _decodedImages.remove(style.id);
+      _decodedImageSourceBytes.remove(style.id);
+      if (old != null) toDispose.add(old);
+      if (nextImg != null && style.imageBytes != null) {
+        _decodedImages[style.id] = nextImg;
+        _decodedImageSourceBytes[style.id] = style.imageBytes!;
+      } else if (nextImg != null) {
+        toDispose.add(nextImg);
+      }
+    }
     if (changed) revision.value++;
+    for (final img in toDispose) {
+      _disposeTailImageDeferred(img);
+    }
   }
 
   void clearEmbedded() {
@@ -998,6 +1496,7 @@ class CustomTailLibrary {
         _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
         _decoding.remove(id);
         final img = _decodedImages.remove(id);
+        _decodedImageSourceBytes.remove(id);
         if (img != null) toDispose.add(img);
       }
     }
@@ -1010,15 +1509,69 @@ class CustomTailLibrary {
   Future<bool> remove(String id) => _runSerialized(() async {
         await ensureLoaded();
         if (!_byId.containsKey(id)) return false;
-        final candidateMap = Map<String, CustomTailStyle>.of(_byId)..remove(id);
-        await _persistStyles(candidateMap.values.toList(growable: false));
-        _byId.remove(id);
-        _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
-        _decoding.remove(id);
-        final oldImg = _decodedImages.remove(id);
-        revision.value++;
-        _disposeTailImageDeferred(oldImg);
-        return true;
+        ui.Image? embeddedDecoded;
+        final embeddedFallback = _embedded[id];
+        if (embeddedFallback != null &&
+            embeddedFallback.isImage &&
+            embeddedFallback.imageBytes != null) {
+          try {
+            embeddedDecoded =
+                await decodeOriginalImage(embeddedFallback.imageBytes!);
+          } catch (_) {
+            embeddedDecoded = null;
+          }
+        }
+        try {
+          final candidateMap = Map<String, CustomTailStyle>.of(_byId)
+            ..remove(id);
+          await _persistStyles(candidateMap.values.toList(growable: false));
+          // M08 & R3-M06: Re-verify embedded fallback didn't change during disk persist
+          // or during re-decode before synchronously publishing into `_decodedImages`.
+          var expectedEmbedded = embeddedFallback;
+          if (!identical(_embedded[id], expectedEmbedded)) {
+            embeddedDecoded?.dispose();
+            embeddedDecoded = null;
+            expectedEmbedded = _embedded[id];
+            if (expectedEmbedded != null &&
+                expectedEmbedded.isImage &&
+                expectedEmbedded.imageBytes != null) {
+              try {
+                embeddedDecoded =
+                    await decodeOriginalImage(expectedEmbedded.imageBytes!);
+              } catch (_) {}
+            }
+          }
+          _byId.remove(id);
+          _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
+          _decoding.remove(id);
+          final oldImg = _decodedImages.remove(id);
+          _decodedImageSourceBytes.remove(id);
+          var needsLiveDecode = false;
+          final liveEmb = _embedded[id];
+          if (liveEmb != null && liveEmb.isImage && liveEmb.imageBytes != null) {
+            if (embeddedDecoded != null &&
+                expectedEmbedded != null &&
+                expectedEmbedded.imageBytes != null &&
+                listEquals(liveEmb.imageBytes, expectedEmbedded.imageBytes)) {
+              _decodedImages[id] = embeddedDecoded;
+              _decodedImageSourceBytes[id] = liveEmb.imageBytes!;
+            } else {
+              embeddedDecoded?.dispose();
+              needsLiveDecode = true;
+            }
+          } else {
+            embeddedDecoded?.dispose();
+          }
+          revision.value++;
+          _disposeTailImageDeferred(oldImg);
+          if (needsLiveDecode) {
+            unawaited(ensureDecodedById(id));
+          }
+          return true;
+        } catch (_) {
+          embeddedDecoded?.dispose();
+          rethrow;
+        }
       });
 
   /// Atomically replaces the custom tail library with [snapshot]
@@ -1046,17 +1599,59 @@ class CustomTailLibrary {
               }
             }
           }
-          if (persist) {
-            await _persistStyles(nextList);
-          }
           final nextIds = {for (final s in nextList) s.id};
+          // R21: Pre-decode embedded fallback image tails for IDs leaving the
+          // global library so imageFor(id) never serves stale deleted global pixels.
+          final embeddedFallbackImages = <String, ui.Image>{};
+          final embeddedFallbackBytes = <String, Uint8List>{};
+          for (final id in _embedded.keys) {
+            if (!nextIds.contains(id)) {
+              final embedded = _embedded[id]!;
+              if (embedded.isImage && embedded.imageBytes != null) {
+                try {
+                  embeddedFallbackImages[id] =
+                      await decodeOriginalImage(embedded.imageBytes!);
+                  embeddedFallbackBytes[id] = embedded.imageBytes!;
+                } catch (_) {}
+              }
+            }
+          }
+          if (persist) {
+            try {
+              await _persistStyles(nextList);
+            } catch (_) {
+              for (final img in embeddedFallbackImages.values) {
+                img.dispose();
+              }
+              rethrow;
+            }
+          }
           final toDispose = <ui.Image>[];
+          final staleEmbeddedToDecode = <String>[];
           for (final id in _decodedImages.keys.toList()) {
-            if (!nextIds.contains(id) && !_embedded.containsKey(id)) {
+            if (!nextIds.contains(id)) {
               _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
               _decoding.remove(id);
               final img = _decodedImages.remove(id);
+              _decodedImageSourceBytes.remove(id);
               if (img != null) toDispose.add(img);
+            }
+          }
+          for (final entry in embeddedFallbackImages.entries) {
+            final liveEmb = _embedded[entry.key];
+            final expectedBytes = embeddedFallbackBytes[entry.key];
+            if (liveEmb != null &&
+                liveEmb.isImage &&
+                liveEmb.imageBytes != null &&
+                expectedBytes != null &&
+                listEquals(liveEmb.imageBytes, expectedBytes)) {
+              _decodedImages[entry.key] = entry.value;
+              _decodedImageSourceBytes[entry.key] = expectedBytes;
+            } else {
+              toDispose.add(entry.value);
+              if (liveEmb != null && liveEmb.isImage) {
+                staleEmbeddedToDecode.add(entry.key);
+              }
             }
           }
           _byId.clear();
@@ -1065,15 +1660,22 @@ class CustomTailLibrary {
             _decodeEpoch[style.id] = (_decodeEpoch[style.id] ?? 0) + 1;
             _decoding.remove(style.id);
             final old = _decodedImages.remove(style.id);
+            _decodedImageSourceBytes.remove(style.id);
             if (old != null) toDispose.add(old);
             final nextImg = decodedNext[style.id];
-            if (nextImg != null) {
+            if (nextImg != null && style.imageBytes != null) {
               _decodedImages[style.id] = nextImg;
+              _decodedImageSourceBytes[style.id] = style.imageBytes!;
+            } else if (nextImg != null) {
+              toDispose.add(nextImg);
             }
           }
           revision.value++;
           for (final img in toDispose) {
             _disposeTailImageDeferred(img);
+          }
+          for (final id in staleEmbeddedToDecode) {
+            unawaited(ensureDecodedById(id));
           }
         } catch (_) {
           for (final img in decodedNext.values) {
@@ -1090,8 +1692,10 @@ class CustomTailLibrary {
       _decoding.remove(id);
       _decodedImages.remove(id)?.dispose();
     }
+    _decodedImageSourceBytes.clear();
     _byId.clear();
     _embedded.clear();
+    _rejectNewWritesForClose = false;
     _loaded = true;
     revision.value++;
   }

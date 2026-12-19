@@ -611,6 +611,7 @@ class _BubbleFrameEditorDialogState extends State<_BubbleFrameEditorDialog> {
   int _brushColorValue = 0xffe94d72;
   double _brushWidth = 7.0;
   List<Offset>? _activeStrokePoints;
+  late final String _initialGuideText;
   bool _saving = false;
 
   @override
@@ -618,8 +619,9 @@ class _BubbleFrameEditorDialogState extends State<_BubbleFrameEditorDialog> {
     super.initState();
     CustomTailLibrary.instance.ensureLoaded();
     final ex = widget.existing;
+    _initialGuideText = ex?.effectiveUsageGuide ?? '';
     _nameCtrl = TextEditingController(text: ex?.name ?? '我的专属气泡');
-    _usageCtrl = TextEditingController(text: ex?.effectiveUsageGuide ?? '');
+    _usageCtrl = TextEditingController(text: _initialGuideText);
     _categoryCtrl = TextEditingController(text: ex?.category ?? '自定义');
     _authorCtrl = TextEditingController(text: ex?.author ?? '');
     _recipe = ex?.editorRecipe != null
@@ -703,8 +705,29 @@ class _BubbleFrameEditorDialogState extends State<_BubbleFrameEditorDialog> {
     try {
       final pngBytes = await renderBubbleFrameRecipeToPng(_recipe);
       final usage = _usageCtrl.text.trim();
+      final ex = widget.existing;
+      final usageEdited = usage != _initialGuideText.trim();
+      // R4-L04: Preserve an independent `description` created via MCP/import
+      // instead of merging both fields together on unrelated edits.
+      final String resolvedDescription;
+      final String resolvedUsageGuide;
+      if (ex == null) {
+        resolvedDescription = usage;
+        resolvedUsageGuide = usage;
+      } else if (!usageEdited) {
+        resolvedDescription = ex.description;
+        resolvedUsageGuide = ex.usageGuide;
+      } else if (ex.description.trim().isNotEmpty &&
+          ex.usageGuide.trim().isNotEmpty &&
+          ex.description.trim() != ex.usageGuide.trim()) {
+        resolvedDescription = ex.description;
+        resolvedUsageGuide = usage;
+      } else {
+        resolvedDescription = usage;
+        resolvedUsageGuide = usage;
+      }
       final style = CustomBubbleStyle(
-        id: widget.existing?.id ?? newCustomBubbleStyleId(name),
+        id: ex?.id ?? newCustomBubbleStyleId(name),
         name: name,
         bytes: pngBytes,
         imageWidth: 800,
@@ -713,8 +736,8 @@ class _BubbleFrameEditorDialogState extends State<_BubbleFrameEditorDialog> {
             ? '自定义'
             : _categoryCtrl.text.trim(),
         author: _authorCtrl.text.trim(),
-        description: usage,
-        usageGuide: usage,
+        description: resolvedDescription,
+        usageGuide: resolvedUsageGuide,
         allowAiUse: _allowAiUse,
         editorRecipe: _recipe.toJson(),
         scaleMode: _scaleMode,

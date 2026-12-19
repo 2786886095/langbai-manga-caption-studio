@@ -507,6 +507,14 @@ async function run() {
     assert.equal(persistedLog.format, 'langbai-agent-activity-log');
     assert.equal(persistedLog.entries[0].tool, 'export_custom_tail_pack');
 
+    // R27: Oversized HTTP 413 (>64MB) error forwarded through stdio MUST preserve original request ID!
+    const hugeRes = await client.request('tools/call', {
+      name: 'import_bcs_script',
+      arguments: { script: 'A'.repeat(65 * 1024 * 1024) },
+    });
+    assert.ok(hugeRes.error && hugeRes.error.code === -32600, `Expected correlated 413 JSON-RPC error, got: ${JSON.stringify(hugeRes)}`);
+    assert.ok(hugeRes.id != null, 'Response id must match caller request id (not null)');
+
     // 4. Stop desktop bridge and verify stdio offline fallback stays resilient!
     await bridge.stop();
 

@@ -63,6 +63,12 @@ Future<List<StickerAsset>> loadStickerLibrary() async {
 }
 
 Future<void> saveStickerLibrary(List<StickerAsset> assets) async {
+  // M8-06: Reject empty ID or empty bytes before persistence on Web/Electron too.
+  for (final asset in assets) {
+    if (asset.id.trim().isEmpty || asset.bytes.isEmpty) {
+      throw const FormatException('贴纸素材数据无效（缺少标识或图片字节为空），已中止保存');
+    }
+  }
   final raw = jsonEncode({
     'format': 'langbai-sticker-library',
     'schemaVersion': 1,
@@ -77,14 +83,15 @@ Future<void> saveStickerLibrary(List<StickerAsset> assets) async {
         )
         .toDart;
   } else {
-    try {
-      _storage?.callMethod<JSAny?>(
-        'setItem'.toJS,
-        'langbai-sticker-library'.toJS,
-        raw.toJS,
-      );
-    } catch (_) {
-      // Ignore quota/private-mode storage failure in pure browser mode.
+    final storage = _storage;
+    if (storage == null) {
+      throw StateError('浏览器本地存储不可用，无法保存表情包库');
     }
+    // M8-05: Never swallow quota/private-mode storage failure as silent success!
+    storage.callMethod<JSAny?>(
+      'setItem'.toJS,
+      'langbai-sticker-library'.toJS,
+      raw.toJS,
+    );
   }
 }

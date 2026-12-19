@@ -38,6 +38,8 @@ Future<BatchExportSelection?> showBatchExportDialog({
   required AppSettings settings,
   required Future<void> Function(ExportNamingSettings updated)
       onPersistNamingSettings,
+  Future<void> Function(String? activePresetId, ExportNamingRule activeRule)?
+      onPersistActiveRule,
 }) async {
   return showDialog<BatchExportSelection>(
     context: context,
@@ -47,6 +49,7 @@ Future<BatchExportSelection?> showBatchExportDialog({
       projectName: projectName,
       initialSettings: settings,
       onPersistNamingSettings: onPersistNamingSettings,
+      onPersistActiveRule: onPersistActiveRule,
     ),
   );
 }
@@ -58,6 +61,7 @@ class _BatchExportDialog extends StatefulWidget {
     required this.projectName,
     required this.initialSettings,
     required this.onPersistNamingSettings,
+    this.onPersistActiveRule,
   });
 
   final List<ImagePage> pages;
@@ -66,6 +70,10 @@ class _BatchExportDialog extends StatefulWidget {
   final AppSettings initialSettings;
   final Future<void> Function(ExportNamingSettings updated)
       onPersistNamingSettings;
+  final Future<void> Function(
+    String? activePresetId,
+    ExportNamingRule activeRule,
+  )? onPersistActiveRule;
 
   @override
   State<_BatchExportDialog> createState() => _BatchExportDialogState();
@@ -94,6 +102,8 @@ class _BatchExportDialogState extends State<_BatchExportDialog> {
       TextEditingController(text: _rule.startNumber.toString());
   bool _showFindReplace = false;
   bool _submitting = false;
+  bool _persistingPreset = false;
+  bool get _busy => _submitting || _persistingPreset;
   String? _statusMessage;
   bool _statusIsError = false;
   String? _startNumberError;
@@ -193,20 +203,28 @@ class _BatchExportDialogState extends State<_BatchExportDialog> {
   }
 
   Future<void> _persistCurrentChoice() async {
+    final activeId = _selectedPresetId.isEmpty ? null : _selectedPresetId;
     final nextSettings = _namingSettings.copyWith(
-      activePresetId: _selectedPresetId.isEmpty ? null : _selectedPresetId,
-      clearActivePresetId: _selectedPresetId.isEmpty,
+      activePresetId: activeId,
+      clearActivePresetId: activeId == null,
       activeRule: _rule,
     );
     _namingSettings = nextSettings;
     try {
-      await widget.onPersistNamingSettings(nextSettings);
+      if (widget.onPersistActiveRule != null) {
+        // R26: Only update activePresetId/activeRule onto latest persisted
+        // presets so an in-flight preset save/delete can never be clobbered.
+        await widget.onPersistActiveRule!(activeId, _rule);
+      } else {
+        await widget.onPersistNamingSettings(nextSettings);
+      }
     } catch (_) {
       // Best-effort persistence; export still succeeds with active rule.
     }
   }
 
   Future<void> _saveCurrentAsPreset() async {
+    if (_busy) return;
     final existingCustom = _currentPreset != null && !_currentPreset!.builtIn
         ? _currentPreset!
         : null;
@@ -299,6 +317,7 @@ class _BatchExportDialogState extends State<_BatchExportDialog> {
       activePresetId: savedPreset.id,
       activeRule: _rule,
     );
+    setState(() => _persistingPreset = true);
     try {
       await widget.onPersistNamingSettings(updatedSettings);
       if (!mounted) return;
@@ -314,10 +333,13 @@ class _BatchExportDialogState extends State<_BatchExportDialog> {
         _statusIsError = true;
         _statusMessage = trArgs('保存预设失败：{error}', {'error': error});
       });
+    } finally {
+      if (mounted) setState(() => _persistingPreset = false);
     }
   }
 
   Future<void> _deleteCurrentPreset() async {
+    if (_busy) return;
     final preset = _currentPreset;
     if (preset == null || preset.builtIn) return;
     final nextPresets = _namingSettings.presets
@@ -328,6 +350,7 @@ class _BatchExportDialogState extends State<_BatchExportDialog> {
       clearActivePresetId: true,
       activeRule: _rule,
     );
+    setState(() => _persistingPreset = true);
     try {
       await widget.onPersistNamingSettings(updatedSettings);
       if (!mounted) return;
@@ -343,6 +366,8 @@ class _BatchExportDialogState extends State<_BatchExportDialog> {
         _statusIsError = true;
         _statusMessage = trArgs('删除预设失败：{error}', {'error': error});
       });
+    } finally {
+      if (mounted) setState(() => _persistingPreset = false);
     }
   }
 
@@ -417,8 +442,9 @@ class _BatchExportDialogState extends State<_BatchExportDialog> {
 
   Widget _buildRulesPanel(ExportNamePlan plan) {
     final preset = _currentPreset;
-    final canDelete = preset != null && !preset.builtIn;
-    final canSavePreset = _rule.template.trim().isNotEmpty &&
+    final canDelete = !_busy && preset != null && !preset.builtIn;
+    final canSavePreset = !_busy &&
+        _rule.template.trim().isNotEmpty &&
         plan.ruleError == null &&
         _startNumberError == null;
     return Material(
@@ -1015,7 +1041,7 @@ class _BatchExportDialogState extends State<_BatchExportDialog> {
   }
 
   Future<void> _submit({required bool browserDownload}) async {
-    if (_submitting) return;
+    if (_busy) return;
     final frozenSelected = _selected.toList()..sort();
     final plan = buildExportNamePlan(
       pages: widget.pages,
@@ -1071,13 +1097,13 @@ class _BatchExportDialogState extends State<_BatchExportDialog> {
       640.0,
       math.max(140.0, availableHeight * 0.78),
     );
-    final canExport = !_submitting &&
+    final canExport = !_busy &&
         _selected.isNotEmpty &&
         !plan.hasBlockingIssues &&
         _startNumberError == null;
 
     return PopScope(
-      canPop: !_submitting,
+      canPop: !_busy,
       child: AlertDialog(
         insetPadding: wide
             ? const EdgeInsets.symmetric(horizontal: 24, vertical: 24)
@@ -1093,7 +1119,7 @@ class _BatchExportDialogState extends State<_BatchExportDialog> {
           ],
         ),
         content: AbsorbPointer(
-          absorbing: _submitting,
+          absorbing: _busy,
           child: SizedBox(
             width: dialogWidth,
             height: dialogHeight,
@@ -1146,7 +1172,7 @@ class _BatchExportDialogState extends State<_BatchExportDialog> {
         ),
         actions: [
           TextButton(
-            onPressed: _submitting ? null : () => Navigator.pop(context),
+            onPressed: _busy ? null : () => Navigator.pop(context),
             child: LText('取消'),
           ),
           if (supportsIndividualBrowserDownloads)

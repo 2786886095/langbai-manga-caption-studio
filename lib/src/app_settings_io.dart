@@ -11,12 +11,46 @@ Future<File> _settingsFile() async => File(
       '${(await getApplicationSupportDirectory()).path}${Platform.pathSeparator}settings.json',
     );
 
+bool _isValidSettingsJson(Object? decoded) {
+  if (decoded is! Map<String, dynamic>) return false;
+  if (decoded.containsKey('languageCode') && decoded['languageCode'] is! String) {
+    return false;
+  }
+  if (decoded.containsKey('exportDirectory') &&
+      decoded['exportDirectory'] is! String) {
+    return false;
+  }
+  if (decoded.containsKey('askExportLocation') &&
+      decoded['askExportLocation'] is! bool) {
+    return false;
+  }
+  if (decoded.containsKey('numberedExportNames') &&
+      decoded['numberedExportNames'] is! bool) {
+    return false;
+  }
+  if (decoded.containsKey('aiBubblePolicy') &&
+      decoded['aiBubblePolicy'] is! Map) {
+    return false;
+  }
+  if (decoded.containsKey('exportNaming') && decoded['exportNaming'] is! Map) {
+    return false;
+  }
+  try {
+    AppSettings.fromJson(decoded);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 Future<AppSettings> loadAppSettings() async {
   final file = await _settingsFile();
   for (final candidate in [file, File('${file.path}.bak')]) {
     try {
       if (!await candidate.exists()) continue;
-      return AppSettings.fromJson(jsonDecode(await candidate.readAsString()));
+      final decoded = jsonDecode(await candidate.readAsString());
+      if (!_isValidSettingsJson(decoded)) continue;
+      return AppSettings.fromJson(decoded as Map<String, dynamic>);
     } catch (_) {
       // Try backup generation.
     }
@@ -54,7 +88,16 @@ Future<void> _saveAppSettingsNow(AppSettings settings) async {
   final backup = File('${file.path}.bak');
   try {
     if (await file.exists()) {
-      await file.copy(backup.path);
+      var primaryValid = false;
+      try {
+        final existingRoot = jsonDecode(await file.readAsString());
+        primaryValid = _isValidSettingsJson(existingRoot);
+      } catch (_) {
+        primaryValid = false;
+      }
+      if (primaryValid) {
+        await file.copy(backup.path);
+      }
     }
     try {
       await tmp.rename(file.path);

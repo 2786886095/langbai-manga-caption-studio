@@ -388,14 +388,51 @@ class ProjectDocument {
         conflicts: conflicts,
       );
 
-      // Unbind any sticker whose host bubble was removed during merge so a
-      // user-added sticker never becomes an invisible orphan.
+      // R18, F19 & M07: Keep bound stickers aligned in BOTH directions:
+      // 1. User-retained bindings (added/bound/moved in `current`): map by
+      //    `currentHost -> mergedHost`.
+      // 2. Target-restored bindings (e.g. AI deleted sticker, user moved host,
+      //    then undo restores sticker from `target`): map by `targetHost -> mergedHost`.
+      // Also unbind any sticker whose host bubble was removed during merge (D17).
       if (nextImages.isNotEmpty) {
-        final survivingBubbleIds = {for (final e in nextElements) e.id};
+        final currentElementsById = {for (final e in cp.elements) e.id: e};
+        final targetElementsById = {for (final e in tp.elements) e.id: e};
+        final mergedElementsById = {for (final e in nextElements) e.id: e};
+        final baseImagesById = {for (final img in bp.images) img.id: img};
+        final targetImagesById = {for (final img in tp.images) img.id: img};
+        final currentImagesById = {for (final img in cp.images) img.id: img};
         nextImages = [
           for (final img in nextImages)
-            if (img.bubbleId != null && !survivingBubbleIds.contains(img.bubbleId))
+            if (img.bubbleId != null &&
+                !mergedElementsById.containsKey(img.bubbleId))
               img.copyWith(bubbleId: null)
+            else if (img.bubbleId != null &&
+                currentElementsById[img.bubbleId] != null &&
+                mergedElementsById[img.bubbleId] != null &&
+                _isUserRetainedBoundSticker(
+                  mergedImg: img,
+                  baseImg: baseImagesById[img.id],
+                  targetImg: targetImagesById[img.id],
+                  currentImg: currentImagesById[img.id],
+                ))
+              _transformBoundStickerForHostDelta(
+                img,
+                currentElementsById[img.bubbleId]!.placement,
+                mergedElementsById[img.bubbleId]!.placement,
+              )
+            else if (img.bubbleId != null &&
+                targetElementsById[img.bubbleId] != null &&
+                mergedElementsById[img.bubbleId] != null &&
+                _isTargetRestoredBoundSticker(
+                  mergedImg: img,
+                  baseImg: baseImagesById[img.id],
+                  targetImg: targetImagesById[img.id],
+                ))
+              _transformBoundStickerForHostDelta(
+                img,
+                targetElementsById[img.bubbleId]!.placement,
+                mergedElementsById[img.bubbleId]!.placement,
+              )
             else
               img,
         ];
@@ -410,9 +447,11 @@ class ProjectDocument {
       );
     }
 
-    // 3b. Global cross-page ID uniqueness check (D16).
+    // 3b. Global cross-page ID uniqueness check (D16) & linked style
+    // consistency check (R20).
     final globalPageIds = <String>{};
     final globalBubbleIds = <String>{};
+    final linkedStyleSignatures = <String, String>{};
     for (var i = 0; i < mergedPages.length; i++) {
       final page = mergedPages[i];
       if (!globalPageIds.add(page.id)) {
@@ -423,6 +462,16 @@ class ProjectDocument {
         if (e.id.isNotEmpty && !globalBubbleIds.add(e.id)) {
           conflicts.add('合并结果出现跨页重复气泡 ID「${e.id}」');
         }
+        final styleId = e.placement.styleId;
+        if (styleId != null && styleId.isNotEmpty) {
+          final sig = _linkedStyleSignature(e.placement);
+          final prevSig = linkedStyleSignatures[styleId];
+          if (prevSig != null && prevSig != sig) {
+            conflicts.add('关联文字样式「$styleId」在合并后存在两种冲突定义');
+          } else {
+            linkedStyleSignatures[styleId] = sig;
+          }
+        }
       }
       for (final img in page.images) {
         if (img.id.isNotEmpty && !pageImageIds.add(img.id)) {
@@ -431,14 +480,15 @@ class ProjectDocument {
       }
     }
 
-    // 4. Fonts map three-way merge
-    Map<String, Uint8List> nextFonts;
+    // 4. Fonts map three-way merge + R19 dependency preservation for any
+    // surviving bubble (e.g. user duplicated a bubble using an AI-imported font).
+    Map<String, Uint8List> mergedFonts;
     if (mapEquals(base.fonts, target.fonts)) {
-      nextFonts = current.fonts;
+      mergedFonts = Map<String, Uint8List>.of(current.fonts);
     } else if (mapEquals(current.fonts, base.fonts)) {
-      nextFonts = target.fonts;
+      mergedFonts = Map<String, Uint8List>.of(target.fonts);
     } else {
-      final merged = Map<String, Uint8List>.of(current.fonts);
+      mergedFonts = Map<String, Uint8List>.of(current.fonts);
       final allKeys = <String>{...base.fonts.keys, ...target.fonts.keys};
       for (final key in allKeys) {
         final bf = base.fonts[key];
@@ -447,16 +497,28 @@ class ProjectDocument {
         final cf = current.fonts[key];
         if (identical(cf, bf) || identical(cf, tf)) {
           if (tf == null) {
-            merged.remove(key);
+            mergedFonts.remove(key);
           } else {
-            merged[key] = tf;
+            mergedFonts[key] = tf;
           }
         } else {
           conflicts.add('字体资源「$key」存在人工修改冲突');
         }
       }
-      nextFonts = Map.unmodifiable(merged);
     }
+    for (final page in mergedPages) {
+      for (final el in page.elements) {
+        final family = el.placement.fontFamily;
+        if (!mergedFonts.containsKey(family)) {
+          final retainedBytes =
+              current.fonts[family] ?? target.fonts[family] ?? base.fonts[family];
+          if (retainedBytes != null) {
+            mergedFonts[family] = retainedBytes;
+          }
+        }
+      }
+    }
+    final nextFonts = Map<String, Uint8List>.unmodifiable(mergedFonts);
 
     if (conflicts.isNotEmpty) {
       return ThreeWayDocumentMergeResult(conflicts: conflicts);
@@ -473,6 +535,67 @@ class ProjectDocument {
       ),
     );
   }
+
+  static bool _isUserRetainedBoundSticker({
+    required PlacedImage mergedImg,
+    required PlacedImage? baseImg,
+    required PlacedImage? targetImg,
+    required PlacedImage? currentImg,
+  }) {
+    if (currentImg == null || !_sameImage(mergedImg, currentImg)) return false;
+    final untouchedByOperation = (baseImg == null && targetImg == null) ||
+        (baseImg != null && targetImg != null && _sameImage(baseImg, targetImg));
+    if (!untouchedByOperation) return false;
+    // User either added this sticker after `base`, or modified/bound it in
+    // `current` relative to `base`, so its coordinates live in `currentHost`'s
+    // frame and must be mapped by `currentHost -> mergedHost`.
+    return baseImg == null || !_sameImage(currentImg, baseImg);
+  }
+
+  static bool _isTargetRestoredBoundSticker({
+    required PlacedImage mergedImg,
+    required PlacedImage? baseImg,
+    required PlacedImage? targetImg,
+  }) {
+    if (targetImg == null || !_sameImage(mergedImg, targetImg)) return false;
+    return baseImg == null || !_sameImage(baseImg, targetImg);
+  }
+
+  static PlacedImage _transformBoundStickerForHostDelta(
+    PlacedImage img,
+    BubblePlacement before,
+    BubblePlacement after,
+  ) {
+    if (before.x == after.x &&
+        before.y == after.y &&
+        before.width == after.width &&
+        before.height == after.height) {
+      return img;
+    }
+    final scaleX = before.width == 0 ? 1.0 : after.width / before.width;
+    final scaleY = before.height == 0 ? 1.0 : after.height / before.height;
+    return img.copyWith(
+      x: after.x + (img.x - before.x) * scaleX,
+      y: after.y + (img.y - before.y) * scaleY,
+      width: img.width * scaleX,
+      height: img.height * scaleY,
+    );
+  }
+
+  static String _linkedStyleSignature(BubblePlacement b) => [
+        b.fontAssetId ?? b.fontFamily,
+        b.fontDisplayName ?? '',
+        b.textSizeMode == TextSizeMode.fit
+            ? TextStyleLimits.maxFontSize.toString()
+            : b.fontSize.toString(),
+        b.fontColorValue.toString(),
+        b.lineHeight.toString(),
+        b.textSizeMode.name,
+        b.letterSpacing.toString(),
+        b.textAlign.name,
+        b.textStrokeWidth.toString(),
+        b.textStrokeColorValue.toString(),
+      ].join('|');
 
   static bool _samePage(DocumentPage pa, DocumentPage pb) {
     if (identical(pa, pb)) return true;
@@ -768,6 +891,8 @@ class DocumentCommand {
     this.group, {
     this.beforeAiCheckpointStates,
     this.afterAiCheckpointStates,
+    this.beforeEmbeddedState,
+    this.afterEmbeddedState,
   });
   final ProjectDocument before;
   ProjectDocument after;
@@ -775,12 +900,64 @@ class DocumentCommand {
   final String? group;
   Map<String, bool>? beforeAiCheckpointStates;
   Map<String, bool>? afterAiCheckpointStates;
+  /// H11: Optional project-embedded custom bubble/tail state snapshot captured
+  /// before & after history version restores so Ctrl+Z/Ctrl+Y restore embedded
+  /// assets synchronously alongside document pages.
+  Object? beforeEmbeddedState;
+  Object? afterEmbeddedState;
 }
 
 class EditorHistory {
   final List<DocumentCommand> undoEntries = [];
   final List<DocumentCommand> redoEntries = [];
   String? _openGroup;
+  /// R3-H05: Returns the created or updated [DocumentCommand] (or `null` when
+  /// unchanged and not forced) so callers can attach embedded-style snapshots
+  /// reliably even when the 100-entry undo cap evicts the oldest entry.
+  DocumentCommand? recordCommand(
+    ProjectDocument before,
+    ProjectDocument after,
+    String label, {
+    String? group,
+    Map<String, bool>? beforeAiCheckpointStates,
+    Map<String, bool>? afterAiCheckpointStates,
+    Object? beforeEmbeddedState,
+    Object? afterEmbeddedState,
+    bool forceRecord = false,
+  }) {
+    if (!forceRecord && before.sameContent(after)) return null;
+    DocumentCommand cmd;
+    if (group != null &&
+        group == _openGroup &&
+        undoEntries.isNotEmpty &&
+        undoEntries.last.group == group) {
+      cmd = undoEntries.last;
+      cmd.after = after;
+      if (afterAiCheckpointStates != null) {
+        cmd.afterAiCheckpointStates = afterAiCheckpointStates;
+      }
+      if (afterEmbeddedState != null) {
+        cmd.afterEmbeddedState = afterEmbeddedState;
+      }
+    } else {
+      cmd = DocumentCommand(
+        before,
+        after,
+        label,
+        group,
+        beforeAiCheckpointStates: beforeAiCheckpointStates,
+        afterAiCheckpointStates: afterAiCheckpointStates,
+        beforeEmbeddedState: beforeEmbeddedState,
+        afterEmbeddedState: afterEmbeddedState,
+      );
+      undoEntries.add(cmd);
+      if (undoEntries.length > 100) undoEntries.removeAt(0);
+    }
+    _openGroup = group;
+    redoEntries.clear();
+    return cmd;
+  }
+
   bool record(
     ProjectDocument before,
     ProjectDocument after,
@@ -788,31 +965,22 @@ class EditorHistory {
     String? group,
     Map<String, bool>? beforeAiCheckpointStates,
     Map<String, bool>? afterAiCheckpointStates,
-  }) {
-    if (before.sameContent(after)) return false;
-    if (group != null &&
-        group == _openGroup &&
-        undoEntries.isNotEmpty &&
-        undoEntries.last.group == group) {
-      undoEntries.last.after = after;
-      if (afterAiCheckpointStates != null) {
-        undoEntries.last.afterAiCheckpointStates = afterAiCheckpointStates;
-      }
-    } else {
-      undoEntries.add(DocumentCommand(
+    Object? beforeEmbeddedState,
+    Object? afterEmbeddedState,
+    bool forceRecord = false,
+  }) =>
+      recordCommand(
         before,
         after,
         label,
-        group,
+        group: group,
         beforeAiCheckpointStates: beforeAiCheckpointStates,
         afterAiCheckpointStates: afterAiCheckpointStates,
-      ));
-      if (undoEntries.length > 100) undoEntries.removeAt(0);
-    }
-    _openGroup = group;
-    redoEntries.clear();
-    return true;
-  }
+        beforeEmbeddedState: beforeEmbeddedState,
+        afterEmbeddedState: afterEmbeddedState,
+        forceRecord: forceRecord,
+      ) !=
+      null;
 
   void finishGroup() => _openGroup = null;
   DocumentCommand? undoCommand() {

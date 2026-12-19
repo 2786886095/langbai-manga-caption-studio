@@ -20,6 +20,13 @@ class ProjectData {
     this.fontAssetReferences = const {},
     this.customBubbleStyles = const [],
     this.customTailStyles = const [],
+    this.unpersistedPlacedImageIds = const {},
+    this.unpersistedPageIds = const {},
+    this.placedImageIdRemap = const {},
+    this.placedImageIdRemapByPage = const {},
+    this.ambiguousPlacedImageIds = const {},
+    this.pageIdRemap = const {},
+    this.failedPlacedImageWarnings = const [],
     this.schemaVersion = 3,
     this.revision,
   });
@@ -32,15 +39,86 @@ class ProjectData {
   final Map<String, String> fontAssetReferences;
   final List<CustomBubbleStyle> customBubbleStyles;
   final List<CustomTailStyle> customTailStyles;
+  /// Placed image IDs that were remapped or newly split during decode and MUST
+  /// be written to local asset storage on next save instead of treated as cached.
+  final Set<String> unpersistedPlacedImageIds;
+  /// M04: Page IDs remapped due to storage-key collision or invalid filename.
+  final Set<String> unpersistedPageIds;
+  /// H06: Unambiguous legacy -> remapped placed-image ID map shared with edits.
+  final Map<String, String> placedImageIdRemap;
+  /// R3-H03: Exact per-page `(pageId -> (rawId -> resolvedId))` remap table so
+  /// duplicate or conflicting legacy IDs across pages never cross-wire.
+  final Map<String, Map<String, String>> placedImageIdRemapByPage;
+  /// R4-M04: Raw placed-image IDs that appeared with conflicting bytes across
+  /// different pages in the manifest; cross-page external edit references to
+  /// these IDs on a 3rd page are ambiguous and must be rejected rather than
+  /// silently reusing page 1's pixels.
+  final Set<String> ambiguousPlacedImageIds;
+  /// M04: Legacy -> remapped page ID map shared with edits.
+  final Map<String, String> pageIdRemap;
+  /// R3-H09: Non-empty when one or more placed-image assets failed to load/decode;
+  /// prevents automatic destructive overwrite saving of an incomplete project.
+  final List<String> failedPlacedImageWarnings;
+  bool get hasIncompleteAssets => failedPlacedImageWarnings.isNotEmpty;
   final int schemaVersion;
   final int? revision;
+}
+
+bool _isMissingAssetError(Object error) {
+  if (error is StateError && error.message.startsWith('项目图片元素不存在')) {
+    return true;
+  }
+  final text = error.toString();
+  return text.contains('PathNotFoundException') ||
+      text.contains('ENOENT') ||
+      text.contains('No such file');
+}
+
+final RegExp _reservedStorageKeyRe = RegExp(
+  r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)',
+  caseSensitive: false,
+);
+
+/// Normalizes an asset/page ID the same way Electron desktop `storageName()`
+/// maps IDs onto filesystem filenames (case-insensitive for Windows NTFS).
+/// Returns `null` if the ID cannot map to a safe filename.
+String? normalizeAssetStorageKey(String raw) {
+  final cleaned = raw
+      .replaceAll(RegExp(r'[^A-Za-z0-9_.-]'), '_')
+      .replaceAll(RegExp(r'[. ]+$'), '');
+  if (cleaned.isEmpty ||
+      cleaned == '.' ||
+      cleaned == '..' ||
+      cleaned.contains('..') ||
+      _reservedStorageKeyRe.hasMatch(cleaned)) {
+    return null;
+  }
+  return cleaned.toLowerCase();
+}
+
+/// F10: Storage keys reserved for rolling/migration history snapshots & catalogs.
+/// User stickers/fonts must never occupy these filenames so housekeeping cannot
+/// confuse user assets with history payloads.
+bool isReservedHistoryStorageKey(String storageKey) {
+  final lower = storageKey.toLowerCase();
+  return lower == 'history-catalog' ||
+      lower == 'history-catalog-backup' ||
+      lower == 'migration-history-catalog' ||
+      lower == 'migration-history-catalog-backup' ||
+      lower.startsWith('history-version-') ||
+      lower.startsWith('migration-history-version-');
 }
 
 /// Captures an immutable snapshot of all custom bubbles and custom tails
 /// referenced by [document] BEFORE any async save queue runs or workspace
 /// `dispose()` clears global embedded libraries.
 ({Map<String, CustomBubbleStyle> bubbles, Map<String, CustomTailStyle> tails})
-    snapshotReferencedCustomStyles(ProjectDocument document) {
+    snapshotReferencedCustomStyles(
+  ProjectDocument document, {
+  Map<String, CustomBubbleStyle>? fallbackBubbles,
+  Map<String, CustomTailStyle>? fallbackTails,
+  Set<String>? requireKnownIds,
+}) {
   final bubbles = <String, CustomBubbleStyle>{};
   final tails = <String, CustomTailStyle>{};
   for (final page in document.pages) {
@@ -50,7 +128,8 @@ class ProjectData {
       if (styleId != null &&
           styleId.isNotEmpty &&
           !bubbles.containsKey(styleId)) {
-        final style = CustomBubbleLibrary.instance.styleFor(styleId);
+        final style = CustomBubbleLibrary.instance.styleFor(styleId) ??
+            fallbackBubbles?[styleId];
         if (style != null) {
           bubbles[styleId] = style;
           final comboTailId = style.defaultCustomTailStyleId;
@@ -59,17 +138,29 @@ class ProjectData {
               comboTailId != null &&
               comboTailId.isNotEmpty &&
               !tails.containsKey(comboTailId)) {
-            final comboTail = CustomTailLibrary.instance.styleFor(comboTailId);
-            if (comboTail != null) tails[comboTailId] = comboTail;
+            final comboTail = CustomTailLibrary.instance.styleFor(comboTailId) ??
+                fallbackTails?[comboTailId];
+            if (comboTail != null) {
+              tails[comboTailId] = comboTail;
+            } else if (requireKnownIds?.contains(comboTailId) == true) {
+              throw StateError('工程引用的自定义尾巴样式 $comboTailId 缺失定义，已阻止静默覆盖保存');
+            }
           }
+        } else if (requireKnownIds?.contains(styleId) == true) {
+          throw StateError('工程引用的自定义气泡样式 $styleId 缺失定义，已阻止静默覆盖保存');
         }
       }
       final tailId = bubble.customTailStyleId;
       if (tailId != null &&
           tailId.isNotEmpty &&
           !tails.containsKey(tailId)) {
-        final tail = CustomTailLibrary.instance.styleFor(tailId);
-        if (tail != null) tails[tailId] = tail;
+        final tail = CustomTailLibrary.instance.styleFor(tailId) ??
+            fallbackTails?[tailId];
+        if (tail != null) {
+          tails[tailId] = tail;
+        } else if (requireKnownIds?.contains(tailId) == true) {
+          throw StateError('工程引用的自定义尾巴样式 $tailId 缺失定义，已阻止静默覆盖保存');
+        }
       }
     }
   }
@@ -491,12 +582,17 @@ class ProjectEditApplyResult {
     required this.preservedManifestPages,
     this.ignoredStaleEdits = false,
     this.revision,
+    this.unpersistedPlacedImageIds = const {},
   });
 
   final String script;
   final int preservedManifestPages;
   final bool ignoredStaleEdits;
   final int? revision;
+
+  /// F08: Placed image IDs decoded from inline edit-layer base64 bytes that may
+  /// not yet exist as separate `.bin` assets on disk.
+  final Set<String> unpersistedPlacedImageIds;
 
   bool get recoveredLegacyData => preservedManifestPages > 0;
 }
@@ -507,6 +603,10 @@ Future<ProjectEditApplyResult> applyProjectEdits(
   Map<String, String> fontAliases = const {},
   int? projectRevision,
   Future<Uint8List> Function(String assetId)? loadPlacedImage,
+  Map<String, String> placedImageIdRemap = const {},
+  Map<String, Map<String, String>> placedImageIdRemapByPage = const {},
+  Set<String> ambiguousPlacedImageIds = const {},
+  Map<String, String> pageIdRemap = const {},
 }) async {
   final root = jsonDecode(utf8.decode(bytes));
   final schemaVersion = root is Map<String, dynamic>
@@ -528,7 +628,18 @@ Future<ProjectEditApplyResult> applyProjectEdits(
     );
   }
   final byId = {for (final page in pages) page.pageId: page};
+  // R3-H03: Index already-decoded manifest images across all pages so cross-page
+  // moves of remapped/unpersisted assets can reuse decoded bytes before disk I/O.
+  final allExistingImagesById = <String, PlacedImage>{};
+  for (final page in pages) {
+    for (final img in page.placedImages) {
+      if (img.id.trim().isNotEmpty) {
+        allExistingImagesById.putIfAbsent(img.id, () => img);
+      }
+    }
+  }
   final seenEditPageIds = <String>{};
+  final unpersistedPlacedImageIds = <String>{};
   var preservedManifestPages = 0;
   final staged = <({
     ImagePage page,
@@ -543,14 +654,27 @@ Future<ProjectEditApplyResult> applyProjectEdits(
     if (rawPages != null && rawPages is! List) {
       throw const FormatException('编辑层 pages 字段格式无效');
     }
+
+    // Pass 0: Validate page records, captions/placements, and gather raw placedImages.
+    final parsedPages = <({
+      ImagePage page,
+      String pageId,
+      String rawPageId,
+      List<CaptionLine> captions,
+      List<BubblePlacement> placements,
+      bool approved,
+      List<Map<String, dynamic>>? rawPlacedItems,
+    })>[];
+    final editedPlacedImagePageIds = <String>{};
     for (final raw in (rawPages as List? ?? const [])) {
       if (raw is! Map<String, dynamic>) {
         throw const FormatException('编辑层包含无效页面记录');
       }
-      final pageId = raw['pageId']?.toString() ?? '';
-      if (pageId.isEmpty) {
+      final rawPageId = raw['pageId']?.toString() ?? '';
+      if (rawPageId.isEmpty) {
         throw const FormatException('编辑层页面缺少 pageId');
       }
+      final pageId = pageIdRemap[rawPageId] ?? rawPageId;
       if (!seenEditPageIds.add(pageId)) {
         throw FormatException('编辑层包含重复页面记录：$pageId');
       }
@@ -574,9 +698,6 @@ Future<ProjectEditApplyResult> applyProjectEdits(
         throw FormatException('编辑层页面 $pageId 的字幕与布局数量不一致');
       }
       if (schemaVersion == 1 && captions.isEmpty && page.captions.isNotEmpty) {
-        // Legacy edit layers were frequently created before the manifest was
-        // saved and could therefore contain an accidental empty page. Preserve
-        // the richer manifest page instead of treating that absence as a delete.
         preservedManifestPages++;
         continue;
       }
@@ -589,35 +710,119 @@ Future<ProjectEditApplyResult> applyProjectEdits(
         placements
             .add(_decodePlacement(item, captions[i], fontAliases: fontAliases));
       }
-      // Old edit overlays have no image-element field; absence is not deletion.
-      List<PlacedImage>? decodedImages;
+      List<Map<String, dynamic>>? rawPlacedItems;
       if (raw.containsKey('placedImages')) {
         final rawPlacedList = raw['placedImages'];
         if (rawPlacedList is! List) {
           throw FormatException('编辑层页面 $pageId 的贴图列表格式无效');
         }
-        final previousImages = {
-          for (final image in page.placedImages) image.id: image
-        };
-        final seenImageIds = <String>{};
-        decodedImages = <PlacedImage>[];
-        for (final item in rawPlacedList.whereType<Map<String, dynamic>>()) {
-          final id = item['id']?.toString() ?? '';
-          if (id.isNotEmpty && !seenImageIds.add(id)) {
-            throw FormatException('编辑层页面 $pageId 包含重复贴图 ID：$id');
+        rawPlacedItems = <Map<String, dynamic>>[];
+        for (final rawItem in rawPlacedList) {
+          // R09: Never silently skip null/malformed sticker entries.
+          if (rawItem is! Map<String, dynamic>) {
+            throw FormatException('编辑层页面 $pageId 包含损坏的贴图项');
           }
-          final prev = previousImages[id];
-          ui.Image? tempDecoded;
-          try {
-            PlacedImage? source = prev;
-            if (source == null &&
-                !item.containsKey('bytes') &&
-                loadPlacedImage != null &&
-                id.isNotEmpty) {
-              final assetBytes = await loadPlacedImage(id);
+          final rawId = rawItem['id']?.toString() ?? '';
+          if (rawId.trim().isEmpty) {
+            throw FormatException('编辑层页面 $pageId 包含缺少有效 ID 的贴图');
+          }
+          rawPlacedItems.add(rawItem);
+        }
+        editedPlacedImagePageIds.add(pageId);
+      }
+      parsedPages.add((
+        page: page,
+        pageId: pageId,
+        rawPageId: rawPageId,
+        captions: captions,
+        placements: placements,
+        approved: raw['approved'] == true,
+        rawPlacedItems: rawPlacedItems,
+      ));
+    }
+
+    // R3-M03 Two-pass asset resolution:
+    // Pass 1: Index untouched manifest pages AND resolve all non-inline (external)
+    // edit-layer sticker references FIRST so traversal order never causes a
+    // spurious storage-key collision with inline base64 assets.
+    final fixedBytesByStorageKey = <String, Uint8List>{};
+    final fixedRawIdByStorageKey = <String, String>{};
+    for (final page in pages) {
+      if (editedPlacedImagePageIds.contains(page.pageId)) continue;
+      for (final img in page.placedImages) {
+        final key = normalizeAssetStorageKey(img.id);
+        if (key == null) continue;
+        fixedBytesByStorageKey.putIfAbsent(key, () => img.bytes);
+        fixedRawIdByStorageKey.putIfAbsent(key, () => img.id);
+      }
+    }
+
+    final pageDecodedSlots = <String, List<PlacedImage?>>{};
+    final pageSeenImageIds = <String, Set<String>>{};
+    final pagePreviousImages = <String, Map<String, PlacedImage>>{};
+
+    String resolveMappedId(String pageId, String rawPageId, String rawId) {
+      final pageMap = placedImageIdRemapByPage[pageId] ??
+          placedImageIdRemapByPage[rawPageId];
+      return pageMap?[rawId] ?? placedImageIdRemap[rawId] ?? rawId;
+    }
+
+    for (final entry in parsedPages) {
+      final rawItems = entry.rawPlacedItems;
+      if (rawItems == null) continue;
+      final slots = List<PlacedImage?>.filled(rawItems.length, null);
+      pageDecodedSlots[entry.pageId] = slots;
+      final seenImageIds = <String>{};
+      pageSeenImageIds[entry.pageId] = seenImageIds;
+      final previousImages = {
+        for (final image in entry.page.placedImages)
+          if (image.id.trim().isNotEmpty) image.id: image,
+      };
+      pagePreviousImages[entry.pageId] = previousImages;
+
+      for (var i = 0; i < rawItems.length; i++) {
+        final item = rawItems[i];
+        if (item.containsKey('bytes')) continue;
+        final rawId = item['id']!.toString();
+        final mappedId = resolveMappedId(entry.pageId, entry.rawPageId, rawId);
+        final storageKey = normalizeAssetStorageKey(mappedId);
+        if (storageKey == null || isReservedHistoryStorageKey(storageKey)) {
+          throw FormatException('编辑层页面 ${entry.pageId} 包含非法或保留贴图 ID：$rawId');
+        }
+        if (!seenImageIds.add(mappedId)) {
+          throw FormatException('编辑层页面 ${entry.pageId} 包含重复贴图 ID：$rawId');
+        }
+        final prev = previousImages[mappedId] ?? previousImages[rawId];
+        final pageHadRemap = (placedImageIdRemapByPage[entry.pageId] ??
+                placedImageIdRemapByPage[entry.rawPageId])
+            ?.containsKey(rawId) ==
+            true;
+        // R4-M04: Reject ambiguous cross-page external references when rawId
+        // maps to conflicting pixels across earlier pages and this target page
+        // had neither a per-page remap nor an existing local sticker.
+        if (prev == null &&
+            !pageHadRemap &&
+            ambiguousPlacedImageIds.contains(rawId)) {
+          throw FormatException(
+            '编辑层页面 ${entry.pageId} 跨页引用了存在多图歧义的贴图 ID：$rawId，无法安全确定像素来源',
+          );
+        }
+        ui.Image? tempDecoded;
+        try {
+          PlacedImage? source = prev;
+          if (source == null) {
+            final crossPageExisting = allExistingImagesById[mappedId];
+            if (crossPageExisting != null) {
+              tempDecoded = crossPageExisting.image.clone();
+              source = crossPageExisting.copyWith(
+                id: mappedId,
+                image: tempDecoded,
+              );
+            } else if (loadPlacedImage != null) {
+              final assetBytes = await loadPlacedImage(mappedId);
               tempDecoded = await decodeOriginalImage(assetBytes);
               source = PlacedImage(
-                id: id,
+                id: mappedId,
                 name: item['name']?.toString() ?? '图片元素',
                 bytes: assetBytes,
                 image: tempDecoded,
@@ -627,25 +832,169 @@ Future<ProjectEditApplyResult> applyProjectEdits(
                 height: 1,
               );
             }
-            final decoded = await _decodePlacedImage(item, source: source);
-            if (prev == null || !identical(decoded.image, prev.image)) {
-              newlyDecodedImages.add(decoded.image);
-            }
-            decodedImages.add(decoded);
-            tempDecoded = null;
-          } catch (_) {
-            tempDecoded?.dispose();
-            if (prev != null) decodedImages.add(prev);
           }
+          final decoded = await _decodePlacedImage(
+            item,
+            source: source,
+            idOverride: mappedId,
+          );
+          final decodedKey = normalizeAssetStorageKey(decoded.id);
+          if (decodedKey != null) {
+            fixedBytesByStorageKey.putIfAbsent(decodedKey, () => decoded.bytes);
+            fixedRawIdByStorageKey.putIfAbsent(decodedKey, () => decoded.id);
+          }
+          if (mappedId != rawId ||
+              placedImageIdRemap.containsKey(rawId) ||
+              (placedImageIdRemapByPage[entry.pageId] ??
+                      placedImageIdRemapByPage[entry.rawPageId])
+                  ?.containsKey(rawId) ==
+                  true) {
+            unpersistedPlacedImageIds.add(decoded.id);
+          }
+          if (prev == null || !identical(decoded.image, prev.image)) {
+            newlyDecodedImages.add(decoded.image);
+          }
+          slots[i] = decoded;
+          tempDecoded = null;
+        } catch (_) {
+          tempDecoded?.dispose();
+          rethrow;
         }
       }
+    }
+
+    // Pass 2: Process all inline `'bytes'` items against Pass-1 fixed assets,
+    // prior inline assets, and unconditional disk bytes verification.
+    final inlineBytesByStorageKey = <String, Uint8List>{};
+    final inlineRawIdByStorageKey = <String, String>{};
+    final diskBytesCache = <String, Uint8List?>{};
+
+    for (final entry in parsedPages) {
+      final rawItems = entry.rawPlacedItems;
+      if (rawItems == null) {
+        staged.add((
+          page: entry.page,
+          captions: entry.captions,
+          placements: entry.placements,
+          approved: entry.approved,
+          placedImages: null,
+        ));
+        continue;
+      }
+      final slots = pageDecodedSlots[entry.pageId]!;
+      final seenImageIds = pageSeenImageIds[entry.pageId]!;
+      final previousImages = pagePreviousImages[entry.pageId]!;
+      for (var i = 0; i < rawItems.length; i++) {
+        final item = rawItems[i];
+        if (!item.containsKey('bytes')) continue;
+        final rawId = item['id']!.toString();
+        final mappedId = resolveMappedId(entry.pageId, entry.rawPageId, rawId);
+        final storageKey = normalizeAssetStorageKey(mappedId);
+        if (storageKey == null || isReservedHistoryStorageKey(storageKey)) {
+          throw FormatException('编辑层页面 ${entry.pageId} 包含非法或保留贴图 ID：$rawId');
+        }
+        if (!seenImageIds.add(mappedId)) {
+          throw FormatException('编辑层页面 ${entry.pageId} 包含重复贴图 ID：$rawId');
+        }
+        final prev = previousImages[mappedId] ?? previousImages[rawId];
+        final inlineBytes = base64Decode(item['bytes']!.toString());
+        final fixedBytes = fixedBytesByStorageKey[storageKey];
+        final fixedRawId = fixedRawIdByStorageKey[storageKey];
+        final priorInlineBytes = inlineBytesByStorageKey[storageKey];
+        final priorInlineRawId = inlineRawIdByStorageKey[storageKey];
+        var contentDiffersFromExisting =
+            (prev != null && !_sameByteList(prev.bytes, inlineBytes)) ||
+                (fixedRawId != null && fixedRawId != mappedId) ||
+                (fixedBytes != null && !_sameByteList(fixedBytes, inlineBytes)) ||
+                (priorInlineRawId != null && priorInlineRawId != mappedId) ||
+                (priorInlineBytes != null &&
+                    !_sameByteList(priorInlineBytes, inlineBytes));
+        // R3-M03 & R4-L02: Always check disk bytes when `loadPlacedImage != null`
+        // unconditionally (even when memory already sees a conflict) so real
+        // non-missing disk I/O errors are never hidden by an early short-circuit.
+        if (loadPlacedImage != null) {
+          Uint8List? existingDiskBytes;
+          if (diskBytesCache.containsKey(storageKey)) {
+            existingDiskBytes = diskBytesCache[storageKey];
+          } else {
+            try {
+              existingDiskBytes = await loadPlacedImage(mappedId);
+              diskBytesCache[storageKey] = existingDiskBytes;
+            } catch (error) {
+              if (_isMissingAssetError(error)) {
+                diskBytesCache[storageKey] = null;
+              } else {
+                rethrow;
+              }
+            }
+          }
+          if (existingDiskBytes != null &&
+              !_sameByteList(existingDiskBytes, inlineBytes)) {
+            contentDiffersFromExisting = true;
+          }
+        }
+        var resolvedId = mappedId;
+        if (contentDiffersFromExisting) {
+          resolvedId = newPlacedImageId();
+          seenImageIds.add(resolvedId);
+        }
+        final decoded = await _decodePlacedImage(
+          item,
+          source: prev,
+          idOverride: resolvedId,
+        );
+        final decodedKey = normalizeAssetStorageKey(decoded.id);
+        if (decodedKey != null) {
+          inlineBytesByStorageKey.putIfAbsent(decodedKey, () => decoded.bytes);
+          inlineRawIdByStorageKey.putIfAbsent(decodedKey, () => decoded.id);
+        }
+        unpersistedPlacedImageIds.add(decoded.id);
+        if (prev == null || !identical(decoded.image, prev.image)) {
+          newlyDecodedImages.add(decoded.image);
+        }
+        slots[i] = decoded;
+      }
       staged.add((
-        page: page,
-        captions: captions,
-        placements: placements,
-        approved: raw['approved'] == true,
-        placedImages: decodedImages,
+        page: entry.page,
+        captions: entry.captions,
+        placements: entry.placements,
+        approved: entry.approved,
+        placedImages: [for (final s in slots) s!],
       ));
+    }
+    // R08 & F09: Verify cross-page storage-key uniqueness & byte consistency
+    // across the full merged page set (staged overrides + untouched manifest pages).
+    final stagedImagesByPageId = <String, List<PlacedImage>>{
+      for (final entry in staged)
+        if (entry.placedImages != null) entry.page.pageId: entry.placedImages!,
+    };
+    final seenBytesByStorageKey = <String, Uint8List>{};
+    final seenRawIdByStorageKey = <String, String>{};
+    for (final page in pages) {
+      final finalImages =
+          stagedImagesByPageId[page.pageId] ?? page.placedImages;
+      for (final image in finalImages) {
+        final storageKey = normalizeAssetStorageKey(image.id);
+        if (storageKey == null || isReservedHistoryStorageKey(storageKey)) {
+          throw FormatException(
+            '编辑层合并后页面 ${page.pageId} 包含非法或保留贴图 ID：${image.id}',
+          );
+        }
+        final prevRawId = seenRawIdByStorageKey[storageKey];
+        if (prevRawId != null && prevRawId != image.id) {
+          throw FormatException(
+            '编辑层贴图 ${image.id} 与 $prevRawId 映射到相同存储键 $storageKey',
+          );
+        }
+        final prevBytes = seenBytesByStorageKey[storageKey];
+        if (prevBytes != null && !_sameByteList(prevBytes, image.bytes)) {
+          throw FormatException(
+            '编辑层页面 ${page.pageId} 的贴图 ${image.id} 与其他页面素材键冲突且内容不一致',
+          );
+        }
+        seenRawIdByStorageKey[storageKey] = image.id;
+        seenBytesByStorageKey[storageKey] = image.bytes;
+      }
     }
   } catch (_) {
     for (final img in newlyDecodedImages) {
@@ -691,12 +1040,15 @@ Future<ProjectEditApplyResult> applyProjectEdits(
     script: root['script']?.toString() ?? '',
     preservedManifestPages: preservedManifestPages,
     revision: editRevision,
+    unpersistedPlacedImageIds:
+        Set<String>.unmodifiable(unpersistedPlacedImageIds),
   );
 }
 
 Future<PlacedImage> _decodePlacedImage(
   Map<String, dynamic> item, {
   PlacedImage? source,
+  String? idOverride,
 }) async {
   final encodedBytes = item['bytes']?.toString();
   final bytes =
@@ -706,7 +1058,7 @@ Future<PlacedImage> _decodePlacedImage(
     throw const FormatException('图片元素缺少数据');
   }
   return PlacedImage(
-    id: item['id']?.toString() ?? newPlacedImageId(),
+    id: idOverride ?? item['id']?.toString() ?? newPlacedImageId(),
     name: item['name']?.toString() ?? '图片元素',
     bytes: bytes,
     image: raster ?? await decodeOriginalImage(bytes),
@@ -830,8 +1182,11 @@ Future<ProjectData> decodeProject(
 }
 
 Future<ProjectData> decodeProjectManifest(
-    Uint8List bytes, Future<Uint8List> Function(String pageId) loadImage,
-    [Future<Uint8List> Function(String assetId)? loadPlacedImage]) async {
+  Uint8List bytes,
+  Future<Uint8List> Function(String pageId) loadImage, [
+  Future<Uint8List> Function(String assetId)? loadPlacedImage,
+  bool registerEmbedded = true,
+]) async {
   final root = jsonDecode(utf8.decode(bytes));
   if (root is! Map<String, dynamic> ||
       root['format'] != 'bubble-caption-studio-manifest' ||
@@ -842,6 +1197,7 @@ Future<ProjectData> decodeProjectManifest(
     root,
     loadImage: loadImage,
     loadPlacedImage: loadPlacedImage,
+    registerEmbedded: registerEmbedded,
   );
 }
 
@@ -869,10 +1225,6 @@ Future<ProjectData> _decodeProjectRoot(
       }
     }
   }
-  if (registerEmbedded && embeddedCustomStyles.isNotEmpty) {
-    await CustomBubbleLibrary.instance
-        .registerEmbeddedStyles(embeddedCustomStyles);
-  }
   final embeddedCustomTails = <CustomTailStyle>[];
   final rawCustomTails = root['customTailStyles'];
   if (rawCustomTails is List) {
@@ -883,9 +1235,6 @@ Future<ProjectData> _decodeProjectRoot(
         // Damaged optional custom tail metadata must not block loading.
       }
     }
-  }
-  if (registerEmbedded && embeddedCustomTails.isNotEmpty) {
-    await CustomTailLibrary.instance.registerEmbedded(embeddedCustomTails);
   }
   final previewDimension = previewDimensionForPageCount(rawPages.length);
   final fonts = <String, Uint8List>{};
@@ -950,16 +1299,31 @@ Future<ProjectData> _decodeProjectRoot(
     }
   }
   final seenPageIds = <String>{};
+  final seenPageStorageKeys = <String>{};
+  final unpersistedPageIds = <String>{};
+  final pageIdRemap = <String, String>{};
   final seenPlacedBytesById = <String, Uint8List>{};
+  final seenPlacedBytesByStorageKey = <String, Uint8List>{};
+  final seenRawIdByStorageKey = <String, String>{};
+  final unpersistedPlacedImageIds = <String>{};
+  final placedImageIdRemap = <String, String>{};
+  final placedImageIdRemapByPage = <String, Map<String, String>>{};
+  final remappedByRawIdAndBytes =
+      <String, List<({String id, Uint8List bytes})>>{};
+  final ambiguousLegacyImageIds = <String>{};
+  final conflictingRawImageIds = <String>{};
+  final failedPlacedImageWarnings = <String>[];
   try {
     for (final raw in rawPages) {
-      if (raw is! Map<String, dynamic>) continue;
-      final pageId = raw['pageId']?.toString();
-      if (pageId == null || pageId.isEmpty) {
+      if (raw is! Map<String, dynamic>) {
+        throw const FormatException('工程页面列表包含无效页面数据');
+      }
+      final rawPageId = raw['pageId']?.toString();
+      if (rawPageId == null || rawPageId.isEmpty) {
         throw const FormatException('工程图片缺少 pageId');
       }
-      if (!seenPageIds.add(pageId)) {
-        throw FormatException('工程中存在重复的图片页 ID：$pageId');
+      if (!seenPageIds.add(rawPageId)) {
+        throw FormatException('工程中存在重复的图片页 ID：$rawPageId');
       }
       final rawSourceImage = raw['sourceImage'];
       if (loadImage == null && rawSourceImage is! String) {
@@ -967,7 +1331,19 @@ Future<ProjectData> _decodeProjectRoot(
       }
       final imageBytes = loadImage == null
           ? base64Decode(rawSourceImage as String)
-          : await loadImage(pageId);
+          : await loadImage(rawPageId);
+      // M04: Remap pages whose normalized filename collides or is invalid so
+      // distinct source images (e.g. `p甲` vs `p乙`) never overwrite `p_.bin`.
+      final pageStorageKey = normalizeAssetStorageKey(rawPageId);
+      String pageId = rawPageId;
+      if (pageStorageKey == null ||
+          isReservedHistoryStorageKey(pageStorageKey) ||
+          !seenPageStorageKeys.add(pageStorageKey)) {
+        pageId = newPageId();
+        seenPageStorageKeys.add(normalizeAssetStorageKey(pageId)!);
+        unpersistedPageIds.add(pageId);
+        pageIdRemap[rawPageId] = pageId;
+      }
       final preview = await decodeImagePreview(
         imageBytes,
         maxDimension: previewDimension,
@@ -975,7 +1351,7 @@ Future<ProjectData> _decodeProjectRoot(
       final rawName = raw['name'];
       final pageName = (rawName is String && rawName.isNotEmpty)
           ? rawName
-          : '$pageId.png';
+          : '$rawPageId.png';
       final page = ImagePage(
         name: pageName,
         bytes: imageBytes,
@@ -992,31 +1368,53 @@ Future<ProjectData> _decodeProjectRoot(
           (declaredHeight != null && declaredHeight != page.originalHeight)) {
         throw FormatException('${page.name} 的原图尺寸记录与图片数据不一致');
       }
-      final rawCaptions = raw['captions'] as List? ?? const [];
+      final rawCaptions = raw['captions'];
+      if (rawCaptions != null && rawCaptions is! List) {
+        throw FormatException('${page.name} 的字幕列表格式无效');
+      }
+      final captionList = rawCaptions as List? ?? const [];
       page.captions = [
-        for (final item in rawCaptions.whereType<Map<String, dynamic>>())
-          CaptionLine(
-            speaker: item['speaker']?.toString() ?? '',
-            text: item['text']?.toString() ?? '',
-            bubbleId: item['bubbleId']?.toString() ?? '',
-          ),
+        for (final item in captionList)
+          if (item is Map<String, dynamic>)
+            CaptionLine(
+              speaker: item['speaker']?.toString() ?? '',
+              text: item['text']?.toString() ?? '',
+              bubbleId: item['bubbleId']?.toString() ?? '',
+            )
+          else
+            throw FormatException('${page.name} 的字幕条目格式无效'),
       ];
-      final rawPlacements = raw['placements'] as List? ?? const [];
+      final rawPlacements = raw['placements'];
+      if (rawPlacements != null && rawPlacements is! List) {
+        throw FormatException('${page.name} 的气泡列表格式无效');
+      }
+      final placementList = rawPlacements as List? ?? const [];
       for (var i = 0;
-          i < rawPlacements.length && i < page.captions.length;
+          i < placementList.length && i < page.captions.length;
           i++) {
-        final item = rawPlacements[i];
-        if (item is! Map<String, dynamic>) continue;
+        final item = placementList[i];
+        if (item is! Map<String, dynamic>) {
+          throw FormatException('${page.name} 的气泡条目格式无效');
+        }
         page.placements.add(
           _decodePlacement(item, page.captions[i], fontAliases: fontAliases),
         );
       }
-      if (page.captions.length != page.placements.length) {
+      if (page.captions.length != page.placements.length ||
+          placementList.length != page.captions.length) {
         throw FormatException('${page.name} 的字幕与气泡数量不一致');
       }
       final seenPageImageIds = <String>{};
-      for (final item in (raw['placedImages'] as List? ?? const [])
-          .whereType<Map<String, dynamic>>()) {
+      final rawPlacedImages = raw['placedImages'];
+      if (rawPlacedImages != null && rawPlacedImages is! List) {
+        failedPlacedImageWarnings.add('${page.name} 的贴图列表格式无效');
+      }
+      for (final rawItem in (rawPlacedImages is List ? rawPlacedImages : const [])) {
+        if (rawItem is! Map<String, dynamic>) {
+          failedPlacedImageWarnings.add('${page.name} 存在格式损坏的贴图条目');
+          continue;
+        }
+        final item = rawItem;
         ui.Image? tempDecoded;
         try {
           final id = item['id']?.toString() ?? '';
@@ -1039,21 +1437,111 @@ Future<ProjectData> _decodeProjectRoot(
             );
           }
           var decodedImage = await _decodePlacedImage(item, source: source);
-          final prevGlobalBytes = seenPlacedBytesById[decodedImage.id];
-          final hasDuplicateInPage = !seenPageImageIds.add(decodedImage.id);
-          final hasConflictingBytes = prevGlobalBytes != null &&
-              !_sameByteList(prevGlobalBytes, decodedImage.bytes);
-          if (hasDuplicateInPage || hasConflictingBytes) {
-            final remappedId = newPlacedImageId();
+          // F09 & F10: Normalize the exact raw ID (same as Electron storageName)
+          // and isolate reserved history filenames from user assets.
+          final rawId = decodedImage.id;
+          final hasNonWhitespaceId = rawId.trim().isNotEmpty;
+          final storageKey =
+              hasNonWhitespaceId ? normalizeAssetStorageKey(rawId) : null;
+          final isReservedKey =
+              storageKey != null && isReservedHistoryStorageKey(storageKey);
+          final prevGlobalBytes =
+              hasNonWhitespaceId ? seenPlacedBytesById[rawId] : null;
+          final prevStorageBytes = storageKey == null
+              ? null
+              : seenPlacedBytesByStorageKey[storageKey];
+          final prevRawIdForKey =
+              storageKey == null ? null : seenRawIdByStorageKey[storageKey];
+          final hasStorageAliasCollision =
+              prevRawIdForKey != null && prevRawIdForKey != rawId;
+          final hasDuplicateInPage =
+              !hasNonWhitespaceId || !seenPageImageIds.add(rawId);
+          final hasConflictingBytes = (prevGlobalBytes != null &&
+                  !_sameByteList(prevGlobalBytes, decodedImage.bytes)) ||
+              (prevStorageBytes != null &&
+                  !_sameByteList(prevStorageBytes, decodedImage.bytes));
+          if (hasNonWhitespaceId && hasConflictingBytes) {
+            conflictingRawImageIds.add(rawId);
+          }
+          final needsRemap = storageKey == null ||
+              isReservedKey ||
+              hasDuplicateInPage ||
+              hasStorageAliasCollision ||
+              hasConflictingBytes;
+          if (needsRemap) {
+            String? reusedId;
+            if (hasNonWhitespaceId && !hasDuplicateInPage) {
+              final priorRemaps = remappedByRawIdAndBytes[rawId];
+              if (priorRemaps != null) {
+                for (final candidate in priorRemaps) {
+                  if (_sameByteList(candidate.bytes, decodedImage.bytes) &&
+                      !seenPageImageIds.contains(candidate.id)) {
+                    reusedId = candidate.id;
+                    break;
+                  }
+                }
+              }
+            }
+            final remappedId = reusedId ?? newPlacedImageId();
             seenPageImageIds.add(remappedId);
             decodedImage = decodedImage.copyWith(id: remappedId);
+            // R07: Remapped IDs do NOT exist on disk yet; force persistence.
+            unpersistedPlacedImageIds.add(remappedId);
+            if (hasNonWhitespaceId && !hasDuplicateInPage) {
+              if (reusedId == null) {
+                remappedByRawIdAndBytes
+                    .putIfAbsent(rawId, () => [])
+                    .add((id: remappedId, bytes: decodedImage.bytes));
+              }
+              // R3-H03: Always record exact per-page remap `(pageId, rawId) -> remappedId`
+              // so edits on page 2 with same rawId / different bytes or duplicate
+              // reserved IDs across pages never cross-wire or get rejected.
+              placedImageIdRemapByPage.putIfAbsent(
+                pageId,
+                () => <String, String>{},
+              )[rawId] = remappedId;
+              if (rawPageId != pageId) {
+                placedImageIdRemapByPage.putIfAbsent(
+                  rawPageId,
+                  () => <String, String>{},
+                )[rawId] = remappedId;
+              }
+              if ((isReservedKey || storageKey == null) &&
+                  !seenPlacedBytesById.containsKey(rawId) &&
+                  !ambiguousLegacyImageIds.contains(rawId)) {
+                final existingGlobal = placedImageIdRemap[rawId];
+                if (existingGlobal == null) {
+                  placedImageIdRemap[rawId] = remappedId;
+                } else if (existingGlobal != remappedId) {
+                  placedImageIdRemap.remove(rawId);
+                  ambiguousLegacyImageIds.add(rawId);
+                }
+              }
+            }
+          } else {
+            // Kept unremapped on this page -> rawId cannot be globally remapped.
+            placedImageIdRemap.remove(rawId);
+            ambiguousLegacyImageIds.add(rawId);
+            if (item.containsKey('bytes')) {
+              // Embedded base64 bytes in a manifest may not yet have a split .bin asset.
+              unpersistedPlacedImageIds.add(decodedImage.id);
+            }
           }
           seenPlacedBytesById[decodedImage.id] = decodedImage.bytes;
+          final finalKey = normalizeAssetStorageKey(decodedImage.id);
+          if (finalKey != null) {
+            seenPlacedBytesByStorageKey[finalKey] = decodedImage.bytes;
+            seenRawIdByStorageKey[finalKey] = decodedImage.id;
+          }
           page.placedImages.add(decodedImage);
           tempDecoded = null;
-        } catch (_) {
+        } catch (error) {
           tempDecoded?.dispose();
-          // Preserve the rest of an older or partially damaged project.
+          // R3-H09: Record failed user sticker load explicitly so workspace
+          // blocks destructive auto-overwrite saving of an incomplete project.
+          failedPlacedImageWarnings.add(
+            '页面 ${page.name} 贴图 ${item['id'] ?? ''} 读取失败：$error',
+          );
         }
       }
     }
@@ -1070,41 +1558,52 @@ Future<ProjectData> _decodeProjectRoot(
   for (var i = 0; i < pages.length; i++) {
     pages[i].orderRank = i;
   }
-  final referencedCustomStyleIds = <String>{
-    for (final s in embeddedCustomStyles) s.id,
-    for (final p in pages)
-      for (final b in p.placements)
-        if (b.customBubbleStyleId?.isNotEmpty == true) b.customBubbleStyleId!,
-  };
-  if (referencedCustomStyleIds.isNotEmpty) {
-    try {
-      await CustomBubbleLibrary.instance.ensureLoaded();
-      await CustomBubbleLibrary.instance
-          .ensureDecodedIds(referencedCustomStyleIds);
-    } catch (_) {
-      // Decoding failure falls back to placeholder frame without breaking open.
-    }
+  // F20: Only publish embedded styles to global libraries AFTER the full
+  // project candidate has been decoded and validated.
+  if (registerEmbedded && embeddedCustomStyles.isNotEmpty) {
+    await CustomBubbleLibrary.instance
+        .registerEmbeddedStyles(embeddedCustomStyles);
   }
-  final referencedCustomTailIds = <String>{
-    for (final t in embeddedCustomTails) t.id,
-    for (final p in pages)
-      for (final b in p.placements) ...[
-        if (b.customTailStyleId?.isNotEmpty == true) b.customTailStyleId!,
-        if (b.shape == BubbleShape.custom &&
-            b.customBubbleStyleId?.isNotEmpty == true)
-          if (CustomBubbleLibrary.instance
-                  .styleFor(b.customBubbleStyleId)
-                  ?.defaultCustomTailStyleId
-              case final tid?)
-            if (tid.isNotEmpty) tid,
-      ],
-  };
-  if (referencedCustomTailIds.isNotEmpty) {
-    try {
-      await CustomTailLibrary.instance
-          .ensureDecodedIds(referencedCustomTailIds);
-    } catch (_) {
-      // Tail image decoding fallback must not break project open.
+  if (registerEmbedded && embeddedCustomTails.isNotEmpty) {
+    await CustomTailLibrary.instance.registerEmbedded(embeddedCustomTails);
+  }
+  if (registerEmbedded) {
+    final referencedCustomStyleIds = <String>{
+      for (final s in embeddedCustomStyles) s.id,
+      for (final p in pages)
+        for (final b in p.placements)
+          if (b.customBubbleStyleId?.isNotEmpty == true) b.customBubbleStyleId!,
+    };
+    if (referencedCustomStyleIds.isNotEmpty) {
+      try {
+        await CustomBubbleLibrary.instance.ensureLoaded();
+        await CustomBubbleLibrary.instance
+            .ensureDecodedIds(referencedCustomStyleIds);
+      } catch (_) {
+        // Decoding failure falls back to placeholder frame without breaking open.
+      }
+    }
+    final referencedCustomTailIds = <String>{
+      for (final t in embeddedCustomTails) t.id,
+      for (final p in pages)
+        for (final b in p.placements) ...[
+          if (b.customTailStyleId?.isNotEmpty == true) b.customTailStyleId!,
+          if (b.shape == BubbleShape.custom &&
+              b.customBubbleStyleId?.isNotEmpty == true)
+            if (CustomBubbleLibrary.instance
+                    .styleFor(b.customBubbleStyleId)
+                    ?.defaultCustomTailStyleId
+                case final tid?)
+              if (tid.isNotEmpty) tid,
+        ],
+    };
+    if (referencedCustomTailIds.isNotEmpty) {
+      try {
+        await CustomTailLibrary.instance
+            .ensureDecodedIds(referencedCustomTailIds);
+      } catch (_) {
+        // Tail image decoding fallback must not break project open.
+      }
     }
   }
   return ProjectData(
@@ -1116,6 +1615,16 @@ Future<ProjectData> _decodeProjectRoot(
     fontAssetReferences: fontAssetReferences,
     customBubbleStyles: embeddedCustomStyles,
     customTailStyles: embeddedCustomTails,
+    unpersistedPlacedImageIds: Set<String>.unmodifiable(unpersistedPlacedImageIds),
+    unpersistedPageIds: Set<String>.unmodifiable(unpersistedPageIds),
+    placedImageIdRemap: Map<String, String>.unmodifiable(placedImageIdRemap),
+    placedImageIdRemapByPage: Map<String, Map<String, String>>.unmodifiable({
+      for (final e in placedImageIdRemapByPage.entries)
+        e.key: Map<String, String>.unmodifiable(e.value),
+    }),
+    ambiguousPlacedImageIds: Set<String>.unmodifiable(conflictingRawImageIds),
+    pageIdRemap: Map<String, String>.unmodifiable(pageIdRemap),
+    failedPlacedImageWarnings: List<String>.unmodifiable(failedPlacedImageWarnings),
     schemaVersion: (root['schemaVersion'] as num?)?.toInt() ?? 1,
     revision: revision,
   );

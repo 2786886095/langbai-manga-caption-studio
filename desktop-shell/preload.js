@@ -17,6 +17,20 @@ contextBridge.exposeInMainWorld('desktopBridge', {
   getAgentActivity: (request) => ipcRenderer.invoke('desktop:get-agent-activity', request),
   clearAgentActivity: () => ipcRenderer.invoke('desktop:clear-agent-activity'),
   notifyMcpReady: () => ipcRenderer.send('desktop:mcp-ready'),
+  onBeforeClose: (callback) => {
+    const listener = (_event, payload) => callback(String(payload?.id || ''));
+    ipcRenderer.on('desktop:before-close', listener);
+    return () => ipcRenderer.removeListener('desktop:before-close', listener);
+  },
+  onCloseCancelled: (callback) => {
+    const listener = (_event, payload) => callback(String(payload?.id || ''));
+    ipcRenderer.on('desktop:close-cancelled', listener);
+    return () => ipcRenderer.removeListener('desktop:close-cancelled', listener);
+  },
+  sendBeforeCloseAck: (id, ok = true, error = '') => ipcRenderer.send(
+    'desktop:before-close-ack',
+    { id, ok: Boolean(ok), error: error ? String(error) : '' },
+  ),
   onMcpCommand: (callback) => {
     const listener = (_event, payload) => callback(JSON.stringify(payload));
     ipcRenderer.on('desktop:mcp-command', listener);
@@ -46,6 +60,7 @@ contextBridge.exposeInMainWorld('desktopBridge', {
   saveProjectManifest: (request) => ipcRenderer.invoke('desktop:save-project-manifest', request),
   saveProjectData: (request) => ipcRenderer.invoke('desktop:save-project-data', request),
   loadProjectEdits: (request) => ipcRenderer.invoke('desktop:load-project-edits', request),
+  inspectProjectMaxRevision: (request) => ipcRenderer.invoke('desktop:inspect-project-max-revision', request),
   saveProjectEdits: (request) => ipcRenderer.invoke('desktop:save-project-edits', request),
   deleteProject: (request) => ipcRenderer.invoke('desktop:delete-project', request),
   getSettings: () => ipcRenderer.invoke('desktop:get-settings'),

@@ -513,4 +513,25 @@ void main() {
     expect(result!.selectedIndexes, [0]);
     expect(result!.fileNamesByIndex.keys.toList(), [0]);
   });
+
+  test('R13: leading dot + full-width U+3000 space normalizes identically during planning and rendering so collisions are caught before export',
+      () async {
+    final p1 = await _makePage('p1', 'A.jpg');
+    final p2 = await _makePage('p2', '\u3000A.jpg');
+    addTearDown(() {
+      p1.dispose();
+      p2.dispose();
+    });
+    final plan = buildExportNamePlan(
+      pages: [p1, p2],
+      selectedIndexes: {0, 1},
+      rule: const ExportNamingRule(template: '.{N}{S}'),
+      projectName: '测试',
+    );
+    expect(plan.conflictCount, 2);
+    expect(plan.hasBlockingIssues, isTrue);
+    expect(plan.items[0].outputName, 'A.png');
+    expect(plan.items[1].outputName, 'A.png');
+    expect(plan.items[1].outputName.trim(), plan.items[1].outputName);
+  });
 }

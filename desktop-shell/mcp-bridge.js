@@ -2159,14 +2159,13 @@ function createMcpBridge({
         }
         return getStatus();
       }
-      const latestSettings = typeof readSettings === 'function' ? await readSettings() : initialSettings;
-      const merged = {
-        ...latestSettings,
-        mcpEnabled: enabled,
-        mcpPort: port,
-      };
       if (typeof saveSettings === 'function') {
-        await saveSettings(merged);
+        // R25: Pass ONLY MCP-owned fields so concurrent UI settings edits
+        // cannot be overwritten by a stale full-object copy.
+        await saveSettings({
+          mcpEnabled: enabled,
+          mcpPort: port,
+        });
       }
       return status;
     });

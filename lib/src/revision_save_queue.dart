@@ -29,6 +29,7 @@ class RevisionSaveQueue {
 
   int _forceSeq = 0;
   int _completedForceSeq = 0;
+  int _pendingForceRevision = -1;
 
   Future<int> enqueue(
     int revision,
@@ -41,6 +42,9 @@ class RevisionSaveQueue {
     }
     if (revision > _requestedRevision) _requestedRevision = revision;
     final token = force ? ++_forceSeq : 0;
+    if (force && revision > _pendingForceRevision) {
+      _pendingForceRevision = revision;
+    }
     final waiter = _RevisionWaiter(revision, forceToken: token);
     _waiters.add(waiter);
     final shouldReplacePending = force ||
@@ -106,6 +110,19 @@ class RevisionSaveQueue {
           }
           if (task.forceToken > _completedForceSeq) {
             _completedForceSeq = task.forceToken;
+          }
+          // R24: If a previous forced write failed and completed its attempt,
+          // and a subsequent higher/equal revision write succeeds with no
+          // newer forced task pending, advance _completedForceSeq so flush()
+          // recovers cleanly instead of remaining permanently wedged.
+          if (_completedForceSeq < _forceSeq &&
+              _pending == null &&
+              _pendingForceRevision >= 0 &&
+              task.revision >= _pendingForceRevision) {
+            _completedForceSeq = _forceSeq;
+          }
+          if (_completedForceSeq >= _forceSeq) {
+            _pendingForceRevision = -1;
           }
           _lastError = null;
           _lastErrorStack = null;

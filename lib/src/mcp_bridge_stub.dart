@@ -17,3 +17,13 @@ void subscribeMcpActivities(void Function(String rawJson) listener) {}
 void subscribeMcpStatus(void Function(String rawJson) listener) {}
 
 void notifyMcpReady() {}
+
+void subscribeBeforeClose(void Function(String requestId) listener) {}
+
+void subscribeCloseCancelled(void Function(String requestId) listener) {}
+
+void sendBeforeCloseAck(
+  String requestId, {
+  bool ok = true,
+  String? error,
+}) {}

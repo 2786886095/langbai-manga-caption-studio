@@ -37,11 +37,15 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
   final Map<String, ({String key, Uint8List bytes})> _thumbnailCache = {};
   final Set<String> _thumbnailLoading = <String>{};
   final Map<String, String> _thumbnailMissing = <String, String>{};
+  final Object _mcpRegistrationToken = Object();
 
   @override
   void initState() {
     super.initState();
-    McpBridgeController.instance.registerHubHandler(_handleHubMcpCommand);
+    McpBridgeController.instance.registerHubHandler(
+      _handleHubMcpCommand,
+      token: _mcpRegistrationToken,
+    );
     _refresh();
     _loadSettings();
     _checkUpdates();
@@ -49,7 +53,10 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
 
   @override
   void dispose() {
-    McpBridgeController.instance.unregisterHubHandler(_handleHubMcpCommand);
+    McpBridgeController.instance.unregisterHubHandler(
+      _handleHubMcpCommand,
+      token: _mcpRegistrationToken,
+    );
     _updatePoll?.cancel();
     super.dispose();
   }
@@ -97,27 +104,53 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
         final rawName = args['name']?.toString().trim() ?? '';
         final name = rawName.isEmpty ? _defaultName(DateTime.now()) : rawName;
         final open = args['open'] != false;
-        final project = await createLocalProject(name);
-        await _refresh();
-        if (open && mounted) {
-          if (Navigator.of(context).canPop()) {
-            await McpBridgeController.instance
-                .flushActiveWorkspaceBeforeSwitch();
-            if (!mounted) {
-              return {
-                'projectId': project.id,
-                'projectName': project.name,
-                'opened': false,
-                'summary': '已新建工程「${project.name}」',
-              };
+        final lockOwner =
+            'hub:create:${DateTime.now().microsecondsSinceEpoch}';
+        var lockedWorkspaceForSwitch = false;
+        if (open && mounted && Navigator.of(context).canPop()) {
+          // R05, F06 & R4-H03: Freeze and flush active workspace under a unique
+          // transaction owner BEFORE creating/switching.
+          await McpBridgeController.instance.flushActiveWorkspaceBeforeSwitch(
+            lockAfterFlush: true,
+            lockOwner: lockOwner,
+          );
+          lockedWorkspaceForSwitch = true;
+        }
+        late LocalProjectSummary project;
+        try {
+          project = await createLocalProject(name);
+          await _refresh();
+          if (open && mounted) {
+            if (Navigator.of(context).canPop()) {
+              // F06: Final re-flush check right before destroying old route.
+              await McpBridgeController.instance
+                  .flushActiveWorkspaceBeforeSwitch(
+                lockAfterFlush: true,
+                lockOwner: lockOwner,
+              );
+              if (mounted && Navigator.of(context).canPop()) {
+                Navigator.of(context).popUntil((route) => route.isFirst);
+                await McpBridgeController.instance.waitForWorkspaceDisposed();
+                lockedWorkspaceForSwitch = false;
+              }
             }
-            Navigator.of(context).popUntil((route) => route.isFirst);
-            await McpBridgeController.instance.waitForWorkspaceDisposed();
+            if (mounted) {
+              unawaited(_openProject(project));
+              await McpBridgeController.instance
+                  .waitForWorkspaceReady(project.id);
+            }
           }
-          if (mounted) {
-            unawaited(_openProject(project));
-            await McpBridgeController.instance
-                .waitForWorkspaceReady(project.id);
+        } catch (_) {
+          if (lockedWorkspaceForSwitch) {
+            McpBridgeController.instance
+                .unlockActiveWorkspaceSwitch(lockOwner: lockOwner);
+            lockedWorkspaceForSwitch = false;
+          }
+          rethrow;
+        } finally {
+          if (lockedWorkspaceForSwitch) {
+            McpBridgeController.instance
+                .unlockActiveWorkspaceSwitch(lockOwner: lockOwner);
           }
         }
         return {
@@ -156,23 +189,38 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
           throw StateError('未找到匹配的工程（projectId=$targetId, name=$targetName）');
         }
         if (mounted) {
-          if (Navigator.of(context).canPop()) {
-            await McpBridgeController.instance
-                .flushActiveWorkspaceBeforeSwitch();
-            if (!mounted) {
-              return {
-                'projectId': matched.id,
-                'projectName': matched.name,
-                'summary': '已打开工程「${matched.name}」',
-              };
+          final lockOwner =
+              'hub:open:${matched.id}:${DateTime.now().microsecondsSinceEpoch}';
+          var lockedForOpen = false;
+          try {
+            if (Navigator.of(context).canPop()) {
+              await McpBridgeController.instance
+                  .flushActiveWorkspaceBeforeSwitch(
+                lockAfterFlush: true,
+                lockOwner: lockOwner,
+              );
+              lockedForOpen = true;
+              if (!mounted) {
+                return {
+                  'projectId': matched.id,
+                  'projectName': matched.name,
+                  'summary': '已打开工程「${matched.name}」',
+                };
+              }
+              Navigator.of(context).popUntil((route) => route.isFirst);
+              await McpBridgeController.instance.waitForWorkspaceDisposed();
+              lockedForOpen = false;
             }
-            Navigator.of(context).popUntil((route) => route.isFirst);
-            await McpBridgeController.instance.waitForWorkspaceDisposed();
-          }
-          if (mounted) {
-            unawaited(_openProject(matched));
-            await McpBridgeController.instance
-                .waitForWorkspaceReady(matched.id);
+            if (mounted) {
+              unawaited(_openProject(matched));
+              await McpBridgeController.instance
+                  .waitForWorkspaceReady(matched.id);
+            }
+          } finally {
+            if (lockedForOpen) {
+              McpBridgeController.instance
+                  .unlockActiveWorkspaceSwitch(lockOwner: lockOwner);
+            }
           }
         }
         return {
@@ -188,12 +236,41 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
         final existing =
             projects.where((p) => p.id == projectId).firstOrNull;
         if (existing == null) throw StateError('未找到工程：$projectId');
-        if (McpBridgeController.instance.activeWorkspaceProjectId ==
-            projectId) {
-          await McpBridgeController.instance
-              .closeActiveWorkspaceWithoutSaving();
+        // H8-04: Pin workspace token + projectId and re-verify AFTER waiting
+        // for any in-flight open/restore transaction so deleting old project A
+        // while Ctrl+O opens project B can NEVER close or suppress B!
+        final initialToken =
+            McpBridgeController.instance.activeWorkspaceLifecycleToken;
+        final initiallyDeletingActive =
+            McpBridgeController.instance.activeWorkspaceProjectId == projectId;
+        var suspendedActiveWorkspace = false;
+        if (initiallyDeletingActive) {
+          // F07 & H8-04: Suspend autosaves & freeze edits ONLY if the workspace
+          // is STILL open on `projectId` after any active open/restore settles.
+          suspendedActiveWorkspace = await McpBridgeController.instance
+              .suspendActiveWorkspaceForDelete(targetProjectId: projectId);
         }
-        await deleteLocalProject(projectId);
+        final stillDeletingSameWorkspace = suspendedActiveWorkspace &&
+            identical(
+              McpBridgeController.instance.activeWorkspaceLifecycleToken,
+              initialToken,
+            ) &&
+            McpBridgeController.instance.activeWorkspaceProjectId == projectId;
+        try {
+          await deleteLocalProject(projectId);
+        } catch (_) {
+          if (stillDeletingSameWorkspace) {
+            McpBridgeController.instance
+                .resumeActiveWorkspaceAfterDeleteFailed();
+          }
+          rethrow;
+        }
+        if (stillDeletingSameWorkspace) {
+          await McpBridgeController.instance.closeActiveWorkspaceWithoutSaving(
+            expectedProjectId: projectId,
+            expectedToken: initialToken,
+          );
+        }
         await _refresh();
         return {
           'deletedProjectId': projectId,
@@ -214,7 +291,7 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
             newName,
             manifest,
             recordHistory: false,
-            preValidated: true,
+            preValidated: false,
           );
         } else {
           final data = await loadLocalProject(projectId);
@@ -224,7 +301,7 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
               newName,
               data,
               recordHistory: false,
-              preValidated: true,
+              preValidated: false,
             );
           } else {
             throw StateError('工程尚未有保存数据，请先打开该工程后再重命名');

@@ -153,17 +153,26 @@ Future<void> writeExportImage(
         if (await backup.exists()) await backup.delete();
       } catch (_) {}
     }
-  } catch (_) {
+  } catch (writeError) {
+    Object? restoreError;
     if (movedTargetToBackup && backup != null) {
       try {
         if (await backup.exists() && !await target.exists()) {
           await backup.rename(target.path);
         }
-      } catch (_) {}
+      } catch (e) {
+        restoreError = e;
+      }
     }
     try {
       if (await tmp.exists()) await tmp.delete();
     } catch (_) {}
+    if (restoreError != null && backup != null) {
+      throw FileSystemException(
+        '覆盖写入失败（$writeError），且自动恢复原文件失败（$restoreError）；原文件已安全保留在备份路径',
+        backup.path,
+      );
+    }
     rethrow;
   }
 }

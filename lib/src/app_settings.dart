@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'ai_bubble_policy.dart';
 import 'export_naming.dart';
 import 'models.dart' show TextSizeMode, TextStyleLimits;
@@ -116,6 +118,85 @@ const supportedLanguageCodes = <String>{
   'ja',
   'ko',
 };
+
+Future<void>? _activeSettingsTransaction;
+bool _rejectAppSettingsWritesForClose = false;
+int _appSettingsMutationSeq = 0;
+final List<({Future<void> done, Object? Function() error})>
+    _activeSettingsJobs = [];
+
+void setRejectAppSettingsWritesForClose(bool reject) {
+  _rejectAppSettingsWritesForClose = reject;
+}
+
+bool get hasPendingAppSettingsTransactions =>
+    _activeSettingsJobs.isNotEmpty || _activeSettingsTransaction != null;
+
+int get appSettingsMutationSeq => _appSettingsMutationSeq;
+
+/// Runs a serialized load -> transform -> save transaction on [AppSettings]
+/// so concurrent UI dialogs, preset saves, and MCP policy mutations never
+/// overwrite each other's unrelated fields (R25/R26).
+Future<AppSettings> updateAppSettings(
+  AppSettings Function(AppSettings current) transform,
+) async {
+  if (_rejectAppSettingsWritesForClose) {
+    throw StateError('窗口正在保存并关闭，已拒绝新的设置写入');
+  }
+  final completer = Completer<void>();
+  Object? caughtError;
+  final job = (done: completer.future, error: () => caughtError);
+  _activeSettingsJobs.add(job);
+  try {
+    while (_activeSettingsTransaction != null) {
+      try {
+        await _activeSettingsTransaction;
+      } catch (_) {}
+    }
+    _activeSettingsTransaction = completer.future;
+    final current = await loadAppSettings();
+    final next = transform(current);
+    await saveAppSettings(next);
+    _appSettingsMutationSeq++;
+    return next;
+  } catch (error) {
+    caughtError = error;
+    rethrow;
+  } finally {
+    if (identical(_activeSettingsTransaction, completer.future)) {
+      _activeSettingsTransaction = null;
+    }
+    if (!completer.isCompleted) completer.complete();
+    _activeSettingsJobs.remove(job);
+  }
+}
+
+/// Waits for any in-flight [updateAppSettings] transaction to finish (H09/R3-M10).
+/// When [propagateError] is `true`, rethrows if any awaited save failed.
+Future<void> waitForPendingAppSettingsTransactions({
+  bool propagateError = false,
+}) async {
+  Object? firstError;
+  while (_activeSettingsJobs.isNotEmpty || _activeSettingsTransaction != null) {
+    final snapshot = List.of(_activeSettingsJobs);
+    if (snapshot.isNotEmpty) {
+      await Future.wait([for (final j in snapshot) j.done]);
+      for (final j in snapshot) {
+        final err = j.error();
+        if (err != null && firstError == null) {
+          firstError = err;
+        }
+      }
+    } else if (_activeSettingsTransaction != null) {
+      try {
+        await _activeSettingsTransaction;
+      } catch (_) {}
+    }
+  }
+  if (propagateError && firstError != null) {
+    throw StateError('设置保存事务失败：$firstError');
+  }
+}
 
 Future<AppSettings> loadAppSettings() => implementation.loadAppSettings();
 Future<void> saveAppSettings(AppSettings settings) =>

@@ -52,6 +52,48 @@ Future<void> clearAgentActivity() async {
 JSFunction? _unsubscribeCommands;
 JSFunction? _unsubscribeActivities;
 JSFunction? _unsubscribeStatus;
+JSFunction? _unsubscribeBeforeClose;
+JSFunction? _unsubscribeCloseCancelled;
+
+void subscribeBeforeClose(void Function(String requestId) listener) {
+  final bridge = _desktopBridge;
+  if (bridge == null || !bridge.has('onBeforeClose')) return;
+  _unsubscribeBeforeClose?.callAsFunction();
+  final jsCallback = ((JSString reqId) {
+    listener(reqId.toDart);
+  }).toJS;
+  final unsub = bridge.callMethod<JSAny?>('onBeforeClose'.toJS, jsCallback);
+  _unsubscribeBeforeClose =
+      unsub.isA<JSFunction>() ? unsub as JSFunction : null;
+}
+
+void subscribeCloseCancelled(void Function(String requestId) listener) {
+  final bridge = _desktopBridge;
+  if (bridge == null || !bridge.has('onCloseCancelled')) return;
+  _unsubscribeCloseCancelled?.callAsFunction();
+  final jsCallback = ((JSString reqId) {
+    listener(reqId.toDart);
+  }).toJS;
+  final unsub =
+      bridge.callMethod<JSAny?>('onCloseCancelled'.toJS, jsCallback);
+  _unsubscribeCloseCancelled =
+      unsub.isA<JSFunction>() ? unsub as JSFunction : null;
+}
+
+void sendBeforeCloseAck(
+  String requestId, {
+  bool ok = true,
+  String? error,
+}) {
+  final bridge = _desktopBridge;
+  if (bridge == null || !bridge.has('sendBeforeCloseAck')) return;
+  bridge.callMethod<JSAny?>(
+    'sendBeforeCloseAck'.toJS,
+    requestId.toJS,
+    ok.toJS,
+    (error ?? '').toJS,
+  );
+}
 
 void subscribeMcpCommands(void Function(String rawJson) listener) {
   final bridge = _desktopBridge;

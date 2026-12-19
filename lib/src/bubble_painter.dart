@@ -2238,7 +2238,7 @@ _CachedBubbleGeometry _cachedBubbleGeometry({
   final hasTail = effectiveTail != TailStyle.none;
   final isCustomTail = effectiveTail == TailStyle.custom;
   final tailKeyId = isCustomTail ? (customTailStyleId ?? '') : '';
-  final tailRev = isCustomTail ? CustomTailLibrary.instance.revision.value : 0;
+  final tailRev = isCustomTail ? CustomTailLibrary.instance.activeRevision : 0;
   final normalizedTail = hasTail ? tailDirection : TailDirection.downRight;
   final normalizedLength = hasTail
       ? _normalizedTailLength(tailLength)

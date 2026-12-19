@@ -68,6 +68,11 @@ ScriptParseResult parseCaptionScript(String source) {
     final rawText =
         literalBody ? textBuffer.join('\n') : textBuffer.join('\n').trim();
     if (rawText.isEmpty && !literalBody) {
+      // R28: Even if a trailing or empty block has no caption text, never drop
+      // explicit blocking errors on declared key directives like `@矩形=`.
+      if (directives.containsKey('矩形')) {
+        _parsePixelRect(directives['矩形'], blockLine, errors);
+      }
       directives.clear();
       textBuffer.clear();
       return;
@@ -239,6 +244,17 @@ ScriptParseResult parseCaptionScript(String source) {
       }
       if (key == '气泡ID' && directives.containsKey('气泡ID')) flushBlock();
       if (key == '角色' && directives.containsKey('角色')) flushBlock();
+      // R28: Validate `@矩形` immediately when parsed so a subsequent valid
+      // `@矩形=...` cannot overwrite and mask an earlier invalid declaration.
+      if (key == '矩形') {
+        if (directives.containsKey('矩形')) {
+          errors.add('第 $lineNumber 行：同一气泡重复声明了 @矩形 指令。');
+        } else if (_parsePixelRect(value, lineNumber, errors) == null) {
+          // Error already recorded immediately; avoid duplicate error in _buildLayoutSpec.
+          blockLine = lineNumber;
+          continue;
+        }
+      }
       directives[key] = value;
       blockLine = lineNumber;
       continue;

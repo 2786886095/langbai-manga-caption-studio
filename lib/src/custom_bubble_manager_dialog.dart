@@ -694,8 +694,8 @@ Future<CustomBubbleStyle?> _showBubbleConfiguratorDialog(
   final categoryCtrl =
       TextEditingController(text: existing?.category ?? '自定义');
   final authorCtrl = TextEditingController(text: existing?.author ?? '');
-  final descCtrl = TextEditingController(
-      text: existing?.effectiveUsageGuide ?? '');
+  final initialGuideText = existing?.effectiveUsageGuide ?? '';
+  final descCtrl = TextEditingController(text: initialGuideText);
 
   var scaleMode = existing?.scaleMode ?? CustomBubbleScaleMode.nineSlice;
   var metrics = autoMetrics;
@@ -1383,6 +1383,30 @@ Future<CustomBubbleStyle?> _showBubbleConfiguratorDialog(
                         );
                         return;
                       }
+                      final nextUsage = descCtrl.text.trim();
+                      final usageEdited = nextUsage != initialGuideText.trim();
+                      // R4-L04: Preserve an independent `description` created by
+                      // MCP/import when the user edits unrelated fields (or only
+                      // edits usageGuide). Legacy styles with empty usageGuide
+                      // still mirror edits into description so clearing works.
+                      final String resolvedDescription;
+                      final String resolvedUsageGuide;
+                      if (existing == null) {
+                        resolvedDescription = nextUsage;
+                        resolvedUsageGuide = nextUsage;
+                      } else if (!usageEdited) {
+                        resolvedDescription = existing.description;
+                        resolvedUsageGuide = existing.usageGuide;
+                      } else if (existing.description.trim().isNotEmpty &&
+                          existing.usageGuide.trim().isNotEmpty &&
+                          existing.description.trim() !=
+                              existing.usageGuide.trim()) {
+                        resolvedDescription = existing.description;
+                        resolvedUsageGuide = nextUsage;
+                      } else {
+                        resolvedDescription = nextUsage;
+                        resolvedUsageGuide = nextUsage;
+                      }
                       final id = existing?.id ?? newCustomBubbleStyleId(name);
                       final style = CustomBubbleStyle(
                         id: id,
@@ -1394,8 +1418,8 @@ Future<CustomBubbleStyle?> _showBubbleConfiguratorDialog(
                             ? '自定义'
                             : categoryCtrl.text.trim(),
                         author: authorCtrl.text.trim(),
-                        description: descCtrl.text.trim(),
-                        usageGuide: descCtrl.text.trim(),
+                        description: resolvedDescription,
+                        usageGuide: resolvedUsageGuide,
                         allowAiUse: allowAiUse,
                         scaleMode: scaleMode,
                         sliceLeft: metrics.sliceLeft,

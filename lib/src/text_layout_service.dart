@@ -101,7 +101,7 @@ class TextLayoutService {
       bubble.caption.text,
       bubble.shape,
       isCustom ? (bubble.customBubbleStyleId ?? '') : '',
-      isCustom ? CustomBubbleLibrary.instance.revision.value : 0,
+      isCustom ? CustomBubbleLibrary.instance.activeRevision : 0,
       bubble.width,
       bubble.height,
       bubble.fontFamily,

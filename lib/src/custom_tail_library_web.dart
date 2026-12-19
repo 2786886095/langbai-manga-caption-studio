@@ -51,7 +51,10 @@ Future<List<CustomTailStyle>> loadCustomTailLibrary() async {
   }
 }
 
-Future<void> saveCustomTailLibrary(List<CustomTailStyle> styles) async {
+Future<void> saveCustomTailLibrary(
+  List<CustomTailStyle> styles, {
+  bool isRollback = false,
+}) async {
   final raw = jsonEncode({
     'format': customTailLibraryFormat,
     'schemaVersion': customTailSchemaVersion,
@@ -62,7 +65,7 @@ Future<void> saveCustomTailLibrary(List<CustomTailStyle> styles) async {
     await bridge
         .callMethod<JSPromise<JSAny?>>(
           'saveCustomTailLibrary'.toJS,
-          {'json': raw}.jsify(),
+          {'json': raw, if (isRollback) 'isRollback': true}.jsify(),
         )
         .toDart;
   } else {

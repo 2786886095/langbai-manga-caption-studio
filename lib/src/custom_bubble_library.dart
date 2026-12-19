@@ -26,14 +26,20 @@ void _disposeBubbleImageDeferred(ui.Image? image) {
   }
 }
 
-(double, double) _safeInsetPair(double first, double second) {
-  final a = first.clamp(0.0, 0.82);
-  final b = second.clamp(0.0, 0.82);
+/// Unified pairwise safe-inset normalizer shared by creation, update, copyWith,
+/// JSON deserialization, and textArea layout so safe areas never drift across
+/// save/reopen (F25).
+(double, double) normalizeBubbleInsetPair(double first, double second) {
+  final a = first.isFinite ? first.clamp(0.0, 0.82) : 0.14;
+  final b = second.isFinite ? second.clamp(0.0, 0.82) : 0.14;
   final sum = a + b;
   if (sum <= 0.84) return (a, b);
   final scale = 0.84 / sum;
   return (a * scale, b * scale);
 }
+
+(double, double) _safeInsetPair(double first, double second) =>
+    normalizeBubbleInsetPair(first, second);
 
 /// How a user-imported custom bubble frame image scales when resized.
 enum CustomBubbleScaleMode {
@@ -151,20 +157,10 @@ class CustomBubbleStyle {
 
   /// Safe text rectangle inside a bubble of `[width] x [height]`.
   ui.Rect textAreaFor(double width, double height, {double stroke = 0}) {
-    var lFrac = textInsetLeft.clamp(0.0, 0.82);
-    var rFrac = textInsetRight.clamp(0.0, 0.82);
-    if (lFrac + rFrac > 0.86) {
-      final scale = 0.86 / (lFrac + rFrac);
-      lFrac *= scale;
-      rFrac *= scale;
-    }
-    var tFrac = textInsetTop.clamp(0.0, 0.82);
-    var bFrac = textInsetBottom.clamp(0.0, 0.82);
-    if (tFrac + bFrac > 0.86) {
-      final scale = 0.86 / (tFrac + bFrac);
-      tFrac *= scale;
-      bFrac *= scale;
-    }
+    final (lFrac, rFrac) =
+        normalizeBubbleInsetPair(textInsetLeft, textInsetRight);
+    final (tFrac, bFrac) =
+        normalizeBubbleInsetPair(textInsetTop, textInsetBottom);
     final left = width * lFrac;
     final right = width * rFrac;
     final top = height * tFrac;
@@ -225,42 +221,51 @@ class CustomBubbleStyle {
     String? recommendedFont,
     int? recommendedTextColorValue,
     DateTime? createdAt,
-  }) =>
-      CustomBubbleStyle(
-        id: id ?? this.id,
-        name: name ?? this.name,
-        category: category ?? this.category,
-        author: author ?? this.author,
-        description: description ?? this.description,
-        usageGuide: usageGuide ?? this.usageGuide,
-        allowAiUse: allowAiUse ?? this.allowAiUse,
-        editorRecipe:
-            clearEditorRecipe ? null : (editorRecipe ?? this.editorRecipe),
-        bytes: bytes ?? this.bytes,
-        imageWidth: imageWidth ?? this.imageWidth,
-        imageHeight: imageHeight ?? this.imageHeight,
-        scaleMode: scaleMode ?? this.scaleMode,
-        sliceLeft: sliceLeft ?? this.sliceLeft,
-        sliceTop: sliceTop ?? this.sliceTop,
-        sliceRight: sliceRight ?? this.sliceRight,
-        sliceBottom: sliceBottom ?? this.sliceBottom,
-        textInsetLeft: textInsetLeft ?? this.textInsetLeft,
-        textInsetTop: textInsetTop ?? this.textInsetTop,
-        textInsetRight: textInsetRight ?? this.textInsetRight,
-        textInsetBottom: textInsetBottom ?? this.textInsetBottom,
-        supportsTail: supportsTail ?? this.supportsTail,
-        defaultTailStyle: defaultTailStyle ?? this.defaultTailStyle,
-        defaultCustomTailStyleId: clearDefaultCustomTailStyleId
-            ? null
-            : (defaultCustomTailStyleId ?? this.defaultCustomTailStyleId),
-        defaultTailLength: defaultTailLength ?? this.defaultTailLength,
-        defaultTailBend: defaultTailBend ?? this.defaultTailBend,
-        defaultTailWidth: defaultTailWidth ?? this.defaultTailWidth,
-        recommendedFont: recommendedFont ?? this.recommendedFont,
-        recommendedTextColorValue:
-            recommendedTextColorValue ?? this.recommendedTextColorValue,
-        createdAt: createdAt ?? this.createdAt,
-      );
+  }) {
+    final (safeLeft, safeRight) = normalizeBubbleInsetPair(
+      textInsetLeft ?? this.textInsetLeft,
+      textInsetRight ?? this.textInsetRight,
+    );
+    final (safeTop, safeBottom) = normalizeBubbleInsetPair(
+      textInsetTop ?? this.textInsetTop,
+      textInsetBottom ?? this.textInsetBottom,
+    );
+    return CustomBubbleStyle(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      category: category ?? this.category,
+      author: author ?? this.author,
+      description: description ?? this.description,
+      usageGuide: usageGuide ?? this.usageGuide,
+      allowAiUse: allowAiUse ?? this.allowAiUse,
+      editorRecipe:
+          clearEditorRecipe ? null : (editorRecipe ?? this.editorRecipe),
+      bytes: bytes ?? this.bytes,
+      imageWidth: imageWidth ?? this.imageWidth,
+      imageHeight: imageHeight ?? this.imageHeight,
+      scaleMode: scaleMode ?? this.scaleMode,
+      sliceLeft: (sliceLeft ?? this.sliceLeft).clamp(0.05, 0.45),
+      sliceTop: (sliceTop ?? this.sliceTop).clamp(0.05, 0.45),
+      sliceRight: (sliceRight ?? this.sliceRight).clamp(0.05, 0.45),
+      sliceBottom: (sliceBottom ?? this.sliceBottom).clamp(0.05, 0.45),
+      textInsetLeft: safeLeft,
+      textInsetTop: safeTop,
+      textInsetRight: safeRight,
+      textInsetBottom: safeBottom,
+      supportsTail: supportsTail ?? this.supportsTail,
+      defaultTailStyle: defaultTailStyle ?? this.defaultTailStyle,
+      defaultCustomTailStyleId: clearDefaultCustomTailStyleId
+          ? null
+          : (defaultCustomTailStyleId ?? this.defaultCustomTailStyleId),
+      defaultTailLength: defaultTailLength ?? this.defaultTailLength,
+      defaultTailBend: defaultTailBend ?? this.defaultTailBend,
+      defaultTailWidth: defaultTailWidth ?? this.defaultTailWidth,
+      recommendedFont: recommendedFont ?? this.recommendedFont,
+      recommendedTextColorValue:
+          recommendedTextColorValue ?? this.recommendedTextColorValue,
+      createdAt: createdAt ?? this.createdAt,
+    );
+  }
 
   Map<String, Object?> toJson({bool includeBytes = true}) => {
         'id': id,
@@ -268,7 +273,11 @@ class CustomBubbleStyle {
         'category': category,
         if (author.isNotEmpty) 'author': author,
         if (description.isNotEmpty) 'description': description,
-        if (usageGuide.isNotEmpty) 'usageGuide': usageGuide,
+        // R3-L01: Persist explicit `usageGuide` key whenever `description` is
+        // non-empty or `usageGuide` is non-empty so clearing `usageGuide` to ''
+        // never silently resurrects `description` on JSON reload.
+        if (usageGuide.isNotEmpty || description.isNotEmpty)
+          'usageGuide': usageGuide,
         'allowAiUse': allowAiUse,
         if (editorRecipe != null) 'editorRecipe': editorRecipe,
         'imageWidth': imageWidth,
@@ -384,7 +393,9 @@ class CustomBubbleStyle {
           : json['category'].toString().trim(),
       author: json['author']?.toString().trim() ?? '',
       description: json['description']?.toString().trim() ?? '',
-      usageGuide: (json['usageGuide'] ?? json['description'])?.toString().trim() ?? '',
+      usageGuide: json.containsKey('usageGuide')
+          ? (json['usageGuide']?.toString().trim() ?? '')
+          : (json['description']?.toString().trim() ?? ''),
       allowAiUse: json['allowAiUse'] != false,
       editorRecipe: json['editorRecipe'] is Map
           ? Map<String, dynamic>.from(json['editorRecipe'] as Map)
@@ -587,14 +598,25 @@ CustomBubbleImportResult decodeCustomBubbleShareBundle(String raw) {
     );
   }
   final bundledTails = <CustomTailStyle>[];
-  if (decoded['bundledTails'] is List) {
-    for (final rawTail in (decoded['bundledTails'] as List)) {
-      if (rawTail is Map) {
-        try {
-          bundledTails.add(
-            CustomTailStyle.fromJson(Map<String, dynamic>.from(rawTail)),
-          );
-        } catch (_) {}
+  if (decoded.containsKey('bundledTails')) {
+    final rawTails = decoded['bundledTails'];
+    if (rawTails is! List) {
+      // R3-M05 & R4-L03: Reject non-list `bundledTails` (including explicit null)
+      // instead of silently ignoring, matching CustomTailLibrary.
+      throw const FormatException('气泡样式包的 bundledTails 字段必须是数组');
+    }
+    for (var i = 0; i < rawTails.length; i++) {
+      final rawTail = rawTails[i];
+      if (rawTail is! Map) {
+        throw FormatException('第 ${i + 1} 款配套自定义尾巴格式无效');
+      }
+      try {
+        bundledTails.add(
+          CustomTailStyle.fromJson(Map<String, dynamic>.from(rawTail)),
+        );
+      } catch (error) {
+        // H10: Do NOT silently swallow corrupted bundled tail entries.
+        throw FormatException('第 ${i + 1} 款配套自定义尾巴解析失败：$error');
       }
     }
   }
@@ -673,6 +695,8 @@ class CustomBubbleLibrary {
   final Map<String, CustomBubbleStyle> _byId = <String, CustomBubbleStyle>{};
   final Map<String, CustomBubbleStyle> _embedded = <String, CustomBubbleStyle>{};
   final Map<String, ui.Image> _decodedImages = <String, ui.Image>{};
+  /// R3-M07: Exact bytes that produced each cached `ui.Image` in `_decodedImages`.
+  final Map<String, Uint8List> _decodedImageSourceBytes = <String, Uint8List>{};
   final Map<String, Future<ui.Image?>> _pendingDecodes =
       <String, Future<ui.Image?>>{};
   final Map<String, int> _decodeEpoch = <String, int>{};
@@ -690,16 +714,78 @@ class CustomBubbleLibrary {
     return map.values.toList(growable: false);
   }
 
+  static const Object _frozenScopeZoneKey = #_bcsFrozenCustomBubbleScope;
+  static int _frozenScopeSeq = 0;
+
+  /// M8-09: Allocates a process-wide unique frozen scope ID shared by both
+  /// preview and export scopes so negative cache revisions can never collide.
+  static int nextFrozenScopeId() => ++_frozenScopeSeq;
+
+  /// Runs [action] in a Zone where [styleFor], [imageFor], and [activeRevision]
+  /// resolve ONLY from the frozen export snapshot maps instead of live mutable
+  /// global libraries (R22 & F21).
+  static T runWithFrozenStyles<T>({
+    required Map<String, CustomBubbleStyle> styles,
+    required Map<String, ui.Image> images,
+    int? scopeId,
+    required T Function() action,
+  }) =>
+      runZoned(
+        action,
+        zoneValues: {
+          _frozenScopeZoneKey: (
+            id: scopeId ?? ++_frozenScopeSeq,
+            styles: styles,
+            images: images,
+          ),
+        },
+      );
+
+  ({int id, Map<String, CustomBubbleStyle> styles, Map<String, ui.Image> images})?
+      get _frozenScope => Zone.current[_frozenScopeZoneKey] as ({
+            int id,
+            Map<String, CustomBubbleStyle> styles,
+            Map<String, ui.Image> images,
+          })?;
+
+  /// Active cache revision for text layout & painters: returns a unique
+  /// negative scope ID inside a frozen export Zone so live library edits never
+  /// leak into frozen export layout caches (F21).
+  int get activeRevision {
+    final frozen = _frozenScope;
+    return frozen != null ? -frozen.id : revision.value;
+  }
+
   CustomBubbleStyle? styleFor(String? id) {
     if (id == null || id.isEmpty) return null;
+    final frozen = _frozenScope;
+    if (frozen != null) return frozen.styles[id];
     return _byId[id] ?? _embedded[id];
   }
 
   ui.Image? imageFor(String? id) {
     if (id == null || id.isEmpty) return null;
-    final cached = _decodedImages[id];
-    if (cached != null) return cached;
+    final frozen = _frozenScope;
+    if (frozen != null) return frozen.images[id];
     final style = styleFor(id);
+    final cached = _decodedImages[id];
+    if (cached != null) {
+      if (style == null) return cached;
+      final cachedBytes = _decodedImageSourceBytes[id];
+      if (cachedBytes != null &&
+          (identical(cachedBytes, style.bytes) ||
+              listEquals(cachedBytes, style.bytes))) {
+        if (!identical(cachedBytes, style.bytes)) {
+          _decodedImageSourceBytes[id] = style.bytes;
+        }
+        return cached;
+      }
+      // R4-M07: Cached texture bytes do not match current effective style — evict!
+      _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
+      _pendingDecodes.remove(id);
+      _decodedImageSourceBytes.remove(id);
+      _disposeBubbleImageDeferred(_decodedImages.remove(id));
+    }
     if (style != null && !_pendingDecodes.containsKey(id)) {
       // Kick off async decode so canvas repaints automatically once ready.
       ensureDecoded(style);
@@ -712,7 +798,19 @@ class CustomBubbleLibrary {
     bool notify = true,
   }) {
     final existing = _decodedImages[style.id];
-    if (existing != null) return Future<ui.Image?>.value(existing);
+    final existingBytes = _decodedImageSourceBytes[style.id];
+    if (existing != null &&
+        existingBytes != null &&
+        (identical(existingBytes, style.bytes) ||
+            listEquals(existingBytes, style.bytes))) {
+      return Future<ui.Image?>.value(existing);
+    }
+    if (existing != null) {
+      _decodeEpoch[style.id] = (_decodeEpoch[style.id] ?? 0) + 1;
+      _pendingDecodes.remove(style.id);
+      _decodedImageSourceBytes.remove(style.id);
+      _disposeBubbleImageDeferred(_decodedImages.remove(style.id));
+    }
     final inflight = _pendingDecodes[style.id];
     if (inflight != null) return inflight;
     final epoch = _decodeEpoch[style.id] ?? 0;
@@ -728,6 +826,7 @@ class CustomBubbleLibrary {
         }
         final previous = _decodedImages[style.id];
         _decodedImages[style.id] = img;
+        _decodedImageSourceBytes[style.id] = style.bytes;
         if (notify) revision.value++;
         _disposeBubbleImageDeferred(previous);
         return img;
@@ -865,6 +964,7 @@ class CustomBubbleLibrary {
             if (!_embedded.containsKey(id)) {
               _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
               _pendingDecodes.remove(id);
+              _decodedImageSourceBytes.remove(id);
               _disposeBubbleImageDeferred(_decodedImages.remove(id));
             }
           }
@@ -875,6 +975,23 @@ class CustomBubbleLibrary {
         _byId
           ..clear()
           ..addEntries(loaded.map((s) => MapEntry(s.id, s)));
+        // R4-M07: Evict any decoded texture whose source bytes no longer match
+        // the effective `styleFor(id)` (e.g. cold-start global style overriding
+        // an earlier embedded style with the same ID).
+        for (final id in _decodedImages.keys.toList()) {
+          final effective = styleFor(id);
+          final cachedBytes = _decodedImageSourceBytes[id];
+          final matches = effective != null &&
+              cachedBytes != null &&
+              (identical(cachedBytes, effective.bytes) ||
+                  listEquals(cachedBytes, effective.bytes));
+          if (!matches) {
+            _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
+            _pendingDecodes.remove(id);
+            _decodedImageSourceBytes.remove(id);
+            _disposeBubbleImageDeferred(_decodedImages.remove(id));
+          }
+        }
         _loaded = true;
         revision.value++;
       } finally {
@@ -889,26 +1006,73 @@ class CustomBubbleLibrary {
   Future<void> Function(List<CustomBubbleStyle> styles)? debugSaveOverride;
 
   Future<void>? _activeMutation;
-  Future<T> _runSerialized<T>(Future<T> Function() action) async {
-    while (_activeMutation != null) {
-      try {
-        await _activeMutation;
-      } catch (_) {}
+  final List<({Future<void> done, Object? Function() error})> _activeJobs = [];
+  bool _rejectNewWritesForClose = false;
+
+  void setRejectNewWritesForClose(bool reject) {
+    _rejectNewWritesForClose = reject;
+  }
+
+  bool get hasPendingMutations =>
+      _activeJobs.isNotEmpty || _activeMutation != null;
+
+  Future<T> _runSerialized<T>(
+    Future<T> Function() action, {
+    bool allowDuringClose = false,
+  }) async {
+    if (!allowDuringClose && _rejectNewWritesForClose) {
+      throw StateError('窗口正在保存并关闭，已拒绝新的自定义气泡库写入');
     }
     final completer = Completer<void>();
-    _activeMutation = completer.future;
+    Object? caughtError;
+    final job = (done: completer.future, error: () => caughtError);
+    _activeJobs.add(job);
     try {
+      while (_activeMutation != null) {
+        try {
+          await _activeMutation;
+        } catch (_) {}
+      }
+      _activeMutation = completer.future;
       return await action();
+    } catch (error) {
+      caughtError = error;
+      rethrow;
     } finally {
       if (identical(_activeMutation, completer.future)) {
         _activeMutation = null;
       }
       if (!completer.isCompleted) completer.complete();
+      _activeJobs.remove(job);
     }
   }
 
   Future<void> _persistStyles(List<CustomBubbleStyle> styles) =>
       (debugSaveOverride ?? implementation.saveCustomBubbleLibrary)(styles);
+
+  /// Waits for any in-flight bubble library mutation transaction to settle (H09/R3-M10).
+  Future<void> waitForPendingMutations({bool propagateError = false}) async {
+    Object? firstError;
+    while (_activeJobs.isNotEmpty || _activeMutation != null) {
+      final snapshot = List.of(_activeJobs);
+      if (snapshot.isNotEmpty) {
+        await Future.wait([for (final j in snapshot) j.done]);
+        for (final j in snapshot) {
+          final err = j.error();
+          if (err != null && firstError == null) {
+            firstError = err;
+          }
+        }
+      } else if (_activeMutation != null) {
+        try {
+          await _activeMutation;
+        } catch (_) {}
+      }
+    }
+    if (propagateError && firstError != null) {
+      throw StateError('自定义气泡库保存事务失败：$firstError');
+    }
+  }
 
   Future<CustomBubbleStyle> upsert(
     CustomBubbleStyle style, {
@@ -917,15 +1081,14 @@ class CustomBubbleLibrary {
   }) =>
       _runSerialized(() async {
         await ensureLoaded();
-        var normalized = style;
         final decoded = await decodeOriginalImage(style.bytes);
         try {
-          if (style.imageWidth <= 0 || style.imageHeight <= 0) {
-            normalized = style.copyWith(
-              imageWidth: decoded.width,
-              imageHeight: decoded.height,
-            );
-          }
+          // F25: Always normalize insets/slices via copyWith even when dimensions are set.
+          final normalized = style.copyWith(
+            imageWidth: style.imageWidth > 0 ? style.imageWidth : decoded.width,
+            imageHeight:
+                style.imageHeight > 0 ? style.imageHeight : decoded.height,
+          );
           final nextStyles = List<CustomBubbleStyle>.of(_styles);
           final idx = nextStyles.indexWhere((s) => s.id == normalized.id);
           if (idx >= 0) {
@@ -940,6 +1103,7 @@ class CustomBubbleLibrary {
           _pendingDecodes.remove(normalized.id);
           final oldImg = _decodedImages[normalized.id];
           _decodedImages[normalized.id] = decoded;
+          _decodedImageSourceBytes[normalized.id] = normalized.bytes;
           _styles
             ..clear()
             ..addAll(nextStyles);
@@ -970,15 +1134,14 @@ class CustomBubbleLibrary {
         final decodedById = <String, ui.Image>{};
         try {
           for (final style in uniqueList) {
-            var normalized = style;
             final decoded = await decodeOriginalImage(style.bytes);
             decodedById[style.id] = decoded;
-            if (style.imageWidth <= 0 || style.imageHeight <= 0) {
-              normalized = style.copyWith(
-                imageWidth: decoded.width,
-                imageHeight: decoded.height,
-              );
-            }
+            final normalized = style.copyWith(
+              imageWidth:
+                  style.imageWidth > 0 ? style.imageWidth : decoded.width,
+              imageHeight:
+                  style.imageHeight > 0 ? style.imageHeight : decoded.height,
+            );
             saved.add(normalized);
           }
           final nextStyles = List<CustomBubbleStyle>.of(_styles);
@@ -993,6 +1156,7 @@ class CustomBubbleLibrary {
           if (persist) {
             await _persistStyles(nextStyles);
           }
+          final bytesById = {for (final s in saved) s.id: s.bytes};
           final toDispose = <ui.Image>[];
           for (final entry in decodedById.entries) {
             _decodeEpoch[entry.key] = (_decodeEpoch[entry.key] ?? 0) + 1;
@@ -1000,6 +1164,10 @@ class CustomBubbleLibrary {
             final oldImg = _decodedImages[entry.key];
             if (oldImg != null) toDispose.add(oldImg);
             _decodedImages[entry.key] = entry.value;
+            final srcBytes = bytesById[entry.key];
+            if (srcBytes != null) {
+              _decodedImageSourceBytes[entry.key] = srcBytes;
+            }
           }
           _styles
             ..clear()
@@ -1026,18 +1194,65 @@ class CustomBubbleLibrary {
         await ensureLoaded();
         final nextStyles =
             _styles.where((s) => s.id != id).toList(growable: false);
-        if (persist) {
-          await _persistStyles(nextStyles);
+        ui.Image? embeddedDecoded;
+        final embeddedFallback = _embedded[id];
+        if (embeddedFallback != null) {
+          try {
+            embeddedDecoded = await decodeOriginalImage(embeddedFallback.bytes);
+          } catch (_) {
+            embeddedDecoded = null;
+          }
         }
-        _styles
-          ..clear()
-          ..addAll(nextStyles);
-        _byId.remove(id);
-        _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
-        _pendingDecodes.remove(id);
-        final removedImg = _decodedImages.remove(id);
-        revision.value++;
-        _disposeBubbleImageDeferred(removedImg);
+        try {
+          if (persist) {
+            await _persistStyles(nextStyles);
+          }
+          // M08 & R3-M06: Re-check whether `_embedded[id]` changed during disk
+          // persist or re-decode before synchronously publishing.
+          var expectedEmbedded = embeddedFallback;
+          if (!identical(_embedded[id], expectedEmbedded)) {
+            embeddedDecoded?.dispose();
+            embeddedDecoded = null;
+            expectedEmbedded = _embedded[id];
+            if (expectedEmbedded != null) {
+              try {
+                embeddedDecoded =
+                    await decodeOriginalImage(expectedEmbedded.bytes);
+              } catch (_) {}
+            }
+          }
+          _styles
+            ..clear()
+            ..addAll(nextStyles);
+          _byId.remove(id);
+          _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
+          _pendingDecodes.remove(id);
+          final removedImg = _decodedImages.remove(id);
+          _decodedImageSourceBytes.remove(id);
+          var needsLiveDecode = false;
+          final liveEmb = _embedded[id];
+          if (liveEmb != null) {
+            if (embeddedDecoded != null &&
+                expectedEmbedded != null &&
+                listEquals(liveEmb.bytes, expectedEmbedded.bytes)) {
+              _decodedImages[id] = embeddedDecoded;
+              _decodedImageSourceBytes[id] = liveEmb.bytes;
+            } else {
+              embeddedDecoded?.dispose();
+              needsLiveDecode = true;
+            }
+          } else {
+            embeddedDecoded?.dispose();
+          }
+          revision.value++;
+          _disposeBubbleImageDeferred(removedImg);
+          if (needsLiveDecode) {
+            unawaited(ensureDecodedById(id));
+          }
+        } catch (_) {
+          embeddedDecoded?.dispose();
+          rethrow;
+        }
       });
 
   /// Atomically replaces the persisted custom bubble library with [snapshot]
@@ -1050,7 +1265,7 @@ class CustomBubbleLibrary {
         await ensureLoaded();
         final deduped = <String, CustomBubbleStyle>{};
         for (final s in snapshot) {
-          deduped[s.id] = s;
+          deduped[s.id] = s.copyWith();
         }
         final nextList = deduped.values.toList(growable: false);
         final decodedNext = <String, ui.Image>{};
@@ -1064,27 +1279,73 @@ class CustomBubbleLibrary {
               // keeping the commit atomic.
             }
           }
-          if (persist) {
-            await _persistStyles(nextList);
-          }
           final nextIds = {for (final s in nextList) s.id};
+          // R21: For any ID that used to exist globally (or had cached image)
+          // and is falling back to an embedded project style, pre-decode the
+          // embedded image so imageFor(id) never serves stale deleted global pixels.
+          final embeddedFallbackImages = <String, ui.Image>{};
+          final embeddedFallbackBytes = <String, Uint8List>{};
+          try {
+            for (final id in _embedded.keys) {
+              if (!nextIds.contains(id)) {
+                final embedded = _embedded[id]!;
+                try {
+                  embeddedFallbackImages[id] =
+                      await decodeOriginalImage(embedded.bytes);
+                  embeddedFallbackBytes[id] = embedded.bytes;
+                } catch (_) {}
+              }
+            }
+          } catch (_) {
+            for (final img in embeddedFallbackImages.values) {
+              img.dispose();
+            }
+            rethrow;
+          }
+          if (persist) {
+            try {
+              await _persistStyles(nextList);
+            } catch (_) {
+              for (final img in embeddedFallbackImages.values) {
+                img.dispose();
+              }
+              rethrow;
+            }
+          }
           final toDispose = <ui.Image>[];
+          final staleEmbeddedToDecode = <String>[];
           for (final id in _decodedImages.keys.toList()) {
-            if (!nextIds.contains(id) && !_embedded.containsKey(id)) {
+            if (!nextIds.contains(id)) {
               _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
               _pendingDecodes.remove(id);
               final img = _decodedImages.remove(id);
+              _decodedImageSourceBytes.remove(id);
               if (img != null) toDispose.add(img);
+            }
+          }
+          for (final entry in embeddedFallbackImages.entries) {
+            final liveEmb = _embedded[entry.key];
+            final expectedBytes = embeddedFallbackBytes[entry.key];
+            if (liveEmb != null &&
+                expectedBytes != null &&
+                listEquals(liveEmb.bytes, expectedBytes)) {
+              _decodedImages[entry.key] = entry.value;
+              _decodedImageSourceBytes[entry.key] = expectedBytes;
+            } else {
+              toDispose.add(entry.value);
+              if (liveEmb != null) staleEmbeddedToDecode.add(entry.key);
             }
           }
           for (final style in nextList) {
             _decodeEpoch[style.id] = (_decodeEpoch[style.id] ?? 0) + 1;
             _pendingDecodes.remove(style.id);
             final old = _decodedImages.remove(style.id);
+            _decodedImageSourceBytes.remove(style.id);
             if (old != null) toDispose.add(old);
             final nextImg = decodedNext[style.id];
             if (nextImg != null) {
               _decodedImages[style.id] = nextImg;
+              _decodedImageSourceBytes[style.id] = style.bytes;
             }
           }
           _styles
@@ -1097,6 +1358,9 @@ class CustomBubbleLibrary {
           for (final img in toDispose) {
             _disposeBubbleImageDeferred(img);
           }
+          for (final id in staleEmbeddedToDecode) {
+            unawaited(ensureDecodedById(id));
+          }
         } catch (_) {
           for (final img in decodedNext.values) {
             img.dispose();
@@ -1105,42 +1369,716 @@ class CustomBubbleLibrary {
         }
       });
 
-  /// Atomically imports a combined custom bubble + bundled tail share bundle.
-  /// Rolls back the bundled tail update if bubble persistence fails.
-  Future<List<CustomBubbleStyle>> importShareBundleAtomic(
-    CustomBubbleImportResult bundle,
-  ) async {
+  /// Unlocked two-phase bubble stage — MUST ONLY be called from inside [_runSerialized].
+  /// Persists disk WITHOUT mutating `_styles`/`_byId`/`_decodedImages`/`revision` yet (F04).
+  Future<({
+    List<CustomBubbleStyle> saved,
+    Map<String, CustomBubbleStyle?> previousById,
+    List<CustomBubbleStyle> nextStyles,
+    Map<String, ui.Image> decodedById,
+    bool persist,
+  })> _stageUpsertAllUnlocked(
+    Iterable<CustomBubbleStyle> items, {
+    bool persist = true,
+  }) async {
     await ensureLoaded();
-    await CustomTailLibrary.instance.ensureLoaded();
-    final prevTails = List<CustomTailStyle>.of(CustomTailLibrary.instance.styles);
-    var tailsCommitted = false;
+    final dedupedById = <String, CustomBubbleStyle>{};
+    for (final style in items) {
+      dedupedById[style.id] = style;
+    }
+    final incoming = dedupedById.values.toList(growable: false);
+    final previousById = <String, CustomBubbleStyle?>{
+      for (final style in incoming) style.id: _byId[style.id],
+    };
+    final decodedById = <String, ui.Image>{};
+    final saved = <CustomBubbleStyle>[];
     try {
-      if (bundle.bundledTails.isNotEmpty) {
-        await CustomTailLibrary.instance.upsertAll(bundle.bundledTails);
-        tailsCommitted = true;
+      for (final style in incoming) {
+        final decoded = await decodeOriginalImage(style.bytes);
+        decodedById[style.id] = decoded;
+        // F25: copyWith applies unified normalizeBubbleInsetPair (0.84) & slice clamp.
+        saved.add(
+          style.copyWith(
+            imageWidth: decoded.width,
+            imageHeight: decoded.height,
+          ),
+        );
       }
-      return await upsertAll(bundle.styles);
+      final nextStyles = List<CustomBubbleStyle>.of(_styles);
+      for (final s in saved) {
+        final existingIdx = nextStyles.indexWhere((e) => e.id == s.id);
+        if (existingIdx >= 0) {
+          nextStyles[existingIdx] = s;
+        } else {
+          nextStyles.add(s);
+        }
+      }
+      if (persist) {
+        await _persistStyles(nextStyles);
+      }
+      return (
+        saved: saved,
+        previousById: previousById,
+        nextStyles: nextStyles,
+        decodedById: decodedById,
+        persist: persist,
+      );
     } catch (_) {
-      if (tailsCommitted) {
-        try {
-          await CustomTailLibrary.instance.replaceAll(prevTails);
-        } catch (_) {}
+      for (final img in decodedById.values) {
+        img.dispose();
       }
       rethrow;
     }
   }
 
+  void _publishStagedUpsertUnlocked({
+    required List<CustomBubbleStyle> nextStyles,
+    required Map<String, ui.Image> decodedById,
+  }) {
+    final bytesById = {for (final s in nextStyles) s.id: s.bytes};
+    final toDispose = <ui.Image>[];
+    for (final entry in decodedById.entries) {
+      _decodeEpoch[entry.key] = (_decodeEpoch[entry.key] ?? 0) + 1;
+      _pendingDecodes.remove(entry.key);
+      final oldImg = _decodedImages[entry.key];
+      if (oldImg != null) toDispose.add(oldImg);
+      _decodedImages[entry.key] = entry.value;
+      final srcBytes = bytesById[entry.key];
+      if (srcBytes != null) {
+        _decodedImageSourceBytes[entry.key] = srcBytes;
+      }
+    }
+    _styles
+      ..clear()
+      ..addAll(nextStyles);
+    _byId
+      ..clear()
+      ..addEntries(nextStyles.map((s) => MapEntry(s.id, s)));
+    _loaded = true;
+    revision.value++;
+    for (final img in toDispose) {
+      _disposeBubbleImageDeferred(img);
+    }
+  }
+
+  /// Unlocked two-phase stage for scoped per-ID delta (`null` = delete) against
+  /// LIVE `_styles`/`_byId` INSIDE [_runSerialized] (F03/F04/F24).
+  Future<({
+    Map<String, CustomBubbleStyle?> targetById,
+    List<CustomBubbleStyle> nextStyles,
+    Map<String, ui.Image> decodedById,
+    Map<String, Uint8List> decodedSourceBytesById,
+    bool persist,
+  })> _stageDeltaUnlocked(
+    Map<String, CustomBubbleStyle?> targetById, {
+    bool persist = true,
+  }) async {
+    await ensureLoaded();
+    final nextStyles = List<CustomBubbleStyle>.of(_styles);
+    final previousEmbeddedById = <String, CustomBubbleStyle?>{
+      for (final id in targetById.keys) id: _embedded[id],
+    };
+    final decodedById = <String, ui.Image>{};
+    final decodedSourceBytesById = <String, Uint8List>{};
+    try {
+      for (final entry in targetById.entries) {
+        final id = entry.key;
+        final rawStyle = entry.value;
+        if (rawStyle == null) {
+          nextStyles.removeWhere((s) => s.id == id);
+          final embedded = previousEmbeddedById[id];
+          if (embedded != null) {
+            try {
+              decodedById[id] = await decodeOriginalImage(embedded.bytes);
+              decodedSourceBytesById[id] = embedded.bytes;
+            } catch (_) {}
+          }
+        } else {
+          final normalized = rawStyle.copyWith();
+          final existingIdx = nextStyles.indexWhere((s) => s.id == id);
+          if (existingIdx >= 0) {
+            nextStyles[existingIdx] = normalized;
+          } else {
+            nextStyles.add(normalized);
+          }
+          try {
+            decodedById[id] = await decodeOriginalImage(normalized.bytes);
+            decodedSourceBytesById[id] = normalized.bytes;
+          } catch (_) {}
+        }
+      }
+      if (persist) {
+        await _persistStyles(nextStyles);
+      }
+      // M08: Re-check if `_embedded[id]` changed while persisting disk.
+      for (final entry in targetById.entries) {
+        if (entry.value == null &&
+            !identical(_embedded[entry.key], previousEmbeddedById[entry.key])) {
+          decodedById.remove(entry.key)?.dispose();
+          decodedSourceBytesById.remove(entry.key);
+          final latestEmbedded = _embedded[entry.key];
+          if (latestEmbedded != null) {
+            try {
+              decodedById[entry.key] =
+                  await decodeOriginalImage(latestEmbedded.bytes);
+              decodedSourceBytesById[entry.key] = latestEmbedded.bytes;
+            } catch (_) {}
+          }
+        }
+      }
+      return (
+        targetById: Map<String, CustomBubbleStyle?>.of(targetById),
+        nextStyles: nextStyles,
+        decodedById: decodedById,
+        decodedSourceBytesById: decodedSourceBytesById,
+        persist: persist,
+      );
+    } catch (_) {
+      for (final img in decodedById.values) {
+        img.dispose();
+      }
+      rethrow;
+    }
+  }
+
+  void _publishStagedDeltaUnlocked({
+    required Map<String, CustomBubbleStyle?> targetById,
+    required List<CustomBubbleStyle> nextStyles,
+    required Map<String, ui.Image> decodedById,
+    required Map<String, Uint8List> decodedSourceBytesById,
+  }) {
+    if (targetById.isEmpty) return;
+    final toDispose = <ui.Image>[];
+    final staleEmbeddedToDecode = <String>[];
+    for (final entry in targetById.entries) {
+      final id = entry.key;
+      _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
+      _pendingDecodes.remove(id);
+      final oldImg = _decodedImages.remove(id);
+      _decodedImageSourceBytes.remove(id);
+      if (oldImg != null) toDispose.add(oldImg);
+      final nextImg = decodedById[id];
+      final stagedBytes = decodedSourceBytesById[id];
+      if (entry.value == null) {
+        // R3-M06: Synchronously verify `_embedded[id]` still matches staged bytes.
+        final liveEmb = _embedded[id];
+        if (liveEmb != null) {
+          if (nextImg != null &&
+              stagedBytes != null &&
+              listEquals(liveEmb.bytes, stagedBytes)) {
+            _decodedImages[id] = nextImg;
+            _decodedImageSourceBytes[id] = stagedBytes;
+          } else {
+            if (nextImg != null) toDispose.add(nextImg);
+            staleEmbeddedToDecode.add(id);
+          }
+        } else if (nextImg != null) {
+          toDispose.add(nextImg);
+        }
+      } else if (nextImg != null && stagedBytes != null) {
+        _decodedImages[id] = nextImg;
+        _decodedImageSourceBytes[id] = stagedBytes;
+      } else if (nextImg != null) {
+        toDispose.add(nextImg);
+      }
+    }
+    _styles
+      ..clear()
+      ..addAll(nextStyles);
+    _byId
+      ..clear()
+      ..addEntries(nextStyles.map((s) => MapEntry(s.id, s)));
+    _loaded = true;
+    revision.value++;
+    for (final img in toDispose) {
+      _disposeBubbleImageDeferred(img);
+    }
+    for (final id in staleEmbeddedToDecode) {
+      unawaited(ensureDecodedById(id));
+    }
+  }
+
+  /// Atomically runs a scoped delta across Bubble and/or Tail libraries under
+  /// the fixed two-library lock order (Tail -> Bubble) with optional in-lock
+  /// conflict validation (`validateInLock`) and two-phase disk persistence +
+  /// rollback (F03, F18, F24).
+  ///
+  /// Returning `null` from [prepareInLock] aborts cleanly with zero writes.
+  Future<T> runCombinedDeltaTransaction<T>({
+    required T Function(
+      Map<String, CustomBubbleStyle> liveBubbles,
+      Map<String, CustomTailStyle> liveTails,
+    )? validateInLock,
+    required ({
+      Map<String, CustomBubbleStyle?> bubbleDelta,
+      Map<String, CustomTailStyle?> tailDelta,
+    })? Function(
+      Map<String, CustomBubbleStyle> liveBubbles,
+      Map<String, CustomTailStyle> liveTails,
+    ) prepareInLock,
+    required T Function() onCommitted,
+    bool persist = true,
+  }) {
+    if (_rejectNewWritesForClose) {
+      return Future.error(
+        StateError('窗口正在保存并关闭，已拒绝新的自定义气泡库写入'),
+      );
+    }
+    return CustomTailLibrary.instance.runWithLock(() async {
+      return _runSerialized(() async {
+        await ensureLoaded();
+        final liveBubbles = Map<String, CustomBubbleStyle>.unmodifiable(_byId);
+        final liveTails = CustomTailLibrary.instance.snapshotByIdUnlocked();
+        if (validateInLock != null) {
+          final early = validateInLock(liveBubbles, liveTails);
+          if (early != null) return early;
+        }
+        final plan = prepareInLock(liveBubbles, liveTails);
+        if (plan == null) return onCommitted();
+        final hasTailDelta = plan.tailDelta.isNotEmpty;
+        final hasBubbleDelta = plan.bubbleDelta.isNotEmpty;
+        StagedCustomTailCommit? stagedTail;
+        try {
+          if (hasTailDelta) {
+            stagedTail = await CustomTailLibrary.instance.stageDeltaUnlocked(
+              plan.tailDelta,
+              persist: persist,
+            );
+          }
+          ({
+            Map<String, CustomBubbleStyle?> targetById,
+            List<CustomBubbleStyle> nextStyles,
+            Map<String, ui.Image> decodedById,
+            Map<String, Uint8List> decodedSourceBytesById,
+            bool persist,
+          })? stagedBubble;
+          if (hasBubbleDelta) {
+            stagedBubble = await _stageDeltaUnlocked(
+              plan.bubbleDelta,
+              persist: persist,
+            );
+          }
+          // Both disk writes succeeded — publish both memory maps synchronously.
+          if (stagedTail != null) {
+            CustomTailLibrary.instance.publishStagedCommitUnlocked(stagedTail);
+          }
+          if (stagedBubble != null) {
+            _publishStagedDeltaUnlocked(
+              targetById: stagedBubble.targetById,
+              nextStyles: stagedBubble.nextStyles,
+              decodedById: stagedBubble.decodedById,
+              decodedSourceBytesById: stagedBubble.decodedSourceBytesById,
+            );
+          }
+          return onCommitted();
+        } catch (commitError) {
+          if (stagedTail != null) {
+            try {
+              await CustomTailLibrary.instance
+                  .rollbackStagedCommitUnlocked(stagedTail);
+            } catch (rollbackError) {
+              throw StateError(
+                '同步更新自定义气泡/尾巴失败（$commitError），且回滚配套尾巴失败（$rollbackError）',
+              );
+            }
+          }
+          rethrow;
+        }
+      }, allowDuringClose: true);
+    });
+  }
+
+  /// Atomically commits a bubble style together with an optional inline tail
+  /// under a fixed two-library lock order (Tail -> Bubble) using two-phase
+  /// staged persistence so neither library is visible in memory before BOTH
+  /// disk writes succeed (R02, R03, F04, F14).
+  Future<({
+    CustomBubbleStyle savedBubble,
+    CustomBubbleStyle? previousBubble,
+    CustomTailStyle? savedTail,
+    CustomTailStyle? previousTail,
+  })> upsertWithOptionalTailAtomic({
+    required CustomBubbleStyle style,
+    CustomTailStyle? inlineTail,
+    bool persist = true,
+  }) async {
+    if (inlineTail == null) {
+      return _runSerialized(() async {
+        final staged = await _stageUpsertAllUnlocked([style], persist: persist);
+        _publishStagedUpsertUnlocked(
+          nextStyles: staged.nextStyles,
+          decodedById: staged.decodedById,
+        );
+        return (
+          savedBubble: staged.saved.first,
+          previousBubble: staged.previousById[style.id],
+          savedTail: null,
+          previousTail: null,
+        );
+      });
+    }
+    if (_rejectNewWritesForClose) {
+      return Future.error(
+        StateError('窗口正在保存并关闭，已拒绝新的自定义气泡库写入'),
+      );
+    }
+    return CustomTailLibrary.instance.runWithLock(() async {
+      return _runSerialized(() async {
+        await ensureLoaded();
+        // R3-H08: Protect existing image tails from accidental overwrite by an
+        // inline vector tail definition inside the exclusive Tail -> Bubble lock.
+        final existingTail = CustomTailLibrary.instance.styleFor(inlineTail.id);
+        if (existingTail != null &&
+            existingTail.kind == CustomTailKind.image &&
+            inlineTail.kind == CustomTailKind.vector) {
+          throw StateError(
+            '自定义尾巴「${existingTail.name}」（ID: ${inlineTail.id}）为图片尾巴，禁止通过内联矢量 customTail 覆盖；请改用 defaultCustomTailStyleId 绑定或使用 update_custom_tail',
+          );
+        }
+        // Pre-validate bubble bytes before persisting the tail so a bad bubble
+        // image fails cleanly without ever writing the tail library.
+        final probe = await decodeOriginalImage(style.bytes);
+        probe.dispose();
+        final stagedTail = await CustomTailLibrary.instance
+            .stageUpsertAllUnlocked([inlineTail], persist: persist);
+        try {
+          final stagedBubble =
+              await _stageUpsertAllUnlocked([style], persist: persist);
+          // F04: Publish both libraries synchronously ONLY after both disk
+          // writes succeeded.
+          CustomTailLibrary.instance.publishStagedCommitUnlocked(stagedTail);
+          _publishStagedUpsertUnlocked(
+            nextStyles: stagedBubble.nextStyles,
+            decodedById: stagedBubble.decodedById,
+          );
+          return (
+            savedBubble: stagedBubble.saved.first,
+            previousBubble: stagedBubble.previousById[style.id],
+            savedTail: stagedTail.saved.first,
+            previousTail: stagedTail.previousById[inlineTail.id],
+          );
+        } catch (bubbleError) {
+          try {
+            await CustomTailLibrary.instance
+                .rollbackStagedCommitUnlocked(stagedTail);
+          } catch (rollbackError) {
+            throw StateError(
+              '保存自定义气泡失败（$bubbleError），且回滚配套尾巴失败（$rollbackError）',
+            );
+          }
+          rethrow;
+        }
+      }, allowDuringClose: true);
+    });
+  }
+
+  /// H02: Reads live `existing` and commits an updated bubble (with optional
+  /// inline tail) atomically INSIDE the fixed Tail -> Bubble lock order so
+  /// concurrent manual edits to unrelated fields are never overwritten.
+  Future<({
+    CustomBubbleStyle savedBubble,
+    CustomBubbleStyle? previousBubble,
+    CustomTailStyle? savedTail,
+    CustomTailStyle? previousTail,
+  })> updateByIdWithOptionalTailAtomic({
+    required String styleId,
+    required Future<({CustomBubbleStyle style, CustomTailStyle? inlineTail})>
+        Function(CustomBubbleStyle liveExisting) transform,
+    bool persist = true,
+  }) {
+    if (_rejectNewWritesForClose) {
+      return Future.error(
+        StateError('窗口正在保存并关闭，已拒绝新的自定义气泡库写入'),
+      );
+    }
+    return CustomTailLibrary.instance.runWithLock(() async {
+      return _runSerialized(() async {
+        await ensureLoaded();
+        final live = _byId[styleId] ?? _embedded[styleId];
+        if (live == null) {
+          throw StateError('未找到自定义气泡：$styleId');
+        }
+        final built = await transform(live);
+        final style = built.style;
+        final inlineTail = built.inlineTail;
+        if (inlineTail == null) {
+          final staged = await _stageUpsertAllUnlocked([style], persist: persist);
+          _publishStagedUpsertUnlocked(
+            nextStyles: staged.nextStyles,
+            decodedById: staged.decodedById,
+          );
+          return (
+            savedBubble: staged.saved.first,
+            previousBubble: staged.previousById[style.id],
+            savedTail: null,
+            previousTail: null,
+          );
+        }
+        // R3-H08: Protect existing image tails inside the exclusive lock.
+        final existingTail = CustomTailLibrary.instance.styleFor(inlineTail.id);
+        if (existingTail != null &&
+            existingTail.kind == CustomTailKind.image &&
+            inlineTail.kind == CustomTailKind.vector) {
+          throw StateError(
+            '自定义尾巴「${existingTail.name}」（ID: ${inlineTail.id}）为图片尾巴，禁止通过内联矢量 customTail 覆盖；请改用 defaultCustomTailStyleId 绑定或使用 update_custom_tail',
+          );
+        }
+        final probe = await decodeOriginalImage(style.bytes);
+        probe.dispose();
+        final stagedTail = await CustomTailLibrary.instance
+            .stageUpsertAllUnlocked([inlineTail], persist: persist);
+        try {
+          final stagedBubble =
+              await _stageUpsertAllUnlocked([style], persist: persist);
+          CustomTailLibrary.instance.publishStagedCommitUnlocked(stagedTail);
+          _publishStagedUpsertUnlocked(
+            nextStyles: stagedBubble.nextStyles,
+            decodedById: stagedBubble.decodedById,
+          );
+          return (
+            savedBubble: stagedBubble.saved.first,
+            previousBubble: stagedBubble.previousById[style.id],
+            savedTail: stagedTail.saved.first,
+            previousTail: stagedTail.previousById[inlineTail.id],
+          );
+        } catch (bubbleError) {
+          try {
+            await CustomTailLibrary.instance
+                .rollbackStagedCommitUnlocked(stagedTail);
+          } catch (rollbackError) {
+            throw StateError(
+              '更新自定义气泡失败（$bubbleError），且回滚配套尾巴失败（$rollbackError）',
+            );
+          }
+          rethrow;
+        }
+      }, allowDuringClose: true);
+    });
+  }
+
+  /// Serialized remove returning the removed style (if any) for scoped AI checkpoints (R02).
+  Future<CustomBubbleStyle?> removeWithDelta(
+    String id, {
+    bool persist = true,
+  }) =>
+      _runSerialized(() async {
+        await ensureLoaded();
+        final existing = _byId[id];
+        if (existing == null) return null;
+        final nextStyles =
+            _styles.where((s) => s.id != id).toList(growable: false);
+        ui.Image? embeddedDecoded;
+        final embeddedFallback = _embedded[id];
+        if (embeddedFallback != null) {
+          try {
+            embeddedDecoded = await decodeOriginalImage(embeddedFallback.bytes);
+          } catch (_) {
+            embeddedDecoded = null;
+          }
+        }
+        try {
+          if (persist) {
+            await _persistStyles(nextStyles);
+          }
+          // M08 & R3-M06: Re-check whether `_embedded[id]` changed during disk
+          // persist or re-decode before synchronously publishing.
+          var expectedEmbedded = embeddedFallback;
+          if (!identical(_embedded[id], expectedEmbedded)) {
+            embeddedDecoded?.dispose();
+            embeddedDecoded = null;
+            expectedEmbedded = _embedded[id];
+            if (expectedEmbedded != null) {
+              try {
+                embeddedDecoded =
+                    await decodeOriginalImage(expectedEmbedded.bytes);
+              } catch (_) {}
+            }
+          }
+          _styles
+            ..clear()
+            ..addAll(nextStyles);
+          _byId.remove(id);
+          _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
+          _pendingDecodes.remove(id);
+          final removedImg = _decodedImages.remove(id);
+          _decodedImageSourceBytes.remove(id);
+          var needsLiveDecode = false;
+          final liveEmb = _embedded[id];
+          if (liveEmb != null) {
+            if (embeddedDecoded != null &&
+                expectedEmbedded != null &&
+                listEquals(liveEmb.bytes, expectedEmbedded.bytes)) {
+              _decodedImages[id] = embeddedDecoded;
+              _decodedImageSourceBytes[id] = liveEmb.bytes;
+            } else {
+              embeddedDecoded?.dispose();
+              needsLiveDecode = true;
+            }
+          } else {
+            embeddedDecoded?.dispose();
+          }
+          revision.value++;
+          _disposeBubbleImageDeferred(removedImg);
+          if (needsLiveDecode) {
+            unawaited(ensureDecodedById(id));
+          }
+          return existing;
+        } catch (_) {
+          embeddedDecoded?.dispose();
+          rethrow;
+        }
+      });
+
+  /// Atomically imports a combined custom bubble + bundled tail share bundle
+  /// under a fixed two-library lock order (Tail -> Bubble), returning per-ID
+  /// deltas for scoped AI checkpoints and propagating any rollback failure (R02/R03).
+  Future<({
+    List<CustomBubbleStyle> savedBubbles,
+    Map<String, CustomBubbleStyle?> previousBubblesById,
+    List<CustomTailStyle> savedTails,
+    Map<String, CustomTailStyle?> previousTailsById,
+  })> importShareBundleAtomicWithDelta(
+    CustomBubbleImportResult bundle,
+  ) {
+    if (_rejectNewWritesForClose) {
+      return Future.error(
+        StateError('窗口正在保存并关闭，已拒绝新的自定义气泡库写入'),
+      );
+    }
+    return CustomTailLibrary.instance.runWithLock(() async {
+      return _runSerialized(() async {
+        await ensureLoaded();
+        // Pre-validate every bubble image BEFORE writing tails so malformed
+        // bubble bytes abort with zero tail writes.
+        final prechecked = <ui.Image>[];
+        try {
+          for (final s in bundle.styles) {
+            prechecked.add(await decodeOriginalImage(s.bytes));
+          }
+        } finally {
+          for (final img in prechecked) {
+            img.dispose();
+          }
+        }
+        StagedCustomTailCommit? stagedTail;
+        try {
+          if (bundle.bundledTails.isNotEmpty) {
+            stagedTail = await CustomTailLibrary.instance
+                .stageUpsertAllUnlocked(bundle.bundledTails);
+          }
+          final stagedBubble = await _stageUpsertAllUnlocked(bundle.styles);
+          // F04: Both libraries persisted cleanly; publish memory & revisions
+          // synchronously with zero async gap.
+          if (stagedTail != null) {
+            CustomTailLibrary.instance.publishStagedCommitUnlocked(stagedTail);
+          }
+          _publishStagedUpsertUnlocked(
+            nextStyles: stagedBubble.nextStyles,
+            decodedById: stagedBubble.decodedById,
+          );
+          return (
+            savedBubbles: stagedBubble.saved,
+            previousBubblesById: stagedBubble.previousById,
+            savedTails: stagedTail?.saved ?? const <CustomTailStyle>[],
+            previousTailsById:
+                stagedTail?.previousById ?? const <String, CustomTailStyle?>{},
+          );
+        } catch (bubbleError) {
+          if (stagedTail != null) {
+            try {
+              await CustomTailLibrary.instance
+                  .rollbackStagedCommitUnlocked(stagedTail);
+            } catch (rollbackError) {
+              throw StateError(
+                '导入自定义气泡分享包失败（$bubbleError），且回滚配套尾巴失败（$rollbackError）',
+              );
+            }
+          }
+          rethrow;
+        }
+      }, allowDuringClose: true);
+    });
+  }
+
+  /// Atomically imports a combined custom bubble + bundled tail share bundle.
+  /// Holds both library locks (Tail -> Bubble) and rolls back ONLY bundled tail
+  /// IDs written by this import if bubble persistence fails.
+  Future<List<CustomBubbleStyle>> importShareBundleAtomic(
+    CustomBubbleImportResult bundle,
+  ) async {
+    final res = await importShareBundleAtomicWithDelta(bundle);
+    return res.savedBubbles;
+  }
+
   /// Registers custom bubble styles embedded inside an opened project file
   /// without polluting the user's permanent library.
+  /// F20 & M09: Deduplicates duplicate IDs (last wins) before parallel decode
+  /// so a live image handle is never disposed and re-installed.
   Future<void> registerEmbeddedStyles(
     Iterable<CustomBubbleStyle> styles,
   ) async {
-    final list = styles.toList(growable: false);
+    // R4-M07: Wait for global library load before registering embedded styles
+    // (matching CustomTailLibrary.registerEmbedded), preventing cold-start
+    // races where an embedded texture caches ahead of a same-ID global style.
+    await ensureLoaded();
+    final dedupedById = <String, CustomBubbleStyle>{};
+    for (final s in styles) {
+      dedupedById[s.id] = s;
+    }
+    final list = dedupedById.values.toList(growable: false);
+    if (list.isEmpty) return;
+    final toReplaceImage = <CustomBubbleStyle>[];
+    var changed = false;
     for (final style in list) {
       _embedded[style.id] = style;
+      if (_byId.containsKey(style.id)) continue;
+      changed = true;
+      // R3-M07: Compare against the ACTUAL bytes currently cached in
+      // `_decodedImages[id]`, not previous `_embedded` metadata, so overlapping
+      // async registrations never leave stale texture A cached.
+      final cachedBytes = _decodedImageSourceBytes[style.id];
+      final cacheMatches = _decodedImages.containsKey(style.id) &&
+          cachedBytes != null &&
+          listEquals(cachedBytes, style.bytes);
+      if (!cacheMatches) {
+        toReplaceImage.add(style);
+      }
     }
-    await ensureDecodedAll(list, notify: false);
-    revision.value++;
+    final decodedNext = <String, ui.Image?>{};
+    if (toReplaceImage.isNotEmpty) {
+      await Future.wait([
+        for (final s in toReplaceImage)
+          () async {
+            try {
+              decodedNext[s.id] = await decodeOriginalImage(s.bytes);
+            } catch (_) {
+              decodedNext[s.id] = null;
+            }
+          }(),
+      ]);
+    }
+    final toDispose = <ui.Image>[];
+    for (final style in toReplaceImage) {
+      final nextImg = decodedNext[style.id];
+      if (_byId.containsKey(style.id) ||
+          !identical(_embedded[style.id], style)) {
+        nextImg?.dispose();
+        continue;
+      }
+      _decodeEpoch[style.id] = (_decodeEpoch[style.id] ?? 0) + 1;
+      _pendingDecodes.remove(style.id);
+      final old = _decodedImages.remove(style.id);
+      _decodedImageSourceBytes.remove(style.id);
+      if (old != null) toDispose.add(old);
+      if (nextImg != null) {
+        _decodedImages[style.id] = nextImg;
+        _decodedImageSourceBytes[style.id] = style.bytes;
+      }
+    }
+    if (changed) revision.value++;
+    for (final img in toDispose) {
+      _disposeBubbleImageDeferred(img);
+    }
   }
 
   void clearEmbeddedStyles() {
@@ -1152,6 +2090,7 @@ class CustomBubbleLibrary {
         _decodeEpoch[id] = (_decodeEpoch[id] ?? 0) + 1;
         _pendingDecodes.remove(id);
         final img = _decodedImages.remove(id);
+        _decodedImageSourceBytes.remove(id);
         if (img != null) toDispose.add(img);
       }
     }
@@ -1170,7 +2109,9 @@ class CustomBubbleLibrary {
       img.dispose();
     }
     _decodedImages.clear();
+    _decodedImageSourceBytes.clear();
     _pendingDecodes.clear();
+    _rejectNewWritesForClose = false;
     _loaded = false;
     revision.value++;
   }

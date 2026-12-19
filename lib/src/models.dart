@@ -555,8 +555,9 @@ class ImagePage {
 }
 
 int _pageIdCounter = 0;
-String _newPageId() =>
+String newPageId() =>
     'page-${DateTime.now().microsecondsSinceEpoch}-${_pageIdCounter++}';
+String _newPageId() => newPageId();
 
 int _placedImageIdCounter = 0;
 String newPlacedImageId() =>

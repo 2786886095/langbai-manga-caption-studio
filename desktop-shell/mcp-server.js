@@ -138,7 +138,7 @@ function readCatalogSafe(userDataDir) {
 function offlineFallback(request) {
   const { id, method, params } = request;
   const cached = readJsonSafe(TOOLS_META_PATH);
-  const version = cached?.serverVersion || '1.4.2';
+  const version = cached?.serverVersion || '1.4.3';
 
   if (method === 'initialize') {
     const protocolVersion = typeof params?.protocolVersion === 'string' && params.protocolVersion
@@ -322,11 +322,24 @@ async function handleLine(line) {
     return;
   }
 
+  const correlateResponse = (response) => {
+    if (
+      response
+      && typeof response === 'object'
+      && !Array.isArray(response)
+      && request.id !== undefined
+      && (response.id === null || response.id === undefined)
+    ) {
+      return { ...response, id: request.id };
+    }
+    return response;
+  };
+
   const endpoint = resolveBridgeEndpoint();
   try {
     const response = await postJsonRpc(endpoint, request);
     if (response !== null && request.id !== undefined) {
-      writeResponse(response);
+      writeResponse(correlateResponse(response));
     }
   } catch (error) {
     const code = error?.code || '';
@@ -341,7 +354,7 @@ async function handleLine(line) {
         try {
           const retryResponse = await postJsonRpc(refreshedEndpoint, request);
           if (retryResponse !== null && request.id !== undefined) {
-            writeResponse(retryResponse);
+            writeResponse(correlateResponse(retryResponse));
           }
           return;
         } catch {
