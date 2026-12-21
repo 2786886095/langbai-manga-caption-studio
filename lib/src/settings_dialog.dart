@@ -8,6 +8,7 @@ import 'ai_bubble_policy.dart';
 import 'app_settings.dart';
 import 'app_localization.dart';
 import 'export_naming.dart';
+import 'font_library.dart';
 import 'models.dart';
 import 'text_context_menu.dart';
 import 'update_service.dart';
@@ -36,6 +37,15 @@ Future<AppSettingsDialogResult?> showAppSettingsDialog(
   var saving = false;
   String? saveError;
   final formKey = GlobalKey<FormState>();
+  // Lazily register LXGW WenKai (full Korean Hangul) so the `한국어` dropdown
+  // option renders crisply when LXGW WenKai is loaded on demand.
+  if (FontLibrary.instance.isLoaded || initial.languageCode == 'ko') {
+    unawaited(
+      FontLibrary.instance
+          .ensureExtendedCjkFallbackLoaded()
+          .catchError((Object _) {}),
+    );
+  }
   return showDialog<AppSettingsDialogResult>(
     context: context,
     builder: (context) => StatefulBuilder(
@@ -79,28 +89,42 @@ Future<AppSettingsDialogResult?> showAppSettingsDialog(
                       style: const TextStyle(fontWeight: FontWeight.w900),
                     ),
                     const SizedBox(height: 8),
-                    DropdownButtonFormField<String>(
-                      value: settings.languageCode,
-                      decoration: InputDecoration(
-                        labelText: tr('界面与指南语言'),
-                        prefixIcon: const Icon(Icons.language),
+                    ListenableBuilder(
+                      listenable: FontLibrary.instance,
+                      builder: (context, _) => DropdownButtonFormField<String>(
+                        initialValue: AppLocaleController.languages.any(
+                                (o) => o.code == settings.languageCode)
+                            ? settings.languageCode
+                            : AppLocaleController.languages.first.code,
+                        isExpanded: true,
+                        onTap: () {
+                          unawaited(
+                            FontLibrary.instance
+                                .ensureExtendedCjkFallbackLoaded()
+                                .catchError((Object _) {}),
+                          );
+                        },
+                        decoration: InputDecoration(
+                          labelText: tr('界面与指南语言'),
+                          prefixIcon: const Icon(Icons.language),
+                        ),
+                        items: [
+                          for (final option in AppLocaleController.languages)
+                            DropdownMenuItem(
+                              value: option.code,
+                              child: Text(option.nativeName),
+                            ),
+                        ],
+                        onChanged: saving
+                            ? null
+                            : (value) {
+                                if (value == null) return;
+                                setDialogState(() {
+                                  settings =
+                                      settings.copyWith(languageCode: value);
+                                });
+                              },
                       ),
-                      items: [
-                        for (final option in AppLocaleController.languages)
-                          DropdownMenuItem(
-                            value: option.code,
-                            child: Text(option.nativeName),
-                          ),
-                      ],
-                      onChanged: saving
-                          ? null
-                          : (value) {
-                              if (value == null) return;
-                              setDialogState(() {
-                                settings =
-                                    settings.copyWith(languageCode: value);
-                              });
-                            },
                     ),
                     const Divider(height: 28),
                     LText(

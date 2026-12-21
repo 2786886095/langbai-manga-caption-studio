@@ -223,6 +223,13 @@ List<BubblePlacement> preserveEditedPlacements(
         tailBaseAngle: layout?.tailBaseAngle ?? retained.tailBaseAngle,
         tailBend: layout?.tailBend,
         tailWidth: layout?.tailWidth,
+        hasExplicitTailLength: layout?.tailLength != null
+            ? true
+            : retained.hasExplicitTailLength,
+        hasExplicitTailBend:
+            layout?.tailBend != null ? true : retained.hasExplicitTailBend,
+        hasExplicitTailWidth:
+            layout?.tailWidth != null ? true : retained.hasExplicitTailWidth,
         fontFamily: layout?.fontFamily == null
             ? null
             : normalizeBubbleFontFamily(layout!.fontFamily),

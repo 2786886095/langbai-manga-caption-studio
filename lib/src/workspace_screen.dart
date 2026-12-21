@@ -309,7 +309,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   bool _inspectorVisible = true;
   String _projectName = '未命名工程';
   late String _activeProjectId;
-  double _zoom = 1;
+  Size _lastCanvasViewportSize = Size.zero;
   _DragMode? _dragMode;
   _DragMode? _hoverMode;
   bool _tailEditMode = false;
@@ -1773,6 +1773,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       tailBaseAngle: nextBaseAngle,
       tailBend: nextTailBend,
       tailWidth: nextTailWidth,
+      hasExplicitTailLength: resetTail
+          ? false
+          : (patch['tailLength'] is num ? true : next.hasExplicitTailLength),
+      hasExplicitTailBend: resetTail
+          ? false
+          : (patch['tailBend'] is num ? true : next.hasExplicitTailBend),
+      hasExplicitTailWidth: resetTail
+          ? false
+          : (patch['tailWidth'] is num ? true : next.hasExplicitTailWidth),
       fontFamily: resolvedFamily,
       fontAssetId: resolvedFamily != null ? resolvedAssetId : next.fontAssetId,
       fontDisplayName: resolvedFamily != null
@@ -2271,6 +2280,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             pageSnapshot,
             idx,
             frozenStyles: previewFrozenStyles,
+            strictFonts: args['allowFontFallback'] != true,
           );
           return {
             'projectId': _activeProjectId,
@@ -2282,6 +2292,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             'height': pageSnapshot.originalHeight,
             'sizeBytes': rendered.bytes.length,
             'pngBase64': base64Encode(rendered.bytes),
+            if (rendered.fontWarnings.isNotEmpty)
+              'fontWarnings': rendered.fontWarnings,
+            'hasFontWarnings': rendered.fontWarnings.isNotEmpty,
             'summary':
                 '已渲染第 ${idx + 1} 页预览图（${pageSnapshot.originalWidth}×${pageSnapshot.originalHeight}）',
           };
@@ -3409,6 +3422,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             fallbackTails: _sessionCustomTails,
           );
           final renderedFiles = <Map<String, Object?>>[];
+          final allFontWarnings = <String>[];
+          final strictFonts = args['allowFontFallback'] != true;
           if (indices.any((i) => snapshotPages![i].placements.isNotEmpty)) {
             await FontLibrary.instance.ensureFallbackFontsLoaded();
           }
@@ -3425,7 +3440,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               numbered: numbered,
               fileNameOverride: resolvedNamesByIndex[i],
               frozenStyles: exportFrozenStyles,
+              strictFonts: strictFonts,
             );
+            if (rendered.fontWarnings.isNotEmpty) {
+              allFontWarnings.addAll(
+                rendered.fontWarnings.map((w) => '第 ${i + 1} 页：$w'),
+              );
+            }
             if (!mounted || _projectSessionEpoch != exportEpoch) {
               throw StateError(
                 '导出期间工作区已关闭或切换工程，仅完成 ${renderedFiles.length}/${indices.length} 张，导出未完整成功',
@@ -3444,6 +3465,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 'fileName': rendered.fileName,
                 'sizeBytes': rendered.bytes.length,
                 'alreadyWritten': true,
+                if (rendered.fontWarnings.isNotEmpty)
+                  'fontWarnings': rendered.fontWarnings,
               });
             } else {
               renderedFiles.add({
@@ -3451,6 +3474,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 'pageId': snapPage.pageId,
                 'fileName': rendered.fileName,
                 'pngBase64': base64Encode(rendered.bytes),
+                if (rendered.fontWarnings.isNotEmpty)
+                  'fontWarnings': rendered.fontWarnings,
               });
             }
             await Future<void>.delayed(Duration.zero);
@@ -3461,6 +3486,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             'alreadyWritten': streamDirectToDisk,
             'exportedCount': renderedFiles.length,
             'renderedFiles': renderedFiles,
+            if (allFontWarnings.isNotEmpty) 'fontWarnings': allFontWarnings,
+            'hasFontWarnings': allFontWarnings.isNotEmpty,
             'summary': '已渲染导出 ${renderedFiles.length} 张高清 PNG 成图',
           };
         } finally {
@@ -3472,6 +3499,35 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       default:
         throw UnsupportedError('工作区暂不支持 MCP 工具：$tool');
     }
+  }
+
+  void _stepCanvasZoom(double delta) {
+    final cur = _canvasTransformController.value;
+    final s0 = cur.getMaxScaleOnAxis().clamp(0.6, 3.0);
+    final s1 = ((s0 + delta) * 10.0).round() / 10.0;
+    final clamped = s1.clamp(0.6, 3.0);
+    if ((clamped - s0).abs() < 1e-4) return;
+    if ((clamped - 1.0).abs() < 0.015) {
+      _canvasTransformController.value = Matrix4.identity();
+      return;
+    }
+    final vw = _lastCanvasViewportSize.width;
+    final vh = _lastCanvasViewportSize.height;
+    final cx = vw * 0.5;
+    final cy = vh * 0.5;
+    final tx0 = cur.storage[12];
+    final ty0 = cur.storage[13];
+    final sceneX = (cx - tx0) / s0;
+    final sceneY = (cy - ty0) / s0;
+    final tx1 = cx - sceneX * clamped;
+    final ty1 = cy - sceneY * clamped;
+    final next = Matrix4.identity();
+    next.storage[0] = clamped;
+    next.storage[5] = clamped;
+    next.storage[10] = 1.0;
+    next.storage[12] = tx1;
+    next.storage[13] = ty1;
+    _canvasTransformController.value = next;
   }
 
   void _reloadPolicyFromSettings(AiBubblePolicy policy) {
@@ -6084,8 +6140,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ),
     ];
     await FontLibrary.instance.ensureFallbackFontsLoaded();
+    var resolvedAny = false;
     for (final target in targets) {
       if (!mounted || _projectSessionEpoch != epoch) return;
+      final hadCached = FontLibrary.instance.resolveCached(
+            target.fontFamily,
+            assetId: target.fontAssetId,
+            text: target.text,
+          ) !=
+          null;
       final result = await FontLibrary.instance.resolve(
         target.fontFamily,
         assetId: target.fontAssetId,
@@ -6094,6 +6157,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       if (!mounted || _projectSessionEpoch != epoch) return;
       final asset = result.asset;
       if (asset == null || result.missingFont) continue;
+      if (!hadCached) resolvedAny = true;
       final page =
           _pages.where((p) => p.pageId == target.pageId).firstOrNull;
       if (page == null) continue;
@@ -6106,15 +6170,27 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           liveBubble.fontAssetId != target.fontAssetId) {
         continue;
       }
-      page.placements[liveIdx] = liveBubble.copyWith(
-        fontFamily: asset.runtimeFamily,
-        fontAssetId: asset.id,
-        fontDisplayName: asset.displayName,
-      );
+      final changed = liveBubble.fontFamily != asset.runtimeFamily ||
+          liveBubble.fontAssetId != asset.id ||
+          liveBubble.fontDisplayName != asset.displayName;
+      if (changed) {
+        page.placements[liveIdx] = liveBubble.copyWith(
+          fontFamily: asset.runtimeFamily,
+          fontAssetId: asset.id,
+          fontDisplayName: asset.displayName,
+        );
+        resolvedAny = true;
+      }
       if (asset.record.source != FontSource.builtIn) {
         _fontBytes[asset.runtimeFamily] = asset.bytes;
         _structureDirty = true;
+        resolvedAny = true;
       }
+    }
+    if (resolvedAny && mounted && _projectSessionEpoch == epoch) {
+      clearTextLayoutCache();
+      _canvasRevision.value++;
+      setState(() {});
     }
   }
 
@@ -8912,13 +8988,24 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             warnings
                 .add('${index + 1} · ${bubble.caption.bubbleId}：文字超框，可遮挡其他内容');
           }
-          final widestLine = layout.painter.computeLineMetrics().fold<double>(
-              layout.painter.width, (w, line) => math.max(w, line.width));
-          final painted = Rect.fromLTWH(
-                  bubble.x + layout.paintOffset.dx,
+          final lineMetrics = layout.painter.computeLineMetrics();
+          var minLineLeft = 0.0;
+          var maxLineRight = layout.painter.width;
+          if (lineMetrics.isNotEmpty) {
+            minLineLeft = lineMetrics.first.left;
+            maxLineRight = lineMetrics.first.left + lineMetrics.first.width;
+            for (var li = 1; li < lineMetrics.length; li++) {
+              final line = lineMetrics[li];
+              if (line.left < minLineLeft) minLineLeft = line.left;
+              final right = line.left + line.width;
+              if (right > maxLineRight) maxLineRight = right;
+            }
+          }
+          final painted = Rect.fromLTRB(
+                  bubble.x + layout.paintOffset.dx + minLineLeft,
                   bubble.y + layout.paintOffset.dy,
-                  widestLine,
-                  layout.painter.height)
+                  bubble.x + layout.paintOffset.dx + maxLineRight,
+                  bubble.y + layout.paintOffset.dy + layout.painter.height)
               .inflate(bubble.textStrokeWidth / 2);
           if (painted.left < 0 ||
               painted.top < 0 ||
@@ -10299,6 +10386,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           '• @尾巴 only accepts 左上, 右上, 左下, 右下; the tail is fixed and cannot be dragged.\n'
           '• @气泡 accepts 11 orthogonal manga styles: 对话气泡, 心理气泡, 柔雾气泡, 耳语气泡, 颤抖气泡, 惊喊气泡, 闪光气泡, 暗黑气泡, 电波气泡, 旁白框, 纯文字 (emotion aliases like 害怕/黑化/电话/回忆 are also mapped automatically).\n'
           '• @颜色 changes text only. @白底透明度 is 0–100 and changes only the fill.\n'
+          '• Narration boxes (@气泡=旁白框) should default to hugging one of the four image corners; keep each character on a consistent @字体.\n'
           '• Leave one blank line between bubble blocks. Protocol fields remain Chinese.',
       'ja' => '$sample'
           '説明：\n'
@@ -10309,6 +10397,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           '• @尾巴 は 左上、右上、左下、右下 のみで、しっぽは固定されドラッグできません。\n'
           '• @气泡 は11種の感情別スタイルを使用できます：对话气泡、心理气泡、柔雾气泡、耳语气泡、颤抖气泡、惊喊气泡、闪光气泡、暗黑气泡、电波气泡、旁白框、纯文字。\n'
           '• @颜色 は文字だけ、@白底透明度 は 0～100 で背景だけを変更します。\n'
+          '• ナレーション枠（@气泡=旁白框）は既定で画像の四隅に寄せて配置し、同一キャラクターの @字体 は一貫させます。\n'
           '• ブロック間に空行を一つ入れ、プロトコル欄は中国語のままにします。',
       'ko' => '$sample'
           '설명:\n'
@@ -10319,6 +10408,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           '• @尾巴는 左上, 右上, 左下, 右下만 허용되며 꼬리는 고정되어 드래그할 수 없습니다.\n'
           '• @气泡는 11가지 감정 채널을 지원합니다: 对话气泡, 心理气泡, 柔雾气泡, 耳语气泡, 颤抖气泡, 惊喊气泡, 闪光气泡, 暗黑气泡, 电波气泡, 旁白框, 纯文字.\n'
           '• @颜色은 글자만, @白底透明度는 0–100으로 배경만 변경합니다.\n'
+          '• 내레이션 상자(@气泡=旁白框)는 기본적으로 이미지 네 모서리에 밀착 배치하고, 동일 인물의 @字体는 일관되게 유지합니다.\n'
           '• 말풍선 블록 사이에 빈 줄 하나를 두고 프로토콜 필드는 중국어로 유지합니다.',
       'zh_TW' => '$sample'
           '說明：\n'
@@ -10329,6 +10419,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           '• @尾巴 只能使用 左上、右上、左下、右下；尾部固定且不可拖曳。\n'
           '• @气泡 可使用 11 種互斥漫畫情緒頻道：对话气泡、心理气泡、柔雾气泡、耳语气泡、颤抖气泡、惊喊气泡、闪光气泡、暗黑气泡、电波气泡、旁白框、纯文字（也自動相容情緒別名如 害怕/黑化/电话/回忆）。\n'
           '• @颜色 只改變文字；@白底透明度 為 0–100，只影響底色。\n'
+          '• 旁白框（@气泡=旁白框）預設緊靠畫面四個角落（左上／右上／左下／右下貼邊安全區）；同一角色的台詞字體保持一致。\n'
           '• 氣泡區塊之間留一個空行；協定欄位保持簡體中文。',
       _ => '$sample'
           'BCS v3：@正文行数 是正文的准确行数（包括空行）；正文按原样读取。@字号模式=固定 不缩字；@文字描边、@文字描边颜色、@字距、@对齐 控制文字而非气泡边框。继续读取 v1/v2；兼容导出会提示属性损失。\n说明：\n'
@@ -10339,6 +10430,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           '• @尾巴 只能使用左上、右上、左下、右下；尾部固定不可拖动。\n'
           '• @气泡 可使用 11 种互斥漫画情绪频道：对话气泡、心理气泡、柔雾气泡、耳语气泡、颤抖气泡、惊喊气泡、闪光气泡、暗黑气泡、电波气泡、旁白框、纯文字（同时自动兼容 害怕/黑化/电话/回忆/顿悟 等情绪词别名）。\n'
           '• @颜色 只改变文字；@白底透明度 为 0–100，只影响底色。\n'
+          '• 旁白框（@气泡=旁白框）默认紧靠画面四个角落（左上/右上/左下/右下贴边安全区）；同一角色的台词字体保持一致。\n'
           '• 每个气泡块之间留一个空行。',
     };
   }
@@ -12555,15 +12647,24 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           Expanded(
             child: LayoutBuilder(
               builder: (_, box) {
+                _lastCanvasViewportSize = box.biggest;
                 final ratio = page.aspectRatio;
-                var height = box.maxHeight * .93 * _zoom;
+                var height = box.maxHeight * .88;
                 var width = height * ratio;
-                if (width > box.maxWidth * .93 * _zoom) {
-                  width = box.maxWidth * .93 * _zoom;
+                if (width > box.maxWidth * .90) {
+                  width = box.maxWidth * .90;
                   height = width / ratio;
                 }
                 final sx = width / page.originalWidth;
                 final sy = height / page.originalHeight;
+                final outerW = math.max(box.maxWidth, width + 8.0);
+                final outerH = math.max(box.maxHeight, height + 8.0);
+                final pageOrigin = Offset(
+                  (outerW - width) * 0.5,
+                  (outerH - height) * 0.5,
+                );
+                Offset toPageLocal(Offset outerLocal) =>
+                    outerLocal - pageOrigin;
                 int hitTest(Offset local) {
                   final point = Offset(local.dx / sx, local.dy / sy);
                   return hitTestBubble(page.placements, point);
@@ -12964,238 +13065,227 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
                 return InteractiveViewer(
                   transformationController: _canvasTransformController,
+                  constrained: false,
+                  minScale: 0.6,
+                  maxScale: 3.0,
                   panEnabled: true,
                   scaleEnabled: true,
-                  child: Center(
-                    child: Stack(
-                      clipBehavior: Clip.none,
-                      children: [
-                        DecoratedBox(
-                          decoration: BoxDecoration(
-                            border: Border.all(color: AppColors.ink, width: 2),
-                            color: Colors.white,
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.all(2),
-                            child: ValueListenableBuilder<MouseCursor>(
-                              valueListenable: _canvasCursor,
-                              builder: (context, cursor, child) => MouseRegion(
-                                cursor: cursor,
-                                onHover: (event) {
-                                  if (_dragMode != null) return;
-                                  final nowMicros =
-                                      DateTime.now().microsecondsSinceEpoch;
-                                  if (nowMicros - _lastHoverMicros < 16000) {
-                                    return;
-                                  }
-                                  _lastHoverMicros = nowMicros;
-                                  final mode =
-                                      interactionAt(event.localPosition)?.$3;
-                                  if (mode != _hoverMode) {
-                                    _hoverMode = mode;
-                                    updateCanvasCursor();
-                                  }
-                                },
-                                onExit: (_) {
-                                  if (_dragMode == null && _hoverMode != null) {
-                                    _hoverMode = null;
-                                    updateCanvasCursor();
-                                  }
-                                },
-                                child: child,
-                              ),
-                              child: Listener(
-                            behavior: HitTestBehavior.opaque,
-                            onPointerDown: (event) {
-                              // M9-03 (Round 11): Track every pressed pointer
-                              // individually. If a second pointer touches down
-                              // while an earlier (or invalidated) pointer is
-                              // still held, invalidate the whole gesture until
-                              // ALL pointers are released so an old pointer can
-                              // NEVER borrow a newer pointer's binding!
-                              _downCanvasPointers.add(event.pointer);
-                              _suppressNextTapUp = false;
-                              if (_downCanvasPointers.length > 1 ||
-                                  _invalidatedCanvasPointers.isNotEmpty) {
-                                _cancelActiveDrag();
-                                _suppressNextTapUp = true;
-                                return;
-                              }
-                              _lastTapDownValid = true;
-                              if (isTailModeBodyShield(event.localPosition)) {
-                                _clearTailTipTapRecord();
-                                _pointerBindings[event.pointer] = (
-                                  epoch: _canvasGestureEpoch,
-                                  pageId: page.pageId,
-                                  targetType: null,
-                                  targetId: null,
-                                  startedOnEmptyCanvas: false,
-                                );
-                                return;
-                              }
-                              final hit = interactionAt(event.localPosition);
-                              _pointerBindings[event.pointer] = (
-                                epoch: _canvasGestureEpoch,
-                                pageId: page.pageId,
-                                targetType: hit?.$1,
-                                targetId: hit == null
-                                    ? null
-                                    : (hit.$1 == _CanvasSelection.bubble
-                                        ? page.placements[hit.$2].caption
-                                            .bubbleId
-                                        : page.placedImages[hit.$2].id),
-                                startedOnEmptyCanvas: hit == null,
-                              );
-                              if (hit != null &&
-                                  hit.$1 == _CanvasSelection.bubble &&
-                                  hit.$3 == _DragMode.tailTip) {
-                                final current = page.placements[hit.$2];
-                                final bid = current.caption.bubbleId;
-                                final delGen =
-                                    _bubbleRemovalGeneration[bid] ?? 0;
-                                final now = DateTime.now();
-                                final prevTap = _lastCompletedTailTipTap;
-                                final matchesPrevTap = !_isReadOnlyProtected &&
-                                    prevTap != null &&
-                                    prevTap.projectId == _activeProjectId &&
-                                    prevTap.projectEpoch ==
-                                        _projectSessionEpoch &&
-                                    prevTap.pageId == page.pageId &&
-                                    prevTap.bubbleId == bid &&
-                                    prevTap.delGen == delGen &&
-                                    prevTap.selectionEpoch ==
-                                        _selectionMutationEpoch &&
-                                    prevTap.tailEditEpoch ==
-                                        _tailEditModeEpoch &&
-                                    now.difference(prevTap.completedAt) <
-                                        const Duration(milliseconds: 340);
-                                _lastCompletedTailTipTap = null;
-                                _pendingTailTipTapPointers[event.pointer] = (
-                                  projectId: _activeProjectId,
-                                  projectEpoch: _projectSessionEpoch,
-                                  pageId: page.pageId,
-                                  bubbleId: bid,
-                                  delGen: delGen,
-                                  selectionEpoch: _selectionMutationEpoch,
-                                  tailEditEpoch: _tailEditModeEpoch,
-                                  downLocalPos: event.localPosition,
-                                  downAt: now,
-                                  isSecondTap: matchesPrevTap,
-                                );
-                              } else {
-                                _clearTailTipTapRecord();
-                              }
-                              _suppressNextTapUp = true;
-                              applyPointerSelection(hit);
-                            },
-                            onPointerMove: (event) {
-                              _lastMovedCanvasPointer = event.pointer;
-                              final pendingTip =
-                                  _pendingTailTipTapPointers[event.pointer];
-                              if (pendingTip != null &&
-                                  (event.localPosition -
-                                              pendingTip.downLocalPos)
-                                          .distance >
-                                      10.0) {
-                                _pendingTailTipTapPointers
-                                    .remove(event.pointer);
-                              }
-                            },
-                            onPointerUp: (event) {
-                              final wasInvalidated = _invalidatedCanvasPointers
-                                  .contains(event.pointer);
-                              final pendingTip = _pendingTailTipTapPointers
-                                  .remove(event.pointer);
-                              final pointerCountBeforeUp =
-                                  _downCanvasPointers.length;
-                              _downCanvasPointers.remove(event.pointer);
-                              _invalidatedCanvasPointers.remove(event.pointer);
-                              _pointerBindings.remove(event.pointer);
-                              if (_lastMovedCanvasPointer == event.pointer) {
-                                _lastMovedCanvasPointer = null;
-                              }
-                              if (_dragPointerId == event.pointer) {
-                                _dragPointerId = null;
-                              }
-                              if (pendingTip != null &&
-                                  !wasInvalidated &&
-                                  _dragMode == null &&
-                                  pointerCountBeforeUp == 1 &&
-                                  (event.localPosition -
-                                              pendingTip.downLocalPos)
-                                          .distance <=
-                                      10.0 &&
-                                  pendingTip.projectId == _activeProjectId &&
-                                  pendingTip.projectEpoch ==
-                                      _projectSessionEpoch &&
-                                  _page?.pageId == pendingTip.pageId &&
-                                  _bubble?.caption.bubbleId ==
-                                      pendingTip.bubbleId &&
-                                  (_bubbleRemovalGeneration[
-                                              pendingTip.bubbleId] ??
-                                          0) ==
-                                      pendingTip.delGen &&
-                                  pendingTip.selectionEpoch ==
-                                      _selectionMutationEpoch &&
-                                  pendingTip.tailEditEpoch ==
-                                      _tailEditModeEpoch) {
-                                final now = DateTime.now();
-                                if (pendingTip.isSecondTap) {
-                                  if (!_isReadOnlyProtected &&
-                                      now.difference(pendingTip.downAt) <
-                                          const Duration(milliseconds: 340)) {
-                                    final liveBubble = _bubble;
-                                    if (liveBubble != null &&
-                                        liveBubble.caption.bubbleId ==
-                                            pendingTip.bubbleId) {
-                                      _clearTailTipTapRecord();
-                                      _replaceBubble(
-                                        liveBubble.copyWith(
-                                          tailTipOffsetX: null,
-                                          tailTipOffsetY: null,
-                                          tailBaseAngle: null,
-                                          tailBend:
-                                              TextStyleLimits.defaultTailBend,
-                                          tailWidth:
-                                              TextStyleLimits.defaultTailWidth,
-                                          tailLength:
-                                              TextStyleLimits.defaultTailLength,
-                                        ),
-                                        remember: true,
-                                      );
-                                      ScaffoldMessenger.of(context)
-                                          .showSnackBar(
-                                        _quickFeedback('已双击重置尾巴为默认形态'),
-                                      );
-                                    }
-                                  }
-                                } else {
-                                  _lastCompletedTailTipTap = (
-                                    completedAt: now,
-                                    projectId: pendingTip.projectId,
-                                    projectEpoch: pendingTip.projectEpoch,
-                                    pageId: pendingTip.pageId,
-                                    bubbleId: pendingTip.bubbleId,
-                                    delGen: pendingTip.delGen,
-                                    selectionEpoch: pendingTip.selectionEpoch,
-                                    tailEditEpoch: pendingTip.tailEditEpoch,
+                  child: SizedBox(
+                    width: outerW,
+                    height: outerH,
+                    child: ValueListenableBuilder<MouseCursor>(
+                      valueListenable: _canvasCursor,
+                      builder: (context, cursor, child) => MouseRegion(
+                        cursor: cursor,
+                        onHover: (event) {
+                          if (_dragMode != null) return;
+                          final nowMicros =
+                              DateTime.now().microsecondsSinceEpoch;
+                          if (nowMicros - _lastHoverMicros < 16000) {
+                            return;
+                          }
+                          _lastHoverMicros = nowMicros;
+                          final mode =
+                              interactionAt(toPageLocal(event.localPosition))
+                                  ?.$3;
+                          if (mode != _hoverMode) {
+                            _hoverMode = mode;
+                            updateCanvasCursor();
+                          }
+                        },
+                        onExit: (_) {
+                          if (_dragMode == null && _hoverMode != null) {
+                            _hoverMode = null;
+                            updateCanvasCursor();
+                          }
+                        },
+                        child: child,
+                      ),
+                      child: Listener(
+                        behavior: HitTestBehavior.opaque,
+                        onPointerDown: (event) {
+                          // M9-03 (Round 11): Track every pressed pointer
+                          // individually. If a second pointer touches down
+                          // while an earlier (or invalidated) pointer is
+                          // still held, invalidate the whole gesture until
+                          // ALL pointers are released so an old pointer can
+                          // NEVER borrow a newer pointer's binding!
+                          _downCanvasPointers.add(event.pointer);
+                          _suppressNextTapUp = false;
+                          if (_downCanvasPointers.length > 1 ||
+                              _invalidatedCanvasPointers.isNotEmpty) {
+                            _cancelActiveDrag();
+                            _suppressNextTapUp = true;
+                            return;
+                          }
+                          _lastTapDownValid = true;
+                          final pageLocal = toPageLocal(event.localPosition);
+                          if (isTailModeBodyShield(pageLocal)) {
+                            _clearTailTipTapRecord();
+                            _pointerBindings[event.pointer] = (
+                              epoch: _canvasGestureEpoch,
+                              pageId: page.pageId,
+                              targetType: null,
+                              targetId: null,
+                              startedOnEmptyCanvas: false,
+                            );
+                            return;
+                          }
+                          final hit = interactionAt(pageLocal);
+                          _pointerBindings[event.pointer] = (
+                            epoch: _canvasGestureEpoch,
+                            pageId: page.pageId,
+                            targetType: hit?.$1,
+                            targetId: hit == null
+                                ? null
+                                : (hit.$1 == _CanvasSelection.bubble
+                                    ? page.placements[hit.$2].caption.bubbleId
+                                    : page.placedImages[hit.$2].id),
+                            startedOnEmptyCanvas: hit == null,
+                          );
+                          if (hit != null &&
+                              hit.$1 == _CanvasSelection.bubble &&
+                              hit.$3 == _DragMode.tailTip) {
+                            final current = page.placements[hit.$2];
+                            final bid = current.caption.bubbleId;
+                            final delGen = _bubbleRemovalGeneration[bid] ?? 0;
+                            final now = DateTime.now();
+                            final prevTap = _lastCompletedTailTipTap;
+                            final matchesPrevTap = !_isReadOnlyProtected &&
+                                prevTap != null &&
+                                prevTap.projectId == _activeProjectId &&
+                                prevTap.projectEpoch == _projectSessionEpoch &&
+                                prevTap.pageId == page.pageId &&
+                                prevTap.bubbleId == bid &&
+                                prevTap.delGen == delGen &&
+                                prevTap.selectionEpoch ==
+                                    _selectionMutationEpoch &&
+                                prevTap.tailEditEpoch == _tailEditModeEpoch &&
+                                now.difference(prevTap.completedAt) <
+                                    const Duration(milliseconds: 340);
+                            _lastCompletedTailTipTap = null;
+                            _pendingTailTipTapPointers[event.pointer] = (
+                              projectId: _activeProjectId,
+                              projectEpoch: _projectSessionEpoch,
+                              pageId: page.pageId,
+                              bubbleId: bid,
+                              delGen: delGen,
+                              selectionEpoch: _selectionMutationEpoch,
+                              tailEditEpoch: _tailEditModeEpoch,
+                              downLocalPos: event.localPosition,
+                              downAt: now,
+                              isSecondTap: matchesPrevTap,
+                            );
+                          } else {
+                            _clearTailTipTapRecord();
+                          }
+                          _suppressNextTapUp = true;
+                          applyPointerSelection(hit);
+                        },
+                        onPointerMove: (event) {
+                          _lastMovedCanvasPointer = event.pointer;
+                          final pendingTip =
+                              _pendingTailTipTapPointers[event.pointer];
+                          if (pendingTip != null &&
+                              (event.localPosition - pendingTip.downLocalPos)
+                                      .distance >
+                                  10.0) {
+                            _pendingTailTipTapPointers.remove(event.pointer);
+                          }
+                        },
+                        onPointerUp: (event) {
+                          final wasInvalidated = _invalidatedCanvasPointers
+                              .contains(event.pointer);
+                          final pendingTip =
+                              _pendingTailTipTapPointers.remove(event.pointer);
+                          final pointerCountBeforeUp =
+                              _downCanvasPointers.length;
+                          _downCanvasPointers.remove(event.pointer);
+                          _invalidatedCanvasPointers.remove(event.pointer);
+                          _pointerBindings.remove(event.pointer);
+                          if (_lastMovedCanvasPointer == event.pointer) {
+                            _lastMovedCanvasPointer = null;
+                          }
+                          if (_dragPointerId == event.pointer) {
+                            _dragPointerId = null;
+                          }
+                          if (pendingTip != null &&
+                              !wasInvalidated &&
+                              _dragMode == null &&
+                              pointerCountBeforeUp == 1 &&
+                              (event.localPosition - pendingTip.downLocalPos)
+                                      .distance <=
+                                  10.0 &&
+                              pendingTip.projectId == _activeProjectId &&
+                              pendingTip.projectEpoch == _projectSessionEpoch &&
+                              _page?.pageId == pendingTip.pageId &&
+                              _bubble?.caption.bubbleId ==
+                                  pendingTip.bubbleId &&
+                              (_bubbleRemovalGeneration[pendingTip.bubbleId] ??
+                                      0) ==
+                                  pendingTip.delGen &&
+                              pendingTip.selectionEpoch ==
+                                  _selectionMutationEpoch &&
+                              pendingTip.tailEditEpoch == _tailEditModeEpoch) {
+                            final now = DateTime.now();
+                            if (pendingTip.isSecondTap) {
+                              if (!_isReadOnlyProtected &&
+                                  now.difference(pendingTip.downAt) <
+                                      const Duration(milliseconds: 340)) {
+                                final liveBubble = _bubble;
+                                if (liveBubble != null &&
+                                    liveBubble.caption.bubbleId ==
+                                        pendingTip.bubbleId) {
+                                  _clearTailTipTapRecord();
+                                  _replaceBubble(
+                                    liveBubble.copyWith(
+                                      tailTipOffsetX: null,
+                                      tailTipOffsetY: null,
+                                      tailBaseAngle: null,
+                                      tailBend:
+                                          TextStyleLimits.defaultTailBend,
+                                      tailWidth:
+                                          TextStyleLimits.defaultTailWidth,
+                                      tailLength:
+                                          TextStyleLimits.defaultTailLength,
+                                      hasExplicitTailLength: false,
+                                      hasExplicitTailBend: false,
+                                      hasExplicitTailWidth: false,
+                                    ),
+                                    remember: true,
+                                  );
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    _quickFeedback('已双击重置尾巴为默认形态'),
                                   );
                                 }
                               }
-                            },
-                            onPointerCancel: (event) {
-                              _pendingTailTipTapPointers.remove(event.pointer);
-                              _downCanvasPointers.remove(event.pointer);
-                              _invalidatedCanvasPointers.remove(event.pointer);
-                              _pointerBindings.remove(event.pointer);
-                              if (_lastMovedCanvasPointer == event.pointer) {
-                                _lastMovedCanvasPointer = null;
-                              }
-                              // Cancel any active drag, tail-tip tap state, and
-                              // invalidate any remaining held pointers until all release.
-                              _cancelActiveDrag();
-                            },
-                            child: GestureDetector(
+                            } else {
+                              _lastCompletedTailTipTap = (
+                                completedAt: now,
+                                projectId: pendingTip.projectId,
+                                projectEpoch: pendingTip.projectEpoch,
+                                pageId: pendingTip.pageId,
+                                bubbleId: pendingTip.bubbleId,
+                                delGen: pendingTip.delGen,
+                                selectionEpoch: pendingTip.selectionEpoch,
+                                tailEditEpoch: pendingTip.tailEditEpoch,
+                              );
+                            }
+                          }
+                        },
+                        onPointerCancel: (event) {
+                          _pendingTailTipTapPointers.remove(event.pointer);
+                          _downCanvasPointers.remove(event.pointer);
+                          _invalidatedCanvasPointers.remove(event.pointer);
+                          _pointerBindings.remove(event.pointer);
+                          if (_lastMovedCanvasPointer == event.pointer) {
+                            _lastMovedCanvasPointer = null;
+                          }
+                          // Cancel any active drag, tail-tip tap state, and
+                          // invalidate any remaining held pointers until all release.
+                          _cancelActiveDrag();
+                        },
+                        child: GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           dragStartBehavior: DragStartBehavior.down,
                           onTapUp: (details) {
@@ -13208,12 +13298,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                               _suppressNextTapUp = false;
                               return;
                             }
-                            if (isTailModeBodyShield(details.localPosition)) {
+                            final pageLocal =
+                                toPageLocal(details.localPosition);
+                            if (isTailModeBodyShield(pageLocal)) {
                               return;
                             }
-                            applyPointerSelection(
-                              interactionAt(details.localPosition),
-                            );
+                            applyPointerSelection(interactionAt(pageLocal));
                           },
                           onPanStart: (details) {
                             // M9-03 (Round 11): Verify the EXACT moving pointer
@@ -13237,12 +13327,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                             _suppressNextTapUp = false;
                             _clearTailTipTapRecord();
                             _invalidateActiveSliderDrag();
-                            if (isTailModeBodyShield(details.localPosition)) {
+                            final pageLocal =
+                                toPageLocal(details.localPosition);
+                            if (isTailModeBodyShield(pageLocal)) {
                               return;
                             }
-                            final interaction = interactionAt(
-                              details.localPosition,
-                            );
+                            final interaction = interactionAt(pageLocal);
                             if (interaction == null) return;
                             final panTargetId =
                                 interaction.$1 == _CanvasSelection.bubble
@@ -13315,12 +13405,51 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                               }
                               final scale = _canvasTransformController.value
                                   .getMaxScaleOnAxis();
-                              if (scale > 1.001) {
+                              final contentW = math.max(box.maxWidth, width + 8.0);
+                              final contentH = math.max(box.maxHeight, height + 8.0);
+                              final canPan = scale > 1.001 ||
+                                  contentW > box.maxWidth + 0.5 ||
+                                  contentH > box.maxHeight + 0.5;
+                              if (canPan) {
                                 final m = _canvasTransformController.value
                                     .clone();
+                                final minTx = math.min(
+                                      0.0,
+                                      box.maxWidth - contentW * scale,
+                                    ) -
+                                    60.0;
+                                final maxTx = math.min(
+                                  box.maxWidth * 0.45,
+                                  math.max(
+                                    60.0,
+                                    (contentW * scale - box.maxWidth) * 0.5 +
+                                        60.0,
+                                  ),
+                                );
+                                final minTy = math.min(
+                                      0.0,
+                                      box.maxHeight - contentH * scale,
+                                    ) -
+                                    60.0;
+                                final maxTy = math.min(
+                                  box.maxHeight * 0.45,
+                                  math.max(
+                                    60.0,
+                                    (contentH * scale - box.maxHeight) * 0.5 +
+                                        60.0,
+                                  ),
+                                );
+                                final nextTx =
+                                    (m.storage[12] + details.delta.dx * scale)
+                                        .clamp(minTx, maxTx)
+                                        .toDouble();
+                                final nextTy =
+                                    (m.storage[13] + details.delta.dy * scale)
+                                        .clamp(minTy, maxTy)
+                                        .toDouble();
                                 m.setTranslationRaw(
-                                  m.storage[12] + details.delta.dx * scale,
-                                  m.storage[13] + details.delta.dy * scale,
+                                  nextTx,
+                                  nextTy,
                                   m.storage[14],
                                 );
                                 _canvasTransformController.value = m;
@@ -13337,9 +13466,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                   image.x + image.width / 2,
                                   image.y + image.height / 2,
                                 );
+                                final pageLocal =
+                                    toPageLocal(details.localPosition);
                                 final point = Offset(
-                                  details.localPosition.dx / sx,
-                                  details.localPosition.dy / sy,
+                                  pageLocal.dx / sx,
+                                  pageLocal.dy / sy,
                                 );
                                 final rawAngle = math.atan2(
                                       point.dy - center.dy,
@@ -13519,9 +13650,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                 );
                                 final ctrl =
                                     bubbleTailControlGeometry(rect, b);
+                                final pageLocal =
+                                    toPageLocal(details.localPosition);
                                 var pt = Offset(
-                                  details.localPosition.dx / sx,
-                                  details.localPosition.dy / sy,
+                                  pageLocal.dx / sx,
+                                  pageLocal.dy / sy,
                                 );
                                 final shortest = math.max(1.0, rect.shortestSide);
                                 final minOutward =
@@ -13607,6 +13740,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                     tailTipOffsetY: tipY,
                                     tailDirection: quadrant,
                                     tailLength: syncedLen,
+                                    hasExplicitTailLength: true,
                                   ),
                                 );
                                 return;
@@ -13618,9 +13752,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                   b.height,
                                 );
                                 final ctrl = bubbleTailControlGeometry(rect, b);
+                                final pageLocal =
+                                    toPageLocal(details.localPosition);
                                 final pt = Offset(
-                                  details.localPosition.dx / sx,
-                                  details.localPosition.dy / sy,
+                                  pageLocal.dx / sx,
+                                  pageLocal.dy / sy,
                                 );
                                 final tipX = b.hasCustomTailTip
                                     ? b.tailTipOffsetX!
@@ -13667,6 +13803,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                     tailTipOffsetX: tipX,
                                     tailTipOffsetY: tipY,
                                     tailBend: nextBend,
+                                    hasExplicitTailBend: true,
                                   ),
                                 );
                                 return;
@@ -13678,9 +13815,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                   b.height,
                                 );
                                 final ctrl = bubbleTailControlGeometry(rect, b);
+                                final pageLocal =
+                                    toPageLocal(details.localPosition);
                                 final pt = Offset(
-                                  details.localPosition.dx / sx,
-                                  details.localPosition.dy / sy,
+                                  pageLocal.dx / sx,
+                                  pageLocal.dy / sy,
                                 );
                                 final tipX = b.hasCustomTailTip
                                     ? b.tailTipOffsetX!
@@ -13734,117 +13873,149 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                               updateCanvasCursor();
                             }
                           },
-                          child: SizedBox(
-                            width: width,
-                            height: height,
+                          child: Center(
                             child: Stack(
-                              fit: StackFit.expand,
+                              clipBehavior: Clip.none,
                               children: [
-                                RepaintBoundary(
-                                  child: ValueListenableBuilder<int>(
-                                    valueListenable: _sourceImageRevision,
-                                    builder: (context, _, __) {
-                                      final bgRaster =
-                                          _activeSourcePageId == page.pageId &&
-                                                  _activeSourceImage != null
-                                              ? _activeSourceImage!
-                                              : page.image;
-                                      return RawImage(
-                                        image: bgRaster,
-                                        fit: BoxFit.fill,
-                                        filterQuality: FilterQuality.medium,
-                                      );
-                                    },
+                                DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    border: Border.all(
+                                        color: AppColors.ink, width: 2),
+                                    color: Colors.white,
                                   ),
-                                ),
-                                RepaintBoundary(
-                                  child: ManagedPagePaint(
-                                    key: ValueKey(page.pageId),
-                                    staticSliceRepaint: _staticSliceRevision,
-                                    painter: PagePainter(
-                                      page: page,
-                                      paintBackground: false,
-                                      sourceImage: null,
-                                      showBubbles: _showRendered,
-                                      tailEditMode: _isTailEditActive,
-                                      repaint: _canvasRevision,
-                                      selectedIndex: !_showRendered ||
-                                              !_selectionVisible ||
-                                              _canvasSelection !=
-                                                  _CanvasSelection.bubble ||
-                                              page.placements.isEmpty
-                                          ? null
-                                          : _selectedBubble,
-                                      selectedImageIndex: !_showRendered ||
-                                              !_selectionVisible ||
-                                              _canvasSelection !=
-                                                  _CanvasSelection.image ||
-                                              page.placedImages.isEmpty
-                                          ? null
-                                          : _selectedImage,
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(2),
+                                    child: SizedBox(
+                                      width: width,
+                                      height: height,
+                                      child: Stack(
+                                        fit: StackFit.expand,
+                                        clipBehavior: Clip.none,
+                                        children: [
+                                          RepaintBoundary(
+                                            child: ValueListenableBuilder<int>(
+                                              valueListenable:
+                                                  _sourceImageRevision,
+                                              builder: (context, _, __) {
+                                                final bgRaster =
+                                                    _activeSourcePageId ==
+                                                                page.pageId &&
+                                                            _activeSourceImage !=
+                                                                null
+                                                        ? _activeSourceImage!
+                                                        : page.image;
+                                                return RawImage(
+                                                  image: bgRaster,
+                                                  fit: BoxFit.fill,
+                                                  filterQuality:
+                                                      FilterQuality.medium,
+                                                );
+                                              },
+                                            ),
+                                          ),
+                                          ManagedPagePaint(
+                                            key: ValueKey(page.pageId),
+                                            staticSliceRepaint:
+                                                _staticSliceRevision,
+                                            painter: PagePainter(
+                                              page: page,
+                                              paintBackground: false,
+                                              sourceImage: null,
+                                              showBubbles: _showRendered,
+                                              tailEditMode: _isTailEditActive,
+                                              repaint: _canvasRevision,
+                                              selectedIndex: !_showRendered ||
+                                                      !_selectionVisible ||
+                                                      _canvasSelection !=
+                                                          _CanvasSelection
+                                                              .bubble ||
+                                                      page.placements.isEmpty
+                                                  ? null
+                                                  : _selectedBubble,
+                                              selectedImageIndex:
+                                                  !_showRendered ||
+                                                          !_selectionVisible ||
+                                                          _canvasSelection !=
+                                                              _CanvasSelection
+                                                                  .image ||
+                                                          page.placedImages
+                                                              .isEmpty
+                                                      ? null
+                                                      : _selectedImage,
+                                            ),
+                                          ),
+                                          ValueListenableBuilder<int>(
+                                            valueListenable:
+                                                _sourceImageRevision,
+                                            builder: (context, _, __) {
+                                              if (_loadingSourcePageId !=
+                                                  page.pageId) {
+                                                return const SizedBox.shrink();
+                                              }
+                                              return Positioned(
+                                                top: 10,
+                                                right: 10,
+                                                child: DecoratedBox(
+                                                  decoration: BoxDecoration(
+                                                    color: Colors.black
+                                                        .withOpacity(.72),
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                            6),
+                                                  ),
+                                                  child: Padding(
+                                                    padding: const EdgeInsets
+                                                        .symmetric(
+                                                      horizontal: 9,
+                                                      vertical: 6,
+                                                    ),
+                                                    child: Row(
+                                                      mainAxisSize:
+                                                          MainAxisSize.min,
+                                                      children: [
+                                                        const SizedBox(
+                                                          width: 13,
+                                                          height: 13,
+                                                          child:
+                                                              RepaintBoundary(
+                                                            child:
+                                                                CircularProgressIndicator(
+                                                              strokeWidth: 2,
+                                                              color:
+                                                                  Colors.white,
+                                                            ),
+                                                          ),
+                                                        ),
+                                                        const SizedBox(
+                                                            width: 7),
+                                                        LText(
+                                                          '正在加载高清原图',
+                                                          style:
+                                                              const TextStyle(
+                                                            color: Colors.white,
+                                                            fontSize: 11,
+                                                            fontWeight:
+                                                                FontWeight.w700,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                ),
+                                              );
+                                            },
+                                          ),
+                                        ],
+                                      ),
                                     ),
                                   ),
                                 ),
-                                ValueListenableBuilder<int>(
-                                  valueListenable: _sourceImageRevision,
-                                  builder: (context, _, __) {
-                                    if (_loadingSourcePageId != page.pageId) {
-                                      return const SizedBox.shrink();
-                                    }
-                                    return Positioned(
-                                      top: 10,
-                                      right: 10,
-                                      child: DecoratedBox(
-                                        decoration: BoxDecoration(
-                                          color: Colors.black.withOpacity(.72),
-                                          borderRadius:
-                                              BorderRadius.circular(6),
-                                        ),
-                                        child: Padding(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 9,
-                                            vertical: 6,
-                                          ),
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              const SizedBox(
-                                                width: 13,
-                                                height: 13,
-                                                child: RepaintBoundary(
-                                                  child:
-                                                      CircularProgressIndicator(
-                                                    strokeWidth: 2,
-                                                    color: Colors.white,
-                                                  ),
-                                                ),
-                                              ),
-                                              const SizedBox(width: 7),
-                                              LText(
-                                                '正在加载高清原图',
-                                                style: const TextStyle(
-                                                  color: Colors.white,
-                                                  fontSize: 11,
-                                                  fontWeight: FontWeight.w700,
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
-                                    );
-                                  },
-                                ),
-                                ],
-                              ),
+                              ],
                             ),
                           ),
                         ),
                       ),
                     ),
-                        ),
-                        ],
-                      ),
                   ),
                 );
               },
@@ -13857,17 +14028,21 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             child: Row(
               children: [
                 IconButton(
-                  onPressed: () =>
-                      setState(() => _zoom = (_zoom - .1).clamp(.6, 1.5)),
+                  onPressed: () => _stepCanvasZoom(-0.1),
                   icon: const Icon(Icons.remove),
                 ),
-                LText(
-                  '${(_zoom * 100).round()}%',
-                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ValueListenableBuilder<Matrix4>(
+                  valueListenable: _canvasTransformController,
+                  builder: (context, matrix, _) {
+                    final pct = (matrix.getMaxScaleOnAxis() * 100).round();
+                    return LText(
+                      '$pct%',
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    );
+                  },
                 ),
                 IconButton(
-                  onPressed: () =>
-                      setState(() => _zoom = (_zoom + .1).clamp(.6, 1.5)),
+                  onPressed: () => _stepCanvasZoom(0.1),
                   icon: const Icon(Icons.add),
                 ),
                 if (!compact) const SizedBox(width: 8),
@@ -13875,7 +14050,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   OutlinedButton.icon(
                     onPressed: () {
                       _canvasTransformController.value = Matrix4.identity();
-                      setState(() => _zoom = 1);
                     },
                     icon: const Icon(Icons.fit_screen, size: 17),
                     label: LText('适应画布'),
@@ -14542,6 +14716,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                                 TextStyleLimits.defaultTailBend,
                                             tailWidth:
                                                 TextStyleLimits.defaultTailWidth,
+                                            hasExplicitTailLength: false,
+                                            hasExplicitTailBend: false,
+                                            hasExplicitTailWidth: false,
                                           ),
                                           remember: true,
                                         );
@@ -15032,7 +15209,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                               (value) {
                                 final current = _bubble;
                                 if (current == null ||
-                                    current.tailLength == value) {
+                                    ((effTailLength - value).abs() < 1e-4 &&
+                                        current.hasExplicitTailLength)) {
                                   return;
                                 }
                                 if (current.hasCustomTailTip) {
@@ -15081,13 +15259,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                       tailLength: value,
                                       tailTipOffsetX: nextX,
                                       tailTipOffsetY: nextY,
+                                      hasExplicitTailLength: true,
                                     ),
                                     deferCommit: true,
                                   );
                                   return;
                                 }
                                 _replaceBubble(
-                                  current.copyWith(tailLength: value),
+                                  current.copyWith(
+                                    tailLength: value,
+                                    hasExplicitTailLength: true,
+                                  ),
                                   deferCommit: true,
                                 );
                               },
@@ -15144,12 +15326,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                             (value) {
                                               final current = _bubble;
                                               if (current == null ||
-                                                  current.tailWidth == value) {
+                                                  ((effTailWidth - value).abs() <
+                                                          1e-4 &&
+                                                      current
+                                                          .hasExplicitTailWidth)) {
                                                 return;
                                               }
                                               _replaceBubble(
                                                 current.copyWith(
                                                   tailWidth: value,
+                                                  hasExplicitTailWidth: true,
                                                 ),
                                                 deferCommit: true,
                                               );
@@ -15167,12 +15353,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                               final snapped = value.abs() < 0.04
                                                   ? 0.0
                                                   : value;
-                                              if (current.tailBend == snapped) {
+                                              if ((effTailBend - snapped).abs() <
+                                                      1e-4 &&
+                                                  current.hasExplicitTailBend) {
                                                 return;
                                               }
                                               _replaceBubble(
                                                 current.copyWith(
                                                   tailBend: snapped,
+                                                  hasExplicitTailBend: true,
                                                 ),
                                                 deferCommit: true,
                                               );
@@ -15262,8 +15451,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   text: bubble.caption.text,
                 );
                 if (cachedRes != null &&
-                    (FontLibrary.instance.fallbackFontsLoaded ||
-                        cachedRes.missingGlyphs.isEmpty)) {
+                    FontLibrary.instance.isCachedResolutionReady(
+                      cachedRes,
+                      assetId: bubble.fontAssetId,
+                      text: bubble.caption.text,
+                    )) {
                   return warningWidget(cachedRes);
                 }
                 final resKey =
@@ -15430,8 +15622,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               ),
               TextButton.icon(
                   onPressed: () => _pickTextStrokeColor(_bubble ?? bubble),
-                  icon: Icon(Icons.color_lens,
-                      color: Color(bubble.textStrokeColorValue)),
+                  icon: Container(
+                    width: 18,
+                    height: 18,
+                    decoration: BoxDecoration(
+                      color: Color(bubble.textStrokeColorValue),
+                      shape: BoxShape.circle,
+                      border: Border.all(color: AppColors.line, width: 1.5),
+                    ),
+                  ),
                   label: const Text('描边颜色')),
               Wrap(
                   spacing: 4,
@@ -15887,8 +16086,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final preset = switch (bubble.shape) {
       BubbleShape.ellipse => (font: 'Noto Sans SC', stroke: 2.5, opacity: 1.0),
       BubbleShape.whisper => (font: 'LXGW WenKai', stroke: 2.2, opacity: 0.96),
-      BubbleShape.wavy => (font: 'ZCOOL XiaoWei', stroke: 2.5, opacity: 1.0),
-      BubbleShape.thought => (font: 'ZCOOL XiaoWei', stroke: 2.5, opacity: 1.0),
+      BubbleShape.wavy => (font: 'LXGW WenKai', stroke: 2.5, opacity: 1.0),
+      BubbleShape.thought => (font: 'LXGW WenKai', stroke: 2.5, opacity: 1.0),
       BubbleShape.softGlow => (font: 'LXGW WenKai', stroke: 0.0, opacity: 1.0),
       BubbleShape.flash => (font: 'Ma Shan Zheng', stroke: 3.0, opacity: 1.0),
       BubbleShape.gloom => (font: 'Noto Serif SC', stroke: 2.8, opacity: 1.0),
@@ -15984,6 +16183,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       leavingCustom ? TextStyleLimits.defaultTailBend : null,
                   tailWidth:
                       leavingCustom ? TextStyleLimits.defaultTailWidth : null,
+                  hasExplicitTailLength: leavingCustom ? false : null,
+                  hasExplicitTailBend: leavingCustom ? false : null,
+                  hasExplicitTailWidth: leavingCustom ? false : null,
                 ),
                 remember: true,
               );
@@ -16036,6 +16238,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       int epoch,
       String projectId,
     })? pinnedTarget,
+    double? fillOpacityOverride,
   }) async {
     final pin = pinnedTarget ?? _pinCurrentBubbleTarget();
     if (pin == null) return;
@@ -16048,10 +16251,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
     final current = _resolvePinnedBubbleTarget(pin);
     if (current == null || !mounted) return;
+    final hasBakedSemiTransparency =
+        combo.recipeFillOpacity != null && combo.recipeFillOpacity! < 0.999;
+    final nextFillOpacity = fillOpacityOverride ??
+        (hasBakedSemiTransparency ? 1.0 : current.fillOpacity);
     _replaceBubble(
       current.copyWith(
         shape: BubbleShape.custom,
         customBubbleStyleId: combo.id,
+        fillOpacity: nextFillOpacity,
         tailStyle: TailStyle.auto,
         customTailStyleId: null,
         tailLength: combo.supportsTail
@@ -16063,6 +16271,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         tailWidth: combo.supportsTail
             ? combo.defaultTailWidth
             : TextStyleLimits.defaultTailWidth,
+        hasExplicitTailLength: false,
+        hasExplicitTailBend: false,
+        hasExplicitTailWidth: false,
         tailTipOffsetX: null,
         tailTipOffsetY: null,
         tailBaseAngle: null,
@@ -16085,6 +16296,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           fillOpacity: bubble.fillOpacity,
           detailCount: 20,
           detailAmplitude: 0.13,
+        ),
+      BubbleShape.flash => BubbleFrameRecipe(
+          baseShape: BubbleFrameBaseShape.burst,
+          strokeWidth: math.max(4.5, strokeW),
+          fillOpacity: bubble.fillOpacity,
+          detailCount: 32,
+          detailAmplitude: 0.18,
         ),
       BubbleShape.wavy => BubbleFrameRecipe(
           baseShape: BubbleFrameBaseShape.wavy,
@@ -16349,12 +16567,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         defaultTailBend: effBend,
         defaultTailWidth: effWidth,
         recommendedFont: bubble.fontDisplayName ?? bubble.fontFamily,
-        recommendedTextColorValue: bubble.fontColorValue,
+        recommendedTextColorValue:
+            TextLayoutService.effectiveTextColorFor(bubble).toARGB32(),
       );
     }
     if (!mounted) return;
     if (pin != null) {
-      await _applyCustomBubbleCombo(savedCombo, pinnedTarget: pin);
+      await _applyCustomBubbleCombo(
+        savedCombo,
+        pinnedTarget: pin,
+        fillOpacityOverride: existingCustom == null ? 1.0 : bubble.fillOpacity,
+      );
     }
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(

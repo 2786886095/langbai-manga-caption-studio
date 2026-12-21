@@ -148,16 +148,19 @@ const List<String> symbolFallbackFontFamilies = <String>[
   'Noto Sans Symbols 2',
   'Noto Sans Symbols',
   'Noto Emoji',
+  'LXGW WenKai',
 ];
 
 /// Full UI & bubble fallback chain: Noto Sans SC first (matching CJK
 /// proportions and wght=600 stroke weight for ♡ ♥ ♪ ★ 〜 and rare CJK/Kana),
-/// followed by vector symbol and monochrome manga emoji fonts.
+/// followed by vector symbol/emoji fonts and LXGW WenKai (which covers full
+/// Korean Hangul such as `한국어` and extended CJK glyphs).
 const List<String> appUiFontFamilyFallback = <String>[
   defaultBubbleFontFamily,
   'Noto Sans Symbols 2',
   'Noto Sans Symbols',
   'Noto Emoji',
+  'LXGW WenKai',
 ];
 
 List<String> bubbleFontFamilyFallbackFor(String primaryFamily) =>
@@ -173,10 +176,14 @@ String normalizeBubbleFontFamily(String? family) {
     '微软雅黑' ||
     'SimHei' ||
     '黑体' ||
+    '思源黑体' ||
     'Noto Sans CJK SC' ||
     'Noto Sans' =>
       defaultBubbleFontFamily,
-    'SimSun' || '宋体' => 'ZCOOL XiaoWei',
+    'SimSun' || '宋体' || '思源宋体' || 'Noto Serif CJK SC' => 'Noto Serif SC',
+    '霞鹜文楷' => 'LXGW WenKai',
+    '站酷小薇' || '站酷小薇体' => 'ZCOOL XiaoWei',
+    '龙藏体' => 'Long Cang',
     'KaiTi' || '楷体' => 'Ma Shan Zheng',
     _ => value,
   };
@@ -324,6 +331,9 @@ class BubblePlacement {
     this.tailBaseAngle,
     this.tailBend = TextStyleLimits.defaultTailBend,
     this.tailWidth = TextStyleLimits.defaultTailWidth,
+    this.hasExplicitTailLength = false,
+    this.hasExplicitTailBend = false,
+    this.hasExplicitTailWidth = false,
     this.customBubbleStyleId,
   });
   final CaptionLine caption;
@@ -357,6 +367,9 @@ class BubblePlacement {
   final double? tailBaseAngle;
   final double tailBend;
   final double tailWidth;
+  final bool hasExplicitTailLength;
+  final bool hasExplicitTailBend;
+  final bool hasExplicitTailWidth;
   final String? customBubbleStyleId;
 
   bool get hasCustomTailTip =>
@@ -403,6 +416,9 @@ class BubblePlacement {
     Object? tailBaseAngle = _keepBubbleBinding,
     double? tailBend,
     double? tailWidth,
+    bool? hasExplicitTailLength,
+    bool? hasExplicitTailBend,
+    bool? hasExplicitTailWidth,
     Object? customBubbleStyleId = _keepBubbleBinding,
   }) =>
       BubblePlacement(
@@ -451,6 +467,10 @@ class BubblePlacement {
             : tailBaseAngle as double?,
         tailBend: tailBend ?? this.tailBend,
         tailWidth: tailWidth ?? this.tailWidth,
+        hasExplicitTailLength:
+            hasExplicitTailLength ?? this.hasExplicitTailLength,
+        hasExplicitTailBend: hasExplicitTailBend ?? this.hasExplicitTailBend,
+        hasExplicitTailWidth: hasExplicitTailWidth ?? this.hasExplicitTailWidth,
         customBubbleStyleId:
             identical(customBubbleStyleId, _keepBubbleBinding)
                 ? this.customBubbleStyleId

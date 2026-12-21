@@ -580,7 +580,10 @@ class _BatchExportDialogState extends State<_BatchExportDialog> {
                           fontFamily: 'monospace',
                           fontFamilyFallback: appUiFontFamilyFallback,
                           fontSize: 12,
-                          fontWeight: FontWeight.w700,
+                          fontWeight: FontWeight.w400,
+                          fontVariations: <FontVariation>[
+                            FontVariation('wght', 660),
+                          ],
                         ),
                       ),
                       onPressed: () => _insertToken(token.token),

@@ -7,6 +7,7 @@ import 'app_theme.dart';
 import 'font_library.dart';
 import 'models.dart';
 import 'text_context_menu.dart';
+import 'text_layout_service.dart';
 
 /// A local, searchable font library. The caller owns its surrounding dialog
 /// and whether choosing a font closes it.
@@ -242,10 +243,10 @@ class _FontPickerState extends State<FontPicker> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     Row(children: [
-                      const Expanded(
+                      Expanded(
                           child: Text('本地字体库',
-                              style: TextStyle(
-                                  fontSize: 18, fontWeight: FontWeight.w700))),
+                              style: normalizeAppFontStyle(const TextStyle(
+                                  fontSize: 18, fontWeight: FontWeight.w700)))),
                       FilledButton.tonalIcon(
                           onPressed: _busy ? null : _import,
                           icon: const Icon(Icons.file_upload_outlined),
@@ -319,20 +320,38 @@ class _FontPickerState extends State<FontPicker> {
     final selected = widget.selectedAssetId == record.id ||
         widget.selectedFamily == record.runtimeFamily;
     return FutureBuilder<FontAsset?>(
+        key: ValueKey(record.id),
         future: _previewFutureFor(record),
         builder: (context, snapshot) {
-          final asset = snapshot.data;
+          final rawAsset = snapshot.data;
+          final asset = rawAsset != null && rawAsset.id == record.id
+              ? rawAsset
+              : null;
           final glyphStatus = asset == null
               ? (missing: const <int>[], fallback: const <int>[])
               : _missingCache.putIfAbsent(
                   record.id,
                   () => _library.classifyMissingCodePoints(
-                      asset.metadata, widget.sampleText));
+                    asset.metadata,
+                    widget.sampleText,
+                    primaryFamily: asset.runtimeFamily,
+                    primaryAssetId: asset.id,
+                  ),
+                );
           final missing = glyphStatus.missing;
+          if (asset != null &&
+              missing.isNotEmpty &&
+              !_library.extendedFallbackLoaded) {
+            unawaited(
+              _library.ensureExtendedCjkFallbackLoaded().catchError((Object _) {}),
+            );
+          }
           final fallback = glyphStatus.fallback;
-          final isVariableCjk = asset != null &&
-              (asset.runtimeFamily == 'Noto Sans SC' ||
-                  asset.runtimeFamily == 'Noto Serif SC');
+          final previewWght = asset?.metadata.recommendedWght(target: 600.0);
+          final sampleText = widget.sampleText.isEmpty
+              ? '漫画对白：你好，世界！'
+              : widget.sampleText;
+          final defectiveCount = asset?.metadata.invertedHoleGlyphCount ?? 0;
           return Card(
               color: selected
                   ? Theme.of(context).colorScheme.primaryContainer
@@ -375,21 +394,34 @@ class _FontPickerState extends State<FontPicker> {
                               const SizedBox(
                                   height: 26, child: Text('正在加载本地字体…'))
                             else
-                              Text(
-                                  widget.sampleText.isEmpty
-                                      ? '漫画对白：你好，世界！'
-                                      : widget.sampleText,
+                              Text.rich(
+                                  TextLayoutService.buildCaptionTextSpan(
+                                    sampleText,
+                                    TextStyle(
+                                        fontFamily: asset.runtimeFamily,
+                                        fontFamilyFallback:
+                                            bubbleFontFamilyFallbackFor(
+                                                asset.runtimeFamily),
+                                        fontSize: 22,
+                                        fontWeight: FontWeight.w400,
+                                        fontVariations: previewWght != null
+                                            ? <FontVariation>[
+                                                FontVariation(
+                                                    'wght', previewWght)
+                                              ]
+                                            : const <FontVariation>[
+                                                FontVariation('wght', 600)
+                                              ]),
+                                    fontAssetId: asset.id,
+                                    metadata: asset.metadata,
+                                  ),
                                   maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                      fontFamily: asset.runtimeFamily,
-                                      fontFamilyFallback:
-                                          bubbleFontFamilyFallbackFor(
-                                              asset.runtimeFamily),
-                                      fontSize: 22,
-                                      fontVariations: isVariableCjk
-                                          ? const [FontVariation('wght', 480)]
-                                          : null)),
+                                  overflow: TextOverflow.ellipsis),
+                            if (defectiveCount > 0)
+                              Text(
+                                  '已自动保护 $defectiveCount 个轮廓缺陷字（避免渲染黑块）',
+                                  style: const TextStyle(
+                                      color: AppColors.muted, fontSize: 11)),
                             if (missing.isNotEmpty)
                               Text(
                                   '⚠ 缺字：${String.fromCharCodes(missing.take(12))}',

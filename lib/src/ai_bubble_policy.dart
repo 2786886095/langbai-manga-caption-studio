@@ -421,7 +421,7 @@ class AiBubblePolicy {
                 sample: '嘘……小声点，门外有人。',
               ),
             BubbleShape.wavy => (
-                font: 'ZCOOL XiaoWei',
+                font: 'LXGW WenKai',
                 strokeOpacity: '`2.5` / `100`',
                 sample: '不、不要过来……',
               ),
@@ -436,7 +436,7 @@ class AiBubblePolicy {
                 sample: '那一天的樱花，好像格外温柔。',
               ),
             BubbleShape.thought => (
-                font: 'ZCOOL XiaoWei',
+                font: 'LXGW WenKai',
                 strokeOpacity: '`2.5` / `100`',
                 sample: '糟糕，他该不会发现了吧？',
               ),
@@ -464,16 +464,16 @@ class AiBubblePolicy {
 
   static String _builtInVisualHint(BubbleShape shape) => switch (shape) {
         BubbleShape.plainText => '无底色无框无尾',
-        BubbleShape.rounded => '无尾巴，纯黑直角框，推荐字体 Noto Serif SC',
+        BubbleShape.rounded => '无尾巴，纯黑直角框，默认紧靠画面四个角落（左上/右上/左下/右下贴边），推荐字体 Noto Serif SC',
         BubbleShape.electric => '切角框+闪电尾，推荐字体 Noto Sans SC',
         BubbleShape.flash =>
           '高密度海胆放射针，无尾巴，推荐字体 Ma Shan Zheng / ZCOOL QingKe HuangYou',
         BubbleShape.softGlow => '纯净无框羽化柔光，无尾巴，推荐字体 LXGW WenKai',
-        BubbleShape.thought => '蓬松云团+气泡珠尾，推荐字体 ZCOOL XiaoWei',
+        BubbleShape.thought => '蓬松云团+气泡珠尾，推荐字体 LXGW WenKai',
         BubbleShape.shout =>
           '紧绷锐利爆发刺+修长利刃指向尾，推荐字体 ZCOOL QingKe HuangYou，@描边=3.2',
         BubbleShape.gloom => '纯黑实底反白压迫框+外白描边，深色字自动反白，推荐字体 Noto Serif SC',
-        BubbleShape.wavy => '舒展大波浪轮廓+抖动尾，推荐字体 ZCOOL XiaoWei',
+        BubbleShape.wavy => '舒展大波浪轮廓+抖动尾，推荐字体 LXGW WenKai',
         BubbleShape.whisper => '清晰细虚线+柔和弯尾，推荐字体 LXGW WenKai，@描边=2.2',
         BubbleShape.ellipse => '经典椭圆+弯尾，推荐字体 Noto Sans SC',
         BubbleShape.custom => '自定义气泡样式',
@@ -576,10 +576,14 @@ class AiBubblePolicy {
     if (enforceStrict) {
       buf.writeln('【严格拦截已开启】若脚本包含清单之外的气泡，软件导入时将直接拦截报错。');
     }
+    final allowNarration = allowedBuiltins.contains(BubbleShape.rounded);
+    final narrationRule = allowNarration
+        ? '；旁白框默认紧靠画面四个角落之一（左上/右上/左下/右下贴边安全区，不悬空遮挡主体）'
+        : '';
     buf.write(
       restrictedBuiltins
-          ? '【选框节制铁律】同一画面不要全部堆满高强度特效框，请仅在上方已同步的 $totalAllowed 种允许气泡内按剧情语气精准切换。'
-          : '【选框节制铁律】同一画面不要全部堆满高强度特效框，应以对话气泡为呼吸基底，但在人物表情/动作/语气出现明确拐点时必须切换到对应情绪频道，并与内置字体配合，避免通篇千篇一律。',
+          ? '【选框节制铁律】同一画面不要全部堆满高强度特效框，请仅在上方已同步的 $totalAllowed 种允许气泡内按剧情语气精准切换$narrationRule。'
+          : '【选框节制铁律】同一画面不要全部堆满高强度特效框，应以对话气泡为呼吸基底，但在人物表情/动作/语气出现明确拐点时必须切换到对应情绪频道$narrationRule。',
     );
     return buf.toString();
   }

@@ -211,9 +211,14 @@ Future<ProcessedBubbleImageResult> processImportedBubbleImage(
         final i = pIdx * 4;
         final a = rgba[i + 3];
         if (a < 24) return true;
-        final diff = (rgba[i] - bgR).abs() +
-            (rgba[i + 1] - bgG).abs() +
-            (rgba[i + 2] - bgB).abs();
+        // Raw RGBA from Flutter is premultiplied; unpremultiply before
+        // comparing with straight-alpha corner backdrop color.
+        final r = a < 255 ? ((rgba[i] * 255) ~/ a).clamp(0, 255) : rgba[i];
+        final g =
+            a < 255 ? ((rgba[i + 1] * 255) ~/ a).clamp(0, 255) : rgba[i + 1];
+        final b =
+            a < 255 ? ((rgba[i + 2] * 255) ~/ a).clamp(0, 255) : rgba[i + 2];
+        final diff = (r - bgR).abs() + (g - bgG).abs() + (b - bgB).abs();
         return diff <= tolSum;
       }
 
@@ -266,32 +271,151 @@ Future<ProcessedBubbleImageResult> processImportedBubbleImage(
             rgba[i + 3] = 0;
           }
         }
-        // Soft 1px fringe feather on opaque edge pixels touching transparent bg
-        // preserving valid premultiplied RGBA (R, G, B <= A).
+        // Soft 1px fringe de-haloing & color unmixing on EVERY opaque edge pixel
+        // touching deleted exterior background (including outermost border rows
+        // and cols). Uses nearby interior foreground reference color to accurately
+        // unmix colored anti-aliased fringes (e.g. red-on-white pink halo) while
+        // leaving solid pastel fills intact.
         final softTol = (tolSum * 1.65).round();
-        for (var y = 1; y < h - 1; y++) {
-          for (var x = 1; x < w - 1; x++) {
-            final p = y * w + x;
+        final isBoundary = Uint8List(w * h);
+        for (var y = 0; y < h; y++) {
+          final row = y * w;
+          for (var x = 0; x < w; x++) {
+            final p = row + x;
             if (visited[p] != 0) continue;
-            if (visited[p - 1] != 0 ||
-                visited[p + 1] != 0 ||
-                visited[p - w] != 0 ||
-                visited[p + w] != 0) {
-              final i = p * 4;
-              final diff = (rgba[i] - bgR).abs() +
-                  (rgba[i + 1] - bgG).abs() +
-                  (rgba[i + 2] - bgB).abs();
-              if (diff < softTol) {
-                final alphaFactor = ((diff - tolSum * 0.5) /
-                        math.max(1.0, softTol - tolSum * 0.5))
-                    .clamp(0.0, 1.0);
-                final nextA = (rgba[i + 3] * alphaFactor).round().clamp(0, 255);
-                rgba[i] = (rgba[i] * alphaFactor).round().clamp(0, nextA);
-                rgba[i + 1] =
-                    (rgba[i + 1] * alphaFactor).round().clamp(0, nextA);
-                rgba[i + 2] =
-                    (rgba[i + 2] * alphaFactor).round().clamp(0, nextA);
-                rgba[i + 3] = nextA;
+            if ((x > 0 && visited[p - 1] != 0) ||
+                (x + 1 < w && visited[p + 1] != 0) ||
+                (y > 0 && visited[p - w] != 0) ||
+                (y + 1 < h && visited[p + w] != 0)) {
+              isBoundary[p] = 1;
+            }
+          }
+        }
+        // Snapshot pre-modified RGBA so interior neighbor lookup stays pure.
+        final origRgba = Uint8List.fromList(rgba);
+        double minChannelKeep(int c, int bg) {
+          if (c < bg) return (bg - c) / math.max(1, bg);
+          if (c > bg) return (c - bg) / math.max(1, 255 - bg);
+          return 0.0;
+        }
+
+        for (var y = 0; y < h; y++) {
+          final row = y * w;
+          for (var x = 0; x < w; x++) {
+            final p = row + x;
+            if (isBoundary[p] == 0) continue;
+            final i = p * 4;
+            final a = origRgba[i + 3];
+            if (a == 0) continue;
+            final sr =
+                a < 255 ? ((origRgba[i] * 255) ~/ a).clamp(0, 255) : origRgba[i];
+            final sg = a < 255
+                ? ((origRgba[i + 1] * 255) ~/ a).clamp(0, 255)
+                : origRgba[i + 1];
+            final sb = a < 255
+                ? ((origRgba[i + 2] * 255) ~/ a).clamp(0, 255)
+                : origRgba[i + 2];
+            final diff = (sr - bgR).abs() + (sg - bgG).abs() + (sb - bgB).abs();
+
+            // Estimate foreground coverage from interior non-boundary neighbors
+            // (resolves colored anti-aliased edges like (255,127,127) over white).
+            double? refAlpha;
+            var bestRefDist = -1;
+            var refR = sr;
+            var refG = sg;
+            var refB = sb;
+            var foundInterior = false;
+            for (var dy = -1; dy <= 1; dy++) {
+              final ny = y + dy;
+              if (ny < 0 || ny >= h) continue;
+              for (var dx = -1; dx <= 1; dx++) {
+                if (dx == 0 && dy == 0) continue;
+                final nx = x + dx;
+                if (nx < 0 || nx >= w) continue;
+                final np = ny * w + nx;
+                if (visited[np] != 0 || isBoundary[np] != 0) continue;
+                final ni = np * 4;
+                final na = origRgba[ni + 3];
+                if (na < 200) continue;
+                final nr = na < 255
+                    ? ((origRgba[ni] * 255) ~/ na).clamp(0, 255)
+                    : origRgba[ni];
+                final ng = na < 255
+                    ? ((origRgba[ni + 1] * 255) ~/ na).clamp(0, 255)
+                    : origRgba[ni + 1];
+                final nb = na < 255
+                    ? ((origRgba[ni + 2] * 255) ~/ na).clamp(0, 255)
+                    : origRgba[ni + 2];
+                final nd =
+                    (nr - bgR).abs() + (ng - bgG).abs() + (nb - bgB).abs();
+                if (nd > bestRefDist) {
+                  bestRefDist = nd;
+                  refR = nr;
+                  refG = ng;
+                  refB = nb;
+                  foundInterior = true;
+                }
+              }
+            }
+
+            if (foundInterior && bestRefDist > tolSum) {
+              final dr = (refR - bgR).toDouble();
+              final dg = (refG - bgG).toDouble();
+              final db = (refB - bgB).toDouble();
+              final lenSq = dr * dr + dg * dg + db * db;
+              if (lenSq > 25.0) {
+                final cr = (sr - bgR).toDouble();
+                final cg = (sg - bgG).toDouble();
+                final cb = (sb - bgB).toDouble();
+                final t = (cr * dr + cg * dg + cb * db) / lenSq;
+                if (t > 0.0 && t < 0.94) {
+                  final pr = cr - t * dr;
+                  final pg = cg - t * dg;
+                  final pb = cb - t * db;
+                  final perpDist = math.sqrt(pr * pr + pg * pg + pb * pb);
+                  final segLen = math.sqrt(lenSq);
+                  if (perpDist <= math.max(28.0, segLen * 0.24)) {
+                    refAlpha = t.clamp(0.0, 1.0);
+                  }
+                }
+              }
+            }
+
+            final double? alphaFactor;
+            if (refAlpha != null) {
+              alphaFactor = refAlpha;
+            } else if (diff < softTol) {
+              alphaFactor = ((diff - tolSum * 0.5) /
+                      math.max(1.0, softTol - tolSum * 0.5))
+                  .clamp(0.0, 1.0);
+            } else {
+              alphaFactor = null;
+            }
+
+            if (alphaFactor != null) {
+              final nextA = (a * alphaFactor).round().clamp(0, 255);
+              if (nextA == 0) {
+                rgba[i] = 0;
+                rgba[i + 1] = 0;
+                rgba[i + 2] = 0;
+                rgba[i + 3] = 0;
+              } else {
+                // Enforce physically valid minimum opacity `kMin` across R/G/B
+                // so saturated colored strokes on white/dark backdrops never
+                // clip channels to 0 (preventing dark edges or hue shifts).
+                final kMin = math.max(
+                  minChannelKeep(sr, bgR),
+                  math.max(minChannelKeep(sg, bgG), minChannelKeep(sb, bgB)),
+                );
+                final keep = math.max(alphaFactor, kMin).clamp(0.08, 1.0);
+                final safeA = (a * keep).round().clamp(0, 255);
+                final fgR = ((sr - (1.0 - keep) * bgR) / keep).clamp(0.0, 255.0);
+                final fgG = ((sg - (1.0 - keep) * bgG) / keep).clamp(0.0, 255.0);
+                final fgB = ((sb - (1.0 - keep) * bgB) / keep).clamp(0.0, 255.0);
+                rgba[i] = (fgR * safeA / 255.0).round().clamp(0, safeA);
+                rgba[i + 1] = (fgG * safeA / 255.0).round().clamp(0, safeA);
+                rgba[i + 2] = (fgB * safeA / 255.0).round().clamp(0, safeA);
+                rgba[i + 3] = safeA;
               }
             }
           }
@@ -1193,6 +1317,8 @@ class _InteractiveBubbleGuidePainter extends CustomPainter {
           textAlign: TextAlign.center,
           textDirection: TextDirection.ltr,
         )..layout(maxWidth: math.max(12, textRect.width - 10));
+        canvas.save();
+        canvas.clipRect(textRect);
         tp.paint(
           canvas,
           Offset(
@@ -1200,6 +1326,7 @@ class _InteractiveBubbleGuidePainter extends CustomPainter {
             textRect.center.dy - tp.height / 2,
           ),
         );
+        canvas.restore();
         tp.dispose();
       }
     }

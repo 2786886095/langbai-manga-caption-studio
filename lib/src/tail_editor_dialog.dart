@@ -742,6 +742,7 @@ class _TailEditorDialogState extends State<_TailEditorDialog> {
                               setState(() => _draggingNode = null);
                             },
                             child: Container(
+                              clipBehavior: Clip.antiAlias,
                               decoration: BoxDecoration(
                                 color: AppColors.canvas,
                                 borderRadius: BorderRadius.circular(12),
@@ -1388,30 +1389,118 @@ class _TailEditorCanvasPainter extends CustomPainter {
       canvas.drawPath(bodyPath, bodyFill);
       canvas.drawPath(bodyPath, bodyStroke);
       final count = recipe.beadCount.clamp(2, 7);
-      final rMax = 16.0 * recipe.beadScale;
-      final rMin = 6.5 * math.sqrt(recipe.beadScale);
-      for (var i = 0; i < count; i++) {
-        final f = count == 1 ? 1.0 : i / (count - 1);
-        final t = 0.24 + 0.76 * f;
-        final c = ctrl.spinePoint(t);
-        final r = ui.lerpDouble(rMax, rMin, math.pow(f, 0.82).toDouble())!;
-        final bp = customTailBeadPath(recipe.beadShape, c, r);
-        canvas.drawPath(
-          bp,
-          Paint()
-            ..color = fillColor
-            ..isAntiAlias = true,
+      const previewStrokeW = 2.8;
+      final shapeFactor =
+          recipe.beadShape == CustomTailBeadShape.cloudPuff ? 1.24 : 1.06;
+      // Approximate visible spine arc length from t=0.20..1.0 so bead preview
+      // matches canvas non-overlapping layout and dashed stroke rendering.
+      const samples = 24;
+      final pts = <Offset>[
+        for (var i = 0; i <= samples; i++)
+          ctrl.spinePoint(0.20 + 0.80 * (i / samples)),
+      ];
+      final cum = List<double>.filled(samples + 1, 0.0);
+      for (var i = 1; i <= samples; i++) {
+        cum[i] = cum[i - 1] + (pts[i] - pts[i - 1]).distance;
+      }
+      final totalLen = cum.last;
+      Offset pointAtDist(double d) {
+        final target = d.clamp(0.0, totalLen);
+        var lo = 0;
+        var hi = samples;
+        while (lo + 1 < hi) {
+          final mid = (lo + hi) >> 1;
+          if (cum[mid] < target) {
+            lo = mid;
+          } else {
+            hi = mid;
+          }
+        }
+        final seg = math.max(1e-4, cum[hi] - cum[lo]);
+        final frac = ((target - cum[lo]) / seg).clamp(0.0, 1.0);
+        return Offset.lerp(pts[lo], pts[hi], frac)!;
+      }
+
+      if (totalLen > 4.0) {
+        final rMax = 16.0 * recipe.beadScale;
+        final rMin = 6.5 * math.sqrt(recipe.beadScale);
+        var effCount = count;
+        final minGap = previewStrokeW * 1.15 + 1.5;
+        while (effCount > 1) {
+          final minSpan = effCount * (2.0 * 2.5 * shapeFactor) +
+              (effCount - 1) * minGap;
+          if (minSpan <= totalLen * 0.94) break;
+          effCount--;
+        }
+        final rawRadii = <double>[
+          for (var i = 0; i < effCount; i++)
+            ui.lerpDouble(
+              rMax,
+              rMin,
+              math.pow(effCount == 1 ? 1.0 : i / (effCount - 1), 0.82)
+                  .toDouble(),
+            )!,
+        ];
+        final rawDiamSum =
+            rawRadii.fold<double>(0.0, (s, r) => s + r * 2.0 * shapeFactor);
+        final availDiam = math.max(
+          2.0,
+          totalLen * 0.92 - (effCount - 1) * minGap,
         );
-        if (recipe.strokeStyle != CustomTailStrokeStyle.none) {
+        final scale = rawDiamSum > 0
+            ? math.min(1.0, availDiam / rawDiamSum)
+            : 1.0;
+        final radii = [
+          for (final r in rawRadii) math.max(1.8, r * scale),
+        ];
+        final usedSpan = radii.fold<double>(
+              0.0,
+              (s, r) => s + r * 2.0 * shapeFactor,
+            ) +
+            (effCount - 1) * minGap;
+        final extraGap = effCount > 1
+            ? math.max(0.0, (totalLen * 0.94 - usedSpan) / (effCount - 1))
+            : 0.0;
+        var cursor = math.min(
+          totalLen * 0.16,
+          radii.first * shapeFactor + 2.0,
+        );
+        for (var i = 0; i < effCount; i++) {
+          final r = radii[i];
+          final centerDist =
+              effCount == 1 ? totalLen * 0.6 : cursor + r * shapeFactor;
+          final c = pointAtDist(centerDist);
+          cursor = centerDist + r * shapeFactor + minGap + extraGap;
+          final bp = customTailBeadPath(recipe.beadShape, c, r);
           canvas.drawPath(
             bp,
             Paint()
-              ..color = strokeColor
-              ..style = PaintingStyle.stroke
-              ..strokeWidth = 2.8
-              ..strokeJoin = StrokeJoin.round
+              ..color = fillColor
               ..isAntiAlias = true,
           );
+          if (recipe.strokeStyle != CustomTailStrokeStyle.none) {
+            final sp = Paint()
+              ..color = strokeColor
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = previewStrokeW
+              ..strokeJoin = StrokeJoin.round
+              ..strokeCap = StrokeCap.round
+              ..isAntiAlias = true;
+            if (recipe.strokeStyle == CustomTailStrokeStyle.dashed) {
+              for (final metric in bp.computeMetrics()) {
+                var d = 0.0;
+                while (d < metric.length) {
+                  canvas.drawPath(
+                    metric.extractPath(d, math.min(metric.length, d + 5.5)),
+                    sp,
+                  );
+                  d += 10.0;
+                }
+              }
+            } else {
+              canvas.drawPath(bp, sp);
+            }
+          }
         }
       }
     }
@@ -1626,6 +1715,9 @@ class _TailEditorCanvasPainter extends CustomPainter {
   bool shouldRepaint(covariant _TailEditorCanvasPainter oldDelegate) =>
       !identical(recipe, oldDelegate.recipe) ||
       bubbleRect != oldDelegate.bubbleRect ||
+      ctrl.tip != oldDelegate.ctrl.tip ||
+      ctrl.bendHandle != oldDelegate.ctrl.bendHandle ||
+      ctrl.baseEdgePoint != oldDelegate.ctrl.baseEdgePoint ||
       selectedNode != oldDelegate.selectedNode ||
       hoverNode != oldDelegate.hoverNode ||
       showNodes != oldDelegate.showNodes;

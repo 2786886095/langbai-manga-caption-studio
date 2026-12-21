@@ -18,6 +18,7 @@ import 'interactive_bubble_guide.dart';
 import 'models.dart';
 import 'project_document.dart';
 import 'sticker_library.dart';
+import 'text_layout_service.dart';
 import 'mcp_bridge_stub.dart'
     if (dart.library.js_interop) 'mcp_bridge_web.dart' as platform_mcp;
 
@@ -4478,10 +4479,19 @@ class McpBridgeController {
           );
           final slice = style.centerSliceFor(decoded.width, decoded.height);
           final imgPaint = Paint()..filterQuality = FilterQuality.high;
-          final recipeFillInt =
-              (style.editorRecipe?['fillColorValue'] as num?)?.toInt();
-          final recipeStrokeInt =
-              (style.editorRecipe?['strokeColorValue'] as num?)?.toInt();
+          final recipeFillInt = style.recipeFillColorValue;
+          final recipeStrokeInt = style.recipeStrokeColorValue;
+          final recipeFillOpacity = style.recipeFillOpacity ?? 1.0;
+          var nineSliceUniformScale = 1.0;
+          if (slice != null) {
+            final fixedW = slice.left + (decoded.width - slice.right);
+            final fixedH = slice.top + (decoded.height - slice.bottom);
+            final maxBorderW = math.max(1.0, dst.width * 0.84);
+            final maxBorderH = math.max(1.0, dst.height * 0.84);
+            final scaleW = fixedW > maxBorderW ? maxBorderW / fixedW : 1.0;
+            final scaleH = fixedH > maxBorderH ? maxBorderH / fixedH : 1.0;
+            nineSliceUniformScale = math.min(scaleW, scaleH).clamp(0.005, 1.0);
+          }
           void paintPreviewBubble() {
             paintCustomBubbleWithBoundTail(
               canvas,
@@ -4492,15 +4502,34 @@ class McpBridgeController {
               tailLength: style.defaultTailLength,
               tailBend: style.defaultTailBend,
               tailWidth: style.defaultTailWidth,
-              fillColor:
-                  recipeFillInt != null ? Color(recipeFillInt) : Colors.white,
+              fillColor: (recipeFillInt != null
+                      ? Color(recipeFillInt)
+                      : Colors.white)
+                  .withValues(alpha: recipeFillOpacity),
               strokeColor: recipeStrokeInt != null
                   ? Color(recipeStrokeInt)
                   : const Color(0xff17181b),
               paintFrame: () {
                 final localDst = Rect.fromLTWH(0, 0, dst.width, dst.height);
                 if (slice != null) {
-                  canvas.drawImageNine(decoded, slice, localDst, imgPaint);
+                  if (nineSliceUniformScale < 0.999) {
+                    canvas.save();
+                    canvas.scale(nineSliceUniformScale, nineSliceUniformScale);
+                    canvas.drawImageNine(
+                      decoded,
+                      slice,
+                      Rect.fromLTWH(
+                        0,
+                        0,
+                        localDst.width / nineSliceUniformScale,
+                        localDst.height / nineSliceUniformScale,
+                      ),
+                      imgPaint,
+                    );
+                    canvas.restore();
+                  } else {
+                    canvas.drawImageNine(decoded, slice, localDst, imgPaint);
+                  }
                 } else {
                   canvas.drawImageRect(
                     decoded,
@@ -4538,14 +4567,16 @@ class McpBridgeController {
             dst.bottom - dst.height * style.textInsetBottom,
           );
           if (showGuides) {
-            if (style.scaleMode == CustomBubbleScaleMode.nineSlice) {
+            if (slice != null) {
               final sp = Paint()
                 ..color = const Color(0xffe94d72).withValues(alpha: 0.85)
                 ..strokeWidth = 1.6;
-              final lx = dst.left + dst.width * style.sliceLeft;
-              final rx = dst.right - dst.width * style.sliceRight;
-              final ty = dst.top + dst.height * style.sliceTop;
-              final by = dst.bottom - dst.height * style.sliceBottom;
+              final lx = dst.left + slice.left * nineSliceUniformScale;
+              final rx = dst.right -
+                  (decoded.width - slice.right) * nineSliceUniformScale;
+              final ty = dst.top + slice.top * nineSliceUniformScale;
+              final by = dst.bottom -
+                  (decoded.height - slice.bottom) * nineSliceUniformScale;
               canvas
                 ..drawLine(Offset(lx, dst.top), Offset(lx, dst.bottom), sp)
                 ..drawLine(Offset(rx, dst.top), Offset(rx, dst.bottom), sp)
@@ -4564,11 +4595,17 @@ class McpBridgeController {
                 ..strokeWidth = 2.0,
             );
           }
+          final previewTextColor =
+              TextLayoutService.resolveCustomBubbleContrastTextColor(
+            requestedColor:
+                Color(style.recommendedTextColorValue ?? 0xff141518),
+            customStyle: style,
+          );
           final tp = TextPainter(
             text: TextSpan(
               text: sampleText,
               style: TextStyle(
-                color: Color(style.recommendedTextColorValue ?? 0xff141518),
+                color: previewTextColor,
                 fontFamily: defaultBubbleFontFamily,
                 fontFamilyFallback: symbolFallbackFontFamilies,
                 fontSize: math.max(14.0, math.min(28.0, safe.height * 0.22)),
@@ -5305,7 +5342,14 @@ class McpBridgeController {
           }
           final bw = pw * 0.58;
           final bh = ph * 0.34;
-          final rect = Rect.fromLTWH((pw - bw) * 0.5, ph * 0.14, bw, bh);
+          final pointsUp = tailDir == TailDirection.upLeft ||
+              tailDir == TailDirection.upRight;
+          final rect = Rect.fromLTWH(
+            (pw - bw) * 0.5,
+            pointsUp ? ph * 0.52 : ph * 0.14,
+            bw,
+            bh,
+          );
           final previewBubble = BubblePlacement(
             caption: CaptionLine(
               speaker: '',

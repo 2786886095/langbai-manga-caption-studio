@@ -77,6 +77,7 @@ double effectiveTailLengthFor(
       customStyle != null &&
       customStyle.supportsTail &&
       !bubble.hasCustomTailTip &&
+      !bubble.hasExplicitTailLength &&
       (bubble.tailLength - TextStyleLimits.defaultTailLength).abs() <= 0.001) {
     return customStyle.defaultTailLength;
   }
@@ -91,6 +92,7 @@ double effectiveTailBendFor(
       bubble.tailStyle == TailStyle.auto &&
       customStyle != null &&
       customStyle.supportsTail &&
+      !bubble.hasExplicitTailBend &&
       bubble.tailBend.abs() <= 0.001) {
     return customStyle.defaultTailBend;
   }
@@ -105,6 +107,7 @@ double effectiveTailWidthFor(
       bubble.tailStyle == TailStyle.auto &&
       customStyle != null &&
       customStyle.supportsTail &&
+      !bubble.hasExplicitTailWidth &&
       (bubble.tailWidth - TextStyleLimits.defaultTailWidth).abs() <= 0.001) {
     return customStyle.defaultTailWidth;
   }
@@ -213,6 +216,7 @@ typedef _TailControlCacheKey = (
   int,
   int,
   int,
+  bool,
 );
 
 const int _maxTailControlCacheEntries = 192;
@@ -288,6 +292,128 @@ double _defaultQuadrantBaseAngle(TailDirection direction) => switch (direction) 
   return (point: pt, normal: rawN / nLen);
 }
 
+({
+  double reach,
+  double baseY,
+  double anchorX,
+  double halfBase,
+  Offset start,
+  Offset end,
+  Offset tip,
+}) _sharpNativeTailLayout(
+  Rect rect,
+  TailDirection direction,
+  double lengthScale, {
+  BubbleShape? hostShape,
+}) {
+  final shortest = math.max(1.0, rect.shortestSide);
+  final pointsDown =
+      direction == TailDirection.downLeft || direction == TailDirection.downRight;
+  final pointsRight =
+      direction == TailDirection.upRight || direction == TailDirection.downRight;
+  final signX = pointsRight ? 1.0 : -1.0;
+  final reach = math.max(12.0, shortest * .24) * lengthScale;
+  // Scale root inset proportionally with bubble size (and height on tall
+  // vertical ellipses) so medium/large/tall bubbles never detach sharp tails.
+  final insetRatio = hostShape == BubbleShape.gloom ? .22 : .18;
+  final inset = math.min(
+    rect.height * .40,
+    math.max(rect.height * .08, math.max(4.0, shortest * insetRatio)),
+  );
+  final baseScale = 1.0 + ((lengthScale - 1.0) * 0.14).clamp(-0.10, 0.30);
+  final baseY = pointsDown ? rect.bottom - inset : rect.top + inset;
+  final dyNorm = ((baseY - rect.center.dy) / math.max(1.0, rect.height / 2))
+      .clamp(-0.96, 0.96);
+  final horizExtent =
+      (rect.width / 2) * math.sqrt(math.max(0.08, 1.0 - dyNorm * dyNorm));
+  final halfBase = math.min(
+    math.min(rect.width * .15, horizExtent * .42),
+    math.max(4.0, shortest * (hostShape == BubbleShape.gloom ? .085 : .072)) *
+        baseScale,
+  );
+  final maxAnchorOffset = math.max(0.0, horizExtent - halfBase - 2.0);
+  final anchorX =
+      rect.center.dx + signX * math.min(rect.width * .21, maxAnchorOffset);
+  final tip = Offset(
+    anchorX + signX * reach * .52,
+    pointsDown ? rect.bottom + reach : rect.top - reach,
+  );
+  return (
+    reach: reach,
+    baseY: baseY,
+    anchorX: anchorX,
+    halfBase: halfBase,
+    start: Offset(anchorX - halfBase, baseY),
+    end: Offset(anchorX + halfBase, baseY),
+    tip: tip,
+  );
+}
+
+({
+  double reach,
+  double anchorX,
+  double baseY,
+  double edgeY,
+  double halfBase,
+  Offset tip,
+}) _electricNativeTailLayout(
+  Rect rect,
+  TailDirection direction,
+  double lengthScale,
+) {
+  final shortest = math.max(1.0, rect.shortestSide);
+  final pointsDown =
+      direction == TailDirection.downLeft || direction == TailDirection.downRight;
+  final pointsRight =
+      direction == TailDirection.upRight || direction == TailDirection.downRight;
+  final signX = pointsRight ? 1.0 : -1.0;
+  final signY = pointsDown ? 1.0 : -1.0;
+  final reach = math.max(17.0, shortest * .35) * lengthScale;
+  final chamfer = math.max(4.0, shortest * .15);
+  final inset = math.min(rect.height * .34, math.max(3.0, shortest * .12));
+  final maxOffset = math.max(2.0, rect.width / 2 - chamfer - shortest * .06);
+  final anchorX = rect.center.dx + signX * maxOffset * .58;
+  final baseY = pointsDown ? rect.bottom - inset : rect.top + inset;
+  final edgeY = pointsDown ? rect.bottom : rect.top;
+  final baseScale = 1.0 + ((lengthScale - 1.0) * 0.14).clamp(-0.10, 0.30);
+  final halfBase = math.min(
+    maxOffset * .34,
+    math.max(4.5, shortest * .088) * baseScale,
+  );
+  final tip = Offset(
+    anchorX + signX * reach * .98,
+    edgeY + signY * reach,
+  );
+  return (
+    reach: reach,
+    anchorX: anchorX,
+    baseY: baseY,
+    edgeY: edgeY,
+    halfBase: halfBase,
+    tip: tip,
+  );
+}
+
+Offset _wavyNativeTailTip(
+  Rect rect,
+  BubbleTailGeometry base,
+  TailDirection direction,
+  double lengthScale,
+) {
+  final shortest = math.max(1.0, rect.shortestSide);
+  final pointsDown =
+      direction == TailDirection.downLeft || direction == TailDirection.downRight;
+  final pointsRight =
+      direction == TailDirection.upRight || direction == TailDirection.downRight;
+  final signX = pointsRight ? 1.0 : -1.0;
+  final reach = math.max(12.0, shortest * .23) * lengthScale;
+  final baseMid = Offset.lerp(base.start, base.end, .5)!;
+  return Offset(
+    baseMid.dx + signX * reach * .64,
+    pointsDown ? rect.bottom + reach : rect.top - reach,
+  );
+}
+
 Offset _legacyStyleTip(
   Rect rect,
   BubblePlacement bubble,
@@ -305,37 +431,27 @@ Offset _legacyStyleTip(
   final pointsRight = bubble.tailDirection == TailDirection.upRight ||
       bubble.tailDirection == TailDirection.downRight;
   final signX = pointsRight ? 1.0 : -1.0;
-  final signY = pointsDown ? 1.0 : -1.0;
 
   switch (effectiveTail) {
     case TailStyle.wavy:
       final base = bubbleTailGeometry(rect, sizedBubble);
-      final baseMid = Offset.lerp(base.start, base.end, .5)!;
-      final reach = (shortest * .23).clamp(12.0, 28.0) * lengthScale;
-      return Offset(
-        baseMid.dx + signX * reach * .64,
-        pointsDown ? rect.bottom + reach : rect.top - reach,
-      );
+      return _wavyNativeTailTip(rect, base, bubble.tailDirection, lengthScale);
     case TailStyle.sharp:
       if (bubble.shape == BubbleShape.shout && !bubble.hasCustomTailGeometry) {
         return _shoutNativeTailTip(rect, bubble.tailDirection, lengthScale);
       }
-      final reach = (shortest * .24).clamp(12.0, 32.0) * lengthScale;
-      final anchorX = rect.center.dx + signX * rect.width * .21;
-      return Offset(
-        anchorX + signX * reach * .52,
-        pointsDown ? rect.bottom + reach : rect.top - reach,
-      );
+      return _sharpNativeTailLayout(
+        rect,
+        bubble.tailDirection,
+        lengthScale,
+        hostShape: bubble.shape,
+      ).tip;
     case TailStyle.electric:
-      final reach = (shortest * .35).clamp(17.0, 46.0) * lengthScale;
-      final chamfer = (shortest * .15).clamp(4.0, 22.0);
-      final maxOffset = math.max(2.0, rect.width / 2 - chamfer - shortest * .06);
-      final anchorX = rect.center.dx + signX * maxOffset * .58;
-      final edgeY = pointsDown ? rect.bottom : rect.top;
-      return Offset(
-        anchorX + signX * reach * .98,
-        edgeY + signY * reach,
-      );
+      return _electricNativeTailLayout(
+        rect,
+        bubble.tailDirection,
+        lengthScale,
+      ).tip;
     case TailStyle.thought:
       final base = bubbleTailGeometry(rect, sizedBubble);
       final circles = _thoughtTailCircles(
@@ -386,20 +502,24 @@ BubbleTailControlGeometry bubbleTailControlGeometry(
     effectiveTailBendFor(bubble, customStyle: customStyle),
   );
   final hasCustomTip = bubble.hasCustomTailTip;
+  final usesCustomGeometry = bubble.hasCustomTailGeometry ||
+      bend.abs() > 0.001 ||
+      (widthScale - TextStyleLimits.defaultTailWidth).abs() > 0.001;
   final cacheKey = (
     bubble.shape,
     bubble.tailDirection,
     effectiveTail,
     rect.width,
     rect.height,
-    (lengthScale * 100).round(),
-    hasCustomTip ? (bubble.tailTipOffsetX! * 1000).round() : _nullBucket,
-    hasCustomTip ? (bubble.tailTipOffsetY! * 1000).round() : _nullBucket,
+    (lengthScale * 1000).round(),
+    hasCustomTip ? (bubble.tailTipOffsetX! * 10000).round() : _nullBucket,
+    hasCustomTip ? (bubble.tailTipOffsetY! * 10000).round() : _nullBucket,
     bubble.tailBaseAngle != null && bubble.tailBaseAngle!.isFinite
-        ? (bubble.tailBaseAngle! * 1000).round()
+        ? (bubble.tailBaseAngle! * 10000).round()
         : _nullBucket,
-    (bend * 1000).round(),
-    (widthScale * 1000).round(),
+    (bend * 10000).round(),
+    (widthScale * 10000).round(),
+    usesCustomGeometry,
   );
   final cached = _tailControlCache.remove(cacheKey);
   if (cached != null) {
@@ -420,6 +540,111 @@ BubbleTailControlGeometry bubbleTailControlGeometry(
     _tailControlCache.remove(_tailControlCache.keys.first);
   }
   return computed.translated(rect.topLeft);
+}
+
+double _ellipseShrinkFor(BubbleShape shape) => switch (shape) {
+      BubbleShape.thought || BubbleShape.shout => 0.86,
+      BubbleShape.wavy || BubbleShape.gloom => 0.90,
+      _ => 0.96,
+    };
+
+/// Recesses `baseEdgePoint` inward so `baseCenter` is ALWAYS strictly inside
+/// the bubble contour — even on highly eccentric ellipses (e.g. 1600×80 at 4°)
+/// where retreating along `-outwardNormal` would punch out the far side.
+Offset _recessBaseCenterInside(
+  Rect rect,
+  BubbleShape shape,
+  Offset baseEdgePoint,
+  Offset outwardNormal,
+  double desiredInset,
+) {
+  final toCenter = rect.center - baseEdgePoint;
+  final distToCenter = toCenter.distance;
+  if (distToCenter < 1e-4) return rect.center;
+  final safeInset = math.min(desiredInset, distToCenter * 0.60);
+  var candidate = baseEdgePoint - outwardNormal * safeInset;
+
+  if (shape == BubbleShape.rounded ||
+      shape == BubbleShape.electric ||
+      shape == BubbleShape.custom) {
+    final margin = math.min(rect.shortestSide * 0.20, 4.0);
+    final safe = rect.deflate(margin);
+    if (!safe.isEmpty) {
+      candidate = Offset(
+        candidate.dx.clamp(safe.left, safe.right),
+        candidate.dy.clamp(safe.top, safe.bottom),
+      );
+    }
+    return candidate;
+  }
+
+  final rx = math.max(1.0, rect.width * 0.5);
+  final ry = math.max(1.0, rect.height * 0.5);
+  final targetScale = _ellipseShrinkFor(shape) * 0.88;
+  final u = (candidate.dx - rect.center.dx) / rx;
+  final v = (candidate.dy - rect.center.dy) / ry;
+  if (u * u + v * v <= targetScale * targetScale) {
+    return candidate;
+  }
+  // Retreating along local normal crossed the narrow ellipse waist: pull
+  // radially toward rect.center to guarantee baseCenter stays strictly inside.
+  final radialUnit = toCenter / distToCenter;
+  final radialCandidate = baseEdgePoint + radialUnit * safeInset;
+  final ru = (radialCandidate.dx - rect.center.dx) / rx;
+  final rv = (radialCandidate.dy - rect.center.dy) / ry;
+  final rNorm = math.sqrt(ru * ru + rv * rv);
+  if (rNorm <= targetScale) {
+    return radialCandidate;
+  }
+  final pull = targetScale / math.max(1e-5, rNorm);
+  return Offset(
+    rect.center.dx + (radialCandidate.dx - rect.center.dx) * pull,
+    rect.center.dy + (radialCandidate.dy - rect.center.dy) * pull,
+  );
+}
+
+double _safeRootHalfWidth(
+  Rect rect,
+  BubbleShape shape,
+  Offset baseCenter,
+  Offset axis,
+  double desiredHalf,
+) {
+  if (desiredHalf <= 0.0 || rect.isEmpty) return 0.0;
+  if (shape == BubbleShape.rounded ||
+      shape == BubbleShape.electric ||
+      shape == BubbleShape.custom) {
+    final margin = shape == BubbleShape.electric
+        ? math.min(rect.shortestSide * 0.14, 18.0)
+        : 2.5;
+    final safe = rect.deflate(math.min(rect.shortestSide * 0.25, margin));
+    var maxT = desiredHalf;
+    if (axis.dx.abs() > 1e-4) {
+      final availX = math.min(baseCenter.dx - safe.left, safe.right - baseCenter.dx);
+      maxT = availX > 0 ? math.min(maxT, availX / axis.dx.abs()) : 0.0;
+    }
+    if (axis.dy.abs() > 1e-4) {
+      final availY = math.min(baseCenter.dy - safe.top, safe.bottom - baseCenter.dy);
+      maxT = availY > 0 ? math.min(maxT, availY / axis.dy.abs()) : 0.0;
+    }
+    return math.max(0.0, math.min(desiredHalf, maxT));
+  }
+  final rx = math.max(1.0, rect.width * 0.5);
+  final ry = math.max(1.0, rect.height * 0.5);
+  final shrink = _ellipseShrinkFor(shape);
+  final u0 = (baseCenter.dx - rect.center.dx) / rx;
+  final v0 = (baseCenter.dy - rect.center.dy) / ry;
+  final du = axis.dx / rx;
+  final dv = axis.dy / ry;
+  final a = du * du + dv * dv;
+  if (a <= 1e-9) return desiredHalf;
+  final b = u0 * du + v0 * dv;
+  final c = u0 * u0 + v0 * v0 - shrink * shrink;
+  if (c >= 0) return 0.0;
+  final disc = b * b - a * c;
+  if (disc <= 0) return 0.0;
+  final maxT = (math.sqrt(disc) - b.abs()) / a;
+  return math.max(0.0, math.min(desiredHalf, maxT));
 }
 
 BubbleTailControlGeometry _computeLocalTailControlGeometry(
@@ -474,18 +699,30 @@ BubbleTailControlGeometry _computeLocalTailControlGeometry(
       _ => 0.0,
     };
     if (deepRecess > 0 && effectiveTail != TailStyle.thought) {
-      final toCenter = rect.center - baseEdgePoint;
-      final maxRecess = toCenter.distance * 0.58;
-      baseCenter = baseEdgePoint -
-          outwardNormal * math.min(deepRecess, maxRecess);
+      baseCenter = _recessBaseCenterInside(
+        rect,
+        bubble.shape,
+        baseEdgePoint,
+        outwardNormal,
+        deepRecess,
+      );
     } else {
       baseCenter = legacyMid;
     }
     final baseHalf =
         ((legacy.end - legacy.start).distance * 0.5) * widthScale;
     final maxHalf = math.min(rect.width, rect.height) * 0.34;
-    halfBaseWidth = baseHalf.clamp(2.5, math.max(3.5, maxHalf));
+    final rawHalf = baseHalf.clamp(2.5, math.max(3.5, maxHalf)).toDouble();
     final tangent = Offset(-outwardNormal.dy, outwardNormal.dx);
+    // Clamp halfBaseWidth so wide tails never poke out as ear-wings on thin
+    // ellipses or near rectangle corners.
+    halfBaseWidth = _safeRootHalfWidth(
+      rect,
+      bubble.shape,
+      baseCenter,
+      tangent,
+      rawHalf,
+    );
     baseStart = baseCenter - tangent * halfBaseWidth;
     baseEnd = baseCenter + tangent * halfBaseWidth;
   } else {
@@ -537,8 +774,13 @@ BubbleTailControlGeometry _computeLocalTailControlGeometry(
     final rawInset =
         math.min(shortest * .28, math.max(8.0, shortest * recessFactor));
     final distToCenter = (baseEdgePoint - rect.center).distance;
-    final safeInset = math.min(rawInset, distToCenter * 0.60);
-    baseCenter = baseEdgePoint - outwardNormal * safeInset;
+    baseCenter = _recessBaseCenterInside(
+      rect,
+      bubble.shape,
+      baseEdgePoint,
+      outwardNormal,
+      rawInset,
+    );
 
     final spineLen = (tip - baseEdgePoint).distance;
     final lenBoost =
@@ -546,7 +788,7 @@ BubbleTailControlGeometry _computeLocalTailControlGeometry(
     final desiredHalf =
         math.max(4.5, shortest * .075) * widthScale * lenBoost;
     final maxHalf = math.max(3.5, math.min(shortest * 0.30, distToCenter * 0.55));
-    halfBaseWidth = desiredHalf.clamp(2.5, maxHalf);
+    final rawHalf = desiredHalf.clamp(2.5, maxHalf).toDouble();
 
     final tangent = Offset(-outwardNormal.dy, outwardNormal.dx);
     // Blend base orientation slightly toward spine perpendicular when the tip
@@ -572,6 +814,13 @@ BubbleTailControlGeometry _computeLocalTailControlGeometry(
       final bl = blended.distance;
       if (bl > 1e-4) rootAxis = blended / bl;
     }
+    halfBaseWidth = _safeRootHalfWidth(
+      rect,
+      bubble.shape,
+      baseCenter,
+      rootAxis,
+      rawHalf,
+    );
     baseStart = baseCenter - rootAxis * halfBaseWidth;
     baseEnd = baseCenter + rootAxis * halfBaseWidth;
   }
@@ -808,13 +1057,14 @@ List<({Offset center, double radius})> _customBeadChainCircles(
   CustomTailRecipe recipe, {
   Path? hostPath,
   double tailWidth = TextStyleLimits.defaultTailWidth,
+  double strokeWidth = 3.0,
 }) {
   final shortest = math.max(1.0, rect.shortestSide);
   final widthScale = _normalizedTailWidth(tailWidth) * recipe.beadScale;
   final path = hostPath ?? (Path()..addOval(rect));
 
   var tLow = 0.0;
-  var tHigh = 0.82;
+  var tHigh = 1.0;
   if (!path.contains(ctrl.spinePoint(tHigh))) {
     for (var i = 0; i < 12; i++) {
       final mid = (tLow + tHigh) * 0.5;
@@ -825,7 +1075,8 @@ List<({Offset center, double radius})> _customBeadChainCircles(
       }
     }
   } else {
-    tHigh = 0.15;
+    // Tip is completely inside the bubble body; avoid spilling beads over text.
+    return const [];
   }
 
   const samples = 40;
@@ -861,7 +1112,23 @@ List<({Offset center, double radius})> _customBeadChainCircles(
     return ctrl.spinePoint(ts[lo] + (ts[hi] - ts[lo]) * frac);
   }
 
-  final count = recipe.beadCount.clamp(2, 7);
+  final maxCount = recipe.beadCount.clamp(2, 7);
+  final shapeFactor =
+      recipe.beadShape == CustomTailBeadShape.cloudPuff ? 1.24 : 1.06;
+  final strokeGap = recipe.strokeStyle == CustomTailStrokeStyle.none
+      ? 1.0
+      : math.max(1.5, strokeWidth * 1.15);
+  const minBeadRadius = 1.4;
+
+  // Dynamically reduce bead count when the visible tail arc is too short to
+  // fit all requested beads without overlapping cloud puffs or strokes.
+  var count = maxCount;
+  while (count > 1) {
+    final minRequired = count * (2.0 * minBeadRadius * shapeFactor) +
+        (count - 1) * strokeGap;
+    if (minRequired <= totalLen * 0.94) break;
+    count--;
+  }
   final rawMax = math.max(5.2, shortest * .072) * widthScale;
   final rawMin = math.max(2.8, shortest * .030) * math.sqrt(widthScale);
   final rawRadii = <double>[
@@ -872,18 +1139,42 @@ List<({Offset center, double radius})> _customBeadChainCircles(
         math.pow(count == 1 ? 1.0 : i / (count - 1), 0.82).toDouble(),
       )!,
   ];
-  final sumDiam = rawRadii.fold<double>(0.0, (s, r) => s + r * 2.0);
-  final fitScale =
-      sumDiam > 0 ? math.min(1.0, (totalLen * 0.86) / (sumDiam * 1.22)) : 1.0;
-  final radii = [for (final r in rawRadii) math.max(2.0, r * fitScale)];
-  final startClearance =
-      math.min(totalLen * 0.34, radii.first * 1.25 + 3.0);
-  final span = math.max(1.0, totalLen - startClearance);
+  final sumFootprints =
+      rawRadii.fold<double>(0.0, (s, r) => s + r * 2.0 * shapeFactor);
+  final maxAvailForBeads = math.max(
+    minBeadRadius * 2.0,
+    totalLen * 0.92 - (count - 1) * strokeGap,
+  );
+  final fitScale = sumFootprints > 0
+      ? math.min(1.0, maxAvailForBeads / sumFootprints)
+      : 1.0;
+  final radii = [
+    for (final r in rawRadii)
+      math.min(
+        maxAvailForBeads * 0.5 / shapeFactor,
+        math.max(minBeadRadius, r * fitScale),
+      ),
+  ];
+  final actualFootprintSum =
+      radii.fold<double>(0.0, (s, r) => s + r * 2.0 * shapeFactor);
+  final remaining = math.max(
+    0.0,
+    totalLen - actualFootprintSum - (count - 1) * strokeGap,
+  );
+  final startClearance = count == 1
+      ? math.min(totalLen * 0.5, remaining * 0.5)
+      : math.min(remaining * 0.45, radii.first * shapeFactor * 0.6 + strokeGap);
+  final extraGap = count > 1
+      ? math.max(0.0, (remaining - startClearance) / (count - 1))
+      : 0.0;
   final circles = <({Offset center, double radius})>[];
+  var cursor = startClearance;
   for (var i = 0; i < count; i++) {
-    final f = count == 1 ? 1.0 : i / (count - 1);
-    final d = count == 1 ? totalLen : startClearance + span * f;
-    circles.add((center: pointAtDist(d), radius: radii[i]));
+    final r = radii[i];
+    final centerDist =
+        count == 1 ? math.min(totalLen, startClearance + r * shapeFactor) : cursor + r * shapeFactor;
+    circles.add((center: pointAtDist(centerDist), radius: r));
+    cursor = centerDist + r * shapeFactor + strokeGap + extraGap;
   }
   return circles;
 }
@@ -1129,13 +1420,8 @@ Path _tailPathForStyle(
         tailLength: lengthScale,
       ),
     );
-    final reach = (shortest * .23).clamp(12.0, 28.0) * lengthScale;
-    final baseMid = Offset.lerp(tail.start, tail.end, .5)!;
-    final tip = Offset(
-      baseMid.dx + signX * reach * .64,
-      pointsDown ? rect.bottom + reach : rect.top - reach,
-    );
-    final wiggle = (shortest * .048).clamp(2.8, 7.5) *
+    final tip = _wavyNativeTailTip(rect, tail, direction, lengthScale);
+    final wiggle = math.max(2.8, shortest * .048) *
         math.min(1.5, 0.75 + 0.25 * lengthScale);
     final s1 = Offset.lerp(tail.start, tip, .34)! + Offset(-signX * wiggle, 0);
     final s2 =
@@ -1152,23 +1438,15 @@ Path _tailPathForStyle(
   }
 
   if (tailStyle == TailStyle.sharp) {
-    final reach = (shortest * .24).clamp(12.0, 32.0) * lengthScale;
-    final inset = math.min(rect.height * .40, (shortest * .16).clamp(4.0, 18.0));
-    final baseScale = 1.0 + ((lengthScale - 1.0) * 0.14).clamp(-0.10, 0.30);
-    final halfBase = math.min(
-      rect.width * .15,
-      (shortest * (hostShape == BubbleShape.gloom ? .085 : .072))
-              .clamp(4.0, 13.0) *
-          baseScale,
+    final layout = _sharpNativeTailLayout(
+      rect,
+      direction,
+      lengthScale,
+      hostShape: hostShape,
     );
-    final anchorX = rect.center.dx + signX * rect.width * .21;
-    final baseY = pointsDown ? rect.bottom - inset : rect.top + inset;
-    final tip = Offset(
-      anchorX + signX * reach * .52,
-      pointsDown ? rect.bottom + reach : rect.top - reach,
-    );
-    final start = Offset(anchorX - halfBase, baseY);
-    final end = Offset(anchorX + halfBase, baseY);
+    final start = layout.start;
+    final end = layout.end;
+    final tip = layout.tip;
     if (hostShape == BubbleShape.gloom) {
       final c1 = Offset.lerp(start, tip, .58)!;
       final c2 = Offset.lerp(tip, end, .42)!;
@@ -1188,18 +1466,12 @@ Path _tailPathForStyle(
 
   if (tailStyle == TailStyle.electric) {
     // Classic clean manga Z-bolt lightning tail for phone / radio / broadcast.
-    final reach = (shortest * .35).clamp(17.0, 46.0) * lengthScale;
-    final chamfer = (shortest * .15).clamp(4.0, 22.0);
-    final inset = math.min(rect.height * .34, (shortest * .10).clamp(3.0, 12.0));
-    final maxOffset = math.max(2.0, rect.width / 2 - chamfer - shortest * .06);
-    final anchorX = rect.center.dx + signX * maxOffset * .58;
-    final baseY = pointsDown ? rect.bottom - inset : rect.top + inset;
-    final edgeY = pointsDown ? rect.bottom : rect.top;
-    final baseScale = 1.0 + ((lengthScale - 1.0) * 0.14).clamp(-0.10, 0.30);
-    final halfBase = math.min(
-      maxOffset * .34,
-      (shortest * .088).clamp(4.5, 13.5) * baseScale,
-    );
+    final layout = _electricNativeTailLayout(rect, direction, lengthScale);
+    final reach = layout.reach;
+    final anchorX = layout.anchorX;
+    final baseY = layout.baseY;
+    final edgeY = layout.edgeY;
+    final halfBase = layout.halfBase;
 
     final outerBase = Offset(anchorX + signX * halfBase, baseY);
     final outerKnee1 = Offset(
@@ -1210,10 +1482,7 @@ Path _tailPathForStyle(
       anchorX + signX * (reach * .28),
       edgeY + signY * reach * .45,
     );
-    final tip = Offset(
-      anchorX + signX * reach * .98,
-      edgeY + signY * reach,
-    );
+    final tip = layout.tip;
     final innerKnee2 = Offset(
       anchorX - signX * (reach * .04),
       edgeY + signY * reach * .54,
@@ -1572,7 +1841,7 @@ List<({Offset center, double radius})> _thoughtTailCirclesFreeform(
 
   // Locate where the spine exits the bubble outline using binary search on t.
   var tLow = 0.0;
-  var tHigh = 0.85;
+  var tHigh = 1.0;
   if (!path.contains(ctrl.spinePoint(tHigh))) {
     for (var i = 0; i < 12; i++) {
       final mid = (tLow + tHigh) * 0.5;
@@ -1583,8 +1852,8 @@ List<({Offset center, double radius})> _thoughtTailCirclesFreeform(
       }
     }
   } else {
-    // Tip is inside the bubble; place compact pearls just outside baseEdge.
-    tHigh = 0.15;
+    // Tip is inside the bubble; avoid dumping beads over caption text.
+    return const [];
   }
 
   final exitPt = ctrl.spinePoint(tHigh);
@@ -1969,7 +2238,12 @@ Path _smoothClosedPath(List<Offset> pts) {
 /// High-density authentic Japanese manga Uni-Flash ("sea urchin") centripetal
 /// needle ring: 110–190 ultra-fine tapered needles tightly framing a clean
 /// white oval center.
-Path _flashNeedlesPath(Rect rect, double strokeWidth, {bool isThumbnail = false}) {
+Path _flashNeedlesPath(
+  Rect rect,
+  double strokeWidth, {
+  bool isThumbnail = false,
+  Offset? tailAnchor,
+}) {
   if (rect.isEmpty || strokeWidth <= 0) return Path();
   final shortest = rect.shortestSide;
   if (shortest < 10) return Path();
@@ -1989,12 +2263,18 @@ Path _flashNeedlesPath(Rect rect, double strokeWidth, {bool isThumbnail = false}
   final baseHalfWidth = isThumbnail
       ? (strokeWidth * .40).clamp(0.7, 3.0)
       : (strokeWidth * .28).clamp(0.45, 2.4);
+  final tailClearRadius =
+      tailAnchor != null ? math.max(10.0, shortest * .14) : 0.0;
 
   final path = Path();
   for (var i = 0; i < rayCount; i++) {
     final jitter = 0.28 * math.sin(i * 3.17 + 0.5);
     final f = (i + jitter) / rayCount;
     final sample = outerOrbit.sampleAtFraction(f);
+    if (tailAnchor != null &&
+        (sample.point - tailAnchor).distance < tailClearRadius) {
+      continue;
+    }
     final toCenter = rect.center - sample.point;
     final dist = math.max(1.0, toCenter.distance);
     final radial = toCenter / dist;
@@ -2172,6 +2452,7 @@ typedef _BubbleGeometryKey = (
   int,
   int,
   int,
+  bool,
   double,
   double,
   double,
@@ -2186,6 +2467,8 @@ class _CachedBubbleGeometry {
     this.tailControl,
     this.detachedTailPath,
     this.detachedTailDashPath,
+    this.softGlowPath,
+    this.flashBodyClipPath,
     this.whisperDashPath,
     this.flashNeedlesPath,
     this.thoughtCircles = const [],
@@ -2197,6 +2480,8 @@ class _CachedBubbleGeometry {
   final BubbleTailControlGeometry? tailControl;
   final Path? detachedTailPath;
   final Path? detachedTailDashPath;
+  final Path? softGlowPath;
+  final Path? flashBodyClipPath;
   final Path? whisperDashPath;
   final Path? flashNeedlesPath;
   final List<({Offset center, double radius})> thoughtCircles;
@@ -2243,31 +2528,42 @@ _CachedBubbleGeometry _cachedBubbleGeometry({
   final normalizedLength = hasTail
       ? _normalizedTailLength(tailLength)
       : TextStyleLimits.defaultTailLength;
-  final lengthBucket = (normalizedLength * 100).round();
+  final lengthBucket = (normalizedLength * 1000).round();
   final hasCustomTip = hasTail &&
       tailTipOffsetX != null &&
       tailTipOffsetY != null &&
       tailTipOffsetX.isFinite &&
       tailTipOffsetY.isFinite;
-  final tipXBucket = hasCustomTip ? (tailTipOffsetX * 1000).round() : _nullBucket;
-  final tipYBucket = hasCustomTip ? (tailTipOffsetY * 1000).round() : _nullBucket;
+  final tipXBucket =
+      hasCustomTip ? (tailTipOffsetX * 10000).round() : _nullBucket;
+  final tipYBucket =
+      hasCustomTip ? (tailTipOffsetY * 10000).round() : _nullBucket;
   final angleBucket = hasTail && tailBaseAngle != null && tailBaseAngle.isFinite
-      ? (tailBaseAngle * 1000).round()
+      ? (tailBaseAngle * 10000).round()
       : _nullBucket;
-  final bendBucket = hasTail ? (_normalizedTailBend(tailBend) * 1000).round() : 0;
-  final widthBucket = hasTail
-      ? (_normalizedTailWidth(tailWidth) * 1000).round()
-      : 1000;
+  final normBend = hasTail ? _normalizedTailBend(tailBend) : 0.0;
+  final normWidth = hasTail ? _normalizedTailWidth(tailWidth) : 1.0;
+  final bendBucket = (normBend * 10000).round();
+  final widthBucket = (normWidth * 10000).round();
+  final usesCustomGeometryFlag = hasTail &&
+      (hasCustomTip ||
+          (tailBaseAngle != null && tailBaseAngle.isFinite) ||
+          normBend.abs() > 0.001 ||
+          (normWidth - TextStyleLimits.defaultTailWidth).abs() > 0.001);
   final customTail = isCustomTail
       ? CustomTailLibrary.instance.styleFor(customTailStyleId)
       : null;
   final isDashedCustomTail = customTail != null &&
       customTail.kind == CustomTailKind.vector &&
       customTail.recipe.strokeStyle == CustomTailStrokeStyle.dashed;
+  final isBeadChainCustomTail = customTail != null &&
+      customTail.kind == CustomTailKind.vector &&
+      customTail.recipe.mode == CustomTailMode.beadChain;
   final strokeSensitive =
       shape == BubbleShape.whisper ||
       shape == BubbleShape.flash ||
-      isDashedCustomTail;
+      isDashedCustomTail ||
+      isBeadChainCustomTail;
   final normalizedStroke = strokeSensitive ? strokeWidth : 0.0;
   final normalizedThumb = strokeSensitive ? isThumbnail : false;
   final key = (
@@ -2282,6 +2578,7 @@ _CachedBubbleGeometry _cachedBubbleGeometry({
     angleBucket,
     bendBucket,
     widthBucket,
+    usesCustomGeometryFlag,
     width,
     height,
     normalizedStroke,
@@ -2363,6 +2660,7 @@ _CachedBubbleGeometry _cachedBubbleGeometry({
         customTail.recipe,
         hostPath: outlinePath,
         tailWidth: localBubble.tailWidth,
+        strokeWidth: strokeWidth,
       );
       for (final c in thoughtCircles) {
         hitBounds = hitBounds.expandToInclude(
@@ -2434,8 +2732,16 @@ _CachedBubbleGeometry _cachedBubbleGeometry({
       0.9,
       strokeWidth * (isThumbnail ? .85 : .74),
     );
-    final targetDash = (fineWidth * 2.8 + shortest * .025).clamp(5.0, 20.0);
-    final targetGap = (fineWidth * 2.4 + shortest * .022).clamp(4.5, 18.0);
+    // Keep dash and gap well above round-cap extension (`fineWidth`) so thick
+    // 16–20px strokes never fuse dashed segments into a solid line.
+    final targetDash = math.max(
+      fineWidth * 1.95,
+      (fineWidth * 2.8 + shortest * .025).clamp(5.0, 32.0),
+    );
+    final targetGap = math.max(
+      fineWidth * 1.75,
+      (fineWidth * 2.4 + shortest * .022).clamp(4.5, 28.0),
+    );
     final anchor = hasTail && effectiveTail != TailStyle.thought
         ? (ctrl?.tip ?? bubbleTailGeometry(localRect, localBubble).tip)
         : null;
@@ -2446,11 +2752,65 @@ _CachedBubbleGeometry _cachedBubbleGeometry({
       anchorPoint: anchor,
     );
   } else if (shape == BubbleShape.flash && strokeWidth > 0) {
+    Offset? tailAnchor;
+    if (hasTail &&
+        effectiveTail != TailStyle.thought &&
+        effectiveTail != TailStyle.none) {
+      if (ctrl != null) {
+        tailAnchor = ctrl.baseEdgePoint;
+      } else if (detachedTailPath != null) {
+        final tb = detachedTailPath.getBounds();
+        final pointsDown = normalizedTail == TailDirection.downLeft ||
+            normalizedTail == TailDirection.downRight;
+        tailAnchor = Offset(
+          tb.center.dx.clamp(localRect.left, localRect.right),
+          pointsDown ? localRect.bottom : localRect.top,
+        );
+      } else {
+        tailAnchor = Offset.lerp(
+          bubbleTailGeometry(localRect, localBubble).start,
+          bubbleTailGeometry(localRect, localBubble).end,
+          0.5,
+        );
+      }
+    }
     flashNeedlesPath = _flashNeedlesPath(
       localRect,
       strokeWidth,
       isThumbnail: isThumbnail,
+      tailAnchor: tailAnchor,
     );
+  }
+
+  Path? softGlowPath;
+  if (shape == BubbleShape.softGlow &&
+      detachedTailPath != null &&
+      !(effectiveTail == TailStyle.custom && customTail != null)) {
+    final shortest = math.max(1.0, localRect.shortestSide);
+    final sigma = (shortest * .115).clamp(3.0, 24.0);
+    final outerRect = localRect.deflate(math.min(shortest * .10, sigma * .32));
+    softGlowPath = _safeUnion(Path()..addOval(outerRect), detachedTailPath);
+  }
+
+  Path? flashBodyClipPath;
+  if (shape == BubbleShape.flash &&
+      detachedTailPath != null &&
+      !(effectiveTail == TailStyle.custom && customTail != null)) {
+    final shortest = math.max(1.0, localRect.shortestSide);
+    final clipRect = localRect.deflate(shortest * .08);
+    if (clipRect.width > 2 && clipRect.height > 2) {
+      final aspect = math.max(
+        clipRect.width / clipRect.height,
+        clipRect.height / clipRect.width,
+      );
+      if (aspect >= 1.85) {
+        final r = clipRect.shortestSide * 0.5;
+        flashBodyClipPath = Path()
+          ..addRRect(RRect.fromRectAndRadius(clipRect, Radius.circular(r)));
+      } else {
+        flashBodyClipPath = Path()..addOval(clipRect);
+      }
+    }
   }
 
   if (detachedTailPath != null &&
@@ -2472,6 +2832,8 @@ _CachedBubbleGeometry _cachedBubbleGeometry({
     tailControl: ctrl,
     detachedTailPath: detachedTailPath,
     detachedTailDashPath: detachedTailDashPath,
+    softGlowPath: softGlowPath,
+    flashBodyClipPath: flashBodyClipPath,
     whisperDashPath: whisperDashPath,
     flashNeedlesPath: flashNeedlesPath,
     thoughtCircles: thoughtCircles,
@@ -2536,11 +2898,15 @@ Path _buildBubbleOutlinePath(
       );
     }
     // Use freeform spine builder whenever user customized tip/base/bend/width,
-    // OR when attaching an electric tail onto an organic cloud/burst silhouette
-    // so the root embeds deeply without a floating corner kink.
+    // OR when attaching an electric tail onto an organic silhouette, OR when
+    // thought/shout uses non-native curved/wavy/sharp tails (ensuring deep root
+    // recess into cloud scallops & starburst valleys with zero floating gaps).
     final needsFreeform = usesCustomGeometry ||
         (effectiveTail == TailStyle.electric &&
-            bubble.shape != BubbleShape.electric);
+            bubble.shape != BubbleShape.electric) ||
+        bubble.shape == BubbleShape.thought ||
+        (bubble.shape == BubbleShape.shout &&
+            effectiveTail != TailStyle.sharp);
     if (needsFreeform && ctrl != null) {
       return _freeformTailPath(
         rect,
@@ -2842,15 +3208,19 @@ void _paintBubbleBody(
     isThumbnail: isThumbnail,
   );
   final recipeFillInt = bubble.shape == BubbleShape.custom
-      ? (customStyle?.editorRecipe?['fillColorValue'] as num?)?.toInt()
+      ? customStyle?.recipeFillColorValue
       : null;
   final recipeStrokeInt = bubble.shape == BubbleShape.custom
-      ? (customStyle?.editorRecipe?['strokeColorValue'] as num?)?.toInt()
+      ? customStyle?.recipeStrokeColorValue
       : null;
+  final recipeOpacity = bubble.shape == BubbleShape.custom
+      ? (customStyle?.recipeFillOpacity ?? 1.0)
+      : 1.0;
   final hostFillColor =
       recipeFillInt != null ? Color(recipeFillInt) : fillColor;
   final hostStrokeColor =
       recipeStrokeInt != null ? Color(recipeStrokeInt) : baseStrokeColor;
+  final hostEffectiveOpacity = (opacity * recipeOpacity).clamp(0.0, 1.0);
 
   void paintCustomTailUnderlay() {
     if (effectiveTail != TailStyle.custom ||
@@ -2865,43 +3235,22 @@ void _paintBubbleBody(
         CustomTailLibrary.instance.ensureDecoded(customTail);
         return;
       }
-      final srcRoot = Offset(
-        img.width * customTail.rootAnchorX,
-        img.height * customTail.rootAnchorY,
-      );
-      final srcTip = Offset(
-        img.width * customTail.tipAnchorX,
-        img.height * customTail.tipAnchorY,
-      );
-      final srcVec = srcTip - srcRoot;
-      if (srcVec.distance < 4.0) return;
-      final srcLen = srcVec.distance;
-      final srcAngle = math.atan2(srcVec.dy, srcVec.dx);
       final anchorOrigin = bubble.shape == BubbleShape.custom
           ? Offset.lerp(ctrl.baseEdgePoint, ctrl.baseCenter, 0.35)!
           : ctrl.baseEdgePoint;
-      final dstVec = ctrl.tip - anchorOrigin;
-      final dstLen = math.max(6.0, dstVec.distance);
-      final dstAngle = math.atan2(dstVec.dy, dstVec.dx);
-      final scaleLen = (dstLen / srcLen).clamp(0.02, 12.0);
-      final scaleW =
-          (scaleLen * _normalizedTailWidth(effTailWidth)).clamp(0.02, 16.0);
-
-      canvas.save();
-      canvas.translate(anchorOrigin.dx, anchorOrigin.dy);
-      canvas.rotate(dstAngle);
-      canvas.scale(scaleLen, scaleW);
-      canvas.rotate(-srcAngle);
-      canvas.translate(-srcRoot.dx, -srcRoot.dy);
-      canvas.drawImage(
+      paintTransformedImageTail(
+        canvas,
         img,
-        Offset.zero,
-        Paint()
-          ..filterQuality = imageFilterQuality
-          ..isAntiAlias = true
-          ..color = Colors.white.withValues(alpha: opacity),
+        rootAnchorX: customTail.rootAnchorX,
+        rootAnchorY: customTail.rootAnchorY,
+        tipAnchorX: customTail.tipAnchorX,
+        tipAnchorY: customTail.tipAnchorY,
+        anchorOrigin: anchorOrigin,
+        tipPoint: ctrl.tip,
+        widthScaleMultiplier: _normalizedTailWidth(effTailWidth),
+        opacity: opacity,
+        filterQuality: imageFilterQuality,
       );
-      canvas.restore();
       return;
     }
 
@@ -2920,8 +3269,25 @@ void _paintBubbleBody(
                   .withValues(alpha: opacity)
               ..isAntiAlias = true)
             : (Paint()
-              ..color = hostFillColor.withValues(alpha: opacity)
+              ..color =
+                  hostFillColor.withValues(alpha: hostEffectiveOpacity)
               ..isAntiAlias = true));
+    // Clip out built-in body interior when semi-transparent so the buried tail
+    // root never double-blends or leaks its closed baseline stroke through body.
+    final clipExterior = opacity < 0.999 &&
+        bubble.shape != BubbleShape.custom &&
+        bubble.shape != BubbleShape.plainText &&
+        !geom.outlinePath.getBounds().isEmpty;
+    if (clipExterior) {
+      final clipBounds =
+          localRect.expandToInclude(detached.getBounds()).inflate(strokeWidth * 3 + 24);
+      final exteriorClip = Path()
+        ..fillType = PathFillType.evenOdd
+        ..addRect(clipBounds)
+        ..addPath(geom.outlinePath, Offset.zero);
+      canvas.save();
+      canvas.clipPath(exteriorClip);
+    }
     if (opacity > 0) {
       canvas.drawPath(detached, tailFillPaint);
     }
@@ -2945,6 +3311,9 @@ void _paintBubbleBody(
         canvas.drawPath(detached, strokePaint);
       }
     }
+    if (clipExterior) {
+      canvas.restore();
+    }
   }
 
   void paintCustomTailOverlays() {
@@ -2956,14 +3325,18 @@ void _paintBubbleBody(
     }
     final ctrl = geom.tailControl!;
     final recipe = customTail.recipe;
-    // Tip ornament (arrow / heart / star / dot)
-    if (recipe.tipOrnament != CustomTailTipOrnament.none) {
+    // Tip ornament (arrow / heart / star / dot) only applies to vectorOutline mode.
+    if (recipe.mode == CustomTailMode.vectorOutline &&
+        recipe.tipOrnament != CustomTailTipOrnament.none) {
       final ornamentR =
           math.max(4.5, ctrl.halfBaseWidth * 0.72) *
               (isThumbnail ? 1.1 : 1.0);
+      final followedFill = bubble.shape == BubbleShape.gloom
+          ? (strokeColorOverride ?? const Color(0xff16171d))
+          : hostFillColor;
       final ornamentFill = Paint()
         ..color = (recipe.followBubbleColors
-                ? hostFillColor
+                ? followedFill
                 : Color(recipe.fillColorValue))
             .withValues(alpha: opacity)
         ..isAntiAlias = true;
@@ -3019,8 +3392,9 @@ void _paintBubbleBody(
       final scaleW = math.max(0.5, ctrl.halfBaseWidth / 12.0);
       for (final s in recipe.freehandStrokes) {
         if (s.points.isEmpty) continue;
+        final strokeColor = Color(s.colorValue);
         final pPaint = Paint()
-          ..color = Color(s.colorValue).withValues(alpha: opacity)
+          ..color = strokeColor
           ..style = PaintingStyle.stroke
           ..strokeWidth = (s.width * scaleW).clamp(1.0, 24.0)
           ..strokeCap = StrokeCap.round
@@ -3032,7 +3406,7 @@ void _paintBubbleBody(
             pt,
             pPaint.strokeWidth * 0.5,
             Paint()
-              ..color = Color(s.colorValue).withValues(alpha: opacity)
+              ..color = strokeColor
               ..isAntiAlias = true,
           );
           continue;
@@ -3082,21 +3456,42 @@ void _paintBubbleBody(
             makeStroke(join: StrokeJoin.round, cap: StrokeCap.round));
     final drawBeadStroke = !isCustomBead ||
         customTail.recipe.strokeStyle != CustomTailStrokeStyle.none;
+    final dashedBeadStroke = isCustomBead &&
+        customTail.recipe.strokeStyle == CustomTailStrokeStyle.dashed;
+    final beadDash = math.max(3.0, strokeWidth * 2.1);
+    final beadGap = math.max(2.5, strokeWidth * 1.6);
+
+    final beadPaths =
+        (beadShape == CustomTailBeadShape.circle && !dashedBeadStroke)
+            ? null
+            : <Path>[
+                for (final circle in geom.thoughtCircles)
+                  beadShape == CustomTailBeadShape.circle
+                      ? (Path()
+                        ..addOval(Rect.fromCircle(
+                          center: circle.center,
+                          radius: circle.radius,
+                        )))
+                      : customTailBeadPath(
+                          beadShape,
+                          circle.center,
+                          circle.radius,
+                        ),
+              ];
 
     if (haloStroke != null && hasStroke && drawBeadStroke && !useCustomBeadColors) {
-      for (final circle in geom.thoughtCircles) {
-        if (beadShape == CustomTailBeadShape.circle) {
+      if (beadPaths == null) {
+        for (final circle in geom.thoughtCircles) {
           canvas.drawCircle(circle.center, circle.radius, haloStroke);
-        } else {
-          canvas.drawPath(
-            customTailBeadPath(beadShape, circle.center, circle.radius),
-            haloStroke,
-          );
+        }
+      } else {
+        for (final bp in beadPaths) {
+          canvas.drawPath(bp, haloStroke);
         }
       }
     }
-    for (final circle in geom.thoughtCircles) {
-      if (beadShape == CustomTailBeadShape.circle) {
+    if (beadPaths == null) {
+      for (final circle in geom.thoughtCircles) {
         if (opacity > 0) {
           canvas.drawCircle(circle.center, circle.radius, circleFill);
         }
@@ -3106,10 +3501,22 @@ void _paintBubbleBody(
                 (hasStroke && useCustomBeadColors))) {
           canvas.drawCircle(circle.center, circle.radius, circleStroke);
         }
-      } else {
-        final bp = customTailBeadPath(beadShape, circle.center, circle.radius);
+      }
+    } else {
+      for (final bp in beadPaths) {
         if (opacity > 0) canvas.drawPath(bp, circleFill);
-        if (hasStroke && drawBeadStroke) canvas.drawPath(bp, circleStroke);
+        if (hasStroke && drawBeadStroke) {
+          if (dashedBeadStroke) {
+            final dashed = _buildAlignedDashedPath(
+              bp,
+              targetDash: beadDash,
+              targetGap: beadGap,
+            );
+            canvas.drawPath(dashed, circleStroke);
+          } else {
+            canvas.drawPath(bp, circleStroke);
+          }
+        }
       }
     }
   }
@@ -3172,13 +3579,13 @@ void _paintBubbleBody(
           final outerPaint = Paint()
             ..color = fillColor.withOpacity(fillAlpha * .78)
             ..maskFilter = MaskFilter.blur(BlurStyle.normal, sigma);
-          if (geom.detachedTailPath != null &&
-              !(effectiveTail == TailStyle.custom && customTail != null)) {
-            canvas.drawPath(geom.detachedTailPath!, outerPaint);
-          }
           final outerRect =
               localRect.deflate(math.min(shortest * .10, sigma * .32));
-          canvas.drawOval(outerRect, outerPaint);
+          if (geom.softGlowPath != null) {
+            canvas.drawPath(geom.softGlowPath!, outerPaint);
+          } else {
+            canvas.drawOval(outerRect, outerPaint);
+          }
           final innerRect =
               localRect.deflate(math.min(shortest * .22, sigma * .78));
           canvas.drawOval(
@@ -3187,9 +3594,8 @@ void _paintBubbleBody(
               ..color = fillColor.withOpacity(fillAlpha)
               ..maskFilter = MaskFilter.blur(BlurStyle.normal, sigma * .42),
           );
-          if (effectiveTail == TailStyle.custom && customTail != null) {
-            paintThoughtCircles();
-          } else if (geom.thoughtCircles.isNotEmpty) {
+          if (!(effectiveTail == TailStyle.custom && customTail != null) &&
+              geom.thoughtCircles.isNotEmpty) {
             final dotPaint = Paint()
               ..color = fillColor.withOpacity(fillAlpha * .90)
               ..maskFilter = MaskFilter.blur(BlurStyle.normal, sigma * .36);
@@ -3197,6 +3603,9 @@ void _paintBubbleBody(
               canvas.drawCircle(circle.center, circle.radius, dotPaint);
             }
           }
+        }
+        if (effectiveTail == TailStyle.custom && customTail != null) {
+          paintThoughtCircles();
         }
         return;
 
@@ -3231,12 +3640,34 @@ void _paintBubbleBody(
         // + optional companion tail when user enables one.
         if (geom.detachedTailPath != null &&
             !(effectiveTail == TailStyle.custom && customTail != null)) {
-          if (opacity > 0) canvas.drawPath(geom.detachedTailPath!, fill);
-          if (hasStroke) {
-            canvas.drawPath(
-              geom.detachedTailPath!,
-              makeStroke(join: StrokeJoin.round),
-            );
+          final bodyClip = geom.flashBodyClipPath;
+          if (bodyClip != null) {
+            final exteriorClip = Path()
+              ..fillType = PathFillType.evenOdd
+              ..addRect(
+                localRect
+                    .expandToInclude(geom.detachedTailPath!.getBounds())
+                    .inflate(strokeWidth * 2 + 24),
+              )
+              ..addPath(bodyClip, Offset.zero);
+            canvas.save();
+            canvas.clipPath(exteriorClip);
+            if (opacity > 0) canvas.drawPath(geom.detachedTailPath!, fill);
+            if (hasStroke) {
+              canvas.drawPath(
+                geom.detachedTailPath!,
+                makeStroke(join: StrokeJoin.round),
+              );
+            }
+            canvas.restore();
+          } else {
+            if (opacity > 0) canvas.drawPath(geom.detachedTailPath!, fill);
+            if (hasStroke) {
+              canvas.drawPath(
+                geom.detachedTailPath!,
+                makeStroke(join: StrokeJoin.round),
+              );
+            }
           }
         }
         if (opacity > 0) {
@@ -3279,9 +3710,10 @@ void _paintBubbleBody(
         // deep charcoal ink fill + crisp outer white rim + hand-rough dark contour.
         final combined = geom.outlinePath;
         final darkFillColor = strokeColorOverride ?? const Color(0xff16171d);
+        final haloAlpha = opacity <= 0 ? 0.0 : math.max(.45, opacity);
         final haloPaint = makeStroke(
           width: strokeWidth * (isThumbnail ? 2.1 : 1.9),
-          color: Colors.white.withOpacity(math.max(.85, opacity)),
+          color: Colors.white.withOpacity(haloAlpha),
           join: StrokeJoin.round,
         );
         final darkFillPaint = Paint()
@@ -3292,8 +3724,23 @@ void _paintBubbleBody(
           color: darkFillColor,
           join: StrokeJoin.round,
         );
-        if (hasStroke) {
-          canvas.drawPath(combined, haloPaint);
+        if (hasStroke && haloAlpha > 0) {
+          if (opacity < 0.999) {
+            // Clip the outer white halo strictly outside `combined` when semi-
+            // transparent so gloom bubbles never leak an opaque white inner ring.
+            final haloClipBounds =
+                combined.getBounds().inflate(strokeWidth * 3 + 16);
+            final exteriorClip = Path()
+              ..fillType = PathFillType.evenOdd
+              ..addRect(haloClipBounds)
+              ..addPath(combined, Offset.zero);
+            canvas.save();
+            canvas.clipPath(exteriorClip);
+            canvas.drawPath(combined, haloPaint);
+            canvas.restore();
+          } else {
+            canvas.drawPath(combined, haloPaint);
+          }
         }
         if (opacity > 0) {
           canvas.drawPath(combined, darkFillPaint);
@@ -3304,7 +3751,7 @@ void _paintBubbleBody(
         paintThoughtCircles(
           customFill: darkFillPaint,
           customStroke: darkOutlinePaint,
-          haloStroke: haloPaint,
+          haloStroke: haloAlpha > 0 ? haloPaint : null,
         );
         return;
 
@@ -3335,7 +3782,7 @@ void _paintBubbleBody(
 
       case BubbleShape.custom:
         final customTailFill = Paint()
-          ..color = hostFillColor.withOpacity(opacity)
+          ..color = hostFillColor.withOpacity(hostEffectiveOpacity)
           ..isAntiAlias = true;
         final customTailStroke = makeStroke(
           color: hostStrokeColor,
@@ -3374,7 +3821,7 @@ void _paintBubbleBody(
               final maxBorderH = math.max(1.0, localRect.height * 0.84);
               final scaleW = fixedW > maxBorderW ? maxBorderW / fixedW : 1.0;
               final scaleH = fixedH > maxBorderH ? maxBorderH / fixedH : 1.0;
-              final uniformScale = math.min(scaleW, scaleH).clamp(0.05, 1.0);
+              final uniformScale = math.min(scaleW, scaleH).clamp(0.005, 1.0);
               if (uniformScale < 0.999) {
                 canvas.save();
                 canvas.translate(localRect.left, localRect.top);
@@ -3512,7 +3959,7 @@ Path _buildAlignedDashedPath(
   for (final metric in path.computeMetrics()) {
     final total = metric.length;
     if (total <= 0.1) continue;
-    final cycles = math.max(6, (total / rawCycle).round());
+    final cycles = math.max(2, (total / rawCycle).round());
     final step = total / cycles;
     final dash = math.max(0.5, step * dashRatio);
     final phase = _phaseAlignedToAnchor(metric, total, step, dash, anchorPoint);
@@ -3664,7 +4111,7 @@ class BubbleShapePreviewPainter extends CustomPainter {
       tailDirection: TailDirection.downRight,
       customBubbleStyleId: customBubbleStyleId,
       strokeWidth: strokeW,
-      fillOpacity: shape == BubbleShape.softGlow ? 0.34 : 1.0,
+      fillOpacity: shape == BubbleShape.softGlow ? 0.92 : 1.0,
     );
 
     _paintBubbleBody(
@@ -3675,7 +4122,7 @@ class BubbleShapePreviewPainter extends CustomPainter {
       fillColorOverride: shape == BubbleShape.custom
           ? null
           : (shape == BubbleShape.softGlow
-              ? strokeColor.withOpacity(.55)
+              ? strokeColor.withValues(alpha: 0.48)
               : fillColor),
       isThumbnail: true,
     );
@@ -3871,10 +4318,12 @@ class ManagedPagePaint extends StatefulWidget {
 class _ManagedPagePaintState extends State<ManagedPagePaint> {
   final GlobalKey _mainPaintKey = GlobalKey();
   final ValueNotifier<int> _layerInvalidation = ValueNotifier<int>(0);
+  late Listenable _selectionRepaint;
 
   @override
   void initState() {
     super.initState();
+    _selectionRepaint = Listenable.merge([_layerInvalidation, widget.painter]);
     PaintingBinding.instance.systemFonts.addListener(_fontsChanged);
     CustomBubbleLibrary.instance.revision.addListener(_customBubblesChanged);
     CustomTailLibrary.instance.revision.addListener(_customBubblesChanged);
@@ -3903,6 +4352,8 @@ class _ManagedPagePaintState extends State<ManagedPagePaint> {
       widget.staticSliceRepaint?.addListener(_staticSliceChanged);
     }
     if (!identical(oldWidget.painter, widget.painter)) {
+      _selectionRepaint =
+          Listenable.merge([_layerInvalidation, widget.painter]);
       if (oldWidget.painter.page.pageId == widget.painter.page.pageId) {
         widget.painter._adoptTextCacheFrom(oldWidget.painter);
       } else {
@@ -3950,22 +4401,23 @@ class _ManagedPagePaintState extends State<ManagedPagePaint> {
       repaint: _layerInvalidation,
     );
 
-    return Stack(
-      fit: StackFit.passthrough,
-      children: [
-        Positioned.fill(
-          child: IgnorePointer(
-            child: RepaintBoundary(
-              child: CustomPaint(
-                painter: behindPainter,
-                isComplex: true,
-                willChange: false,
+    return RepaintBoundary(
+      child: Stack(
+        fit: StackFit.passthrough,
+        clipBehavior: Clip.none,
+        children: [
+          Positioned.fill(
+            child: IgnorePointer(
+              child: RepaintBoundary(
+                child: CustomPaint(
+                  painter: behindPainter,
+                  isComplex: true,
+                  willChange: false,
+                ),
               ),
             ),
           ),
-        ),
-        RepaintBoundary(
-          child: CustomPaint(
+          CustomPaint(
             key: _mainPaintKey,
             painter: painter,
             size: widget.size,
@@ -3973,19 +4425,32 @@ class _ManagedPagePaintState extends State<ManagedPagePaint> {
             willChange: split.active || widget.willChange,
             child: widget.child,
           ),
-        ),
-        Positioned.fill(
-          child: IgnorePointer(
-            child: RepaintBoundary(
-              child: CustomPaint(
-                painter: frontPainter,
-                isComplex: true,
-                willChange: false,
+          Positioned.fill(
+            child: IgnorePointer(
+              child: RepaintBoundary(
+                child: CustomPaint(
+                  painter: frontPainter,
+                  isComplex: true,
+                  willChange: false,
+                ),
               ),
             ),
           ),
-        ),
-      ],
+          if (split.active &&
+              (painter.selectedIndex != null ||
+                  painter.selectedImageIndex != null))
+            Positioned.fill(
+              child: IgnorePointer(
+                child: CustomPaint(
+                  painter: _SelectionOverlayPainter(
+                    host: painter,
+                    repaint: _selectionRepaint,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }
@@ -4042,6 +4507,24 @@ class _StaticPageSlicePainter extends CustomPainter {
       (!slice.isEmpty && slice.signature != oldDelegate.slice.signature);
 }
 
+class _SelectionOverlayPainter extends CustomPainter {
+  _SelectionOverlayPainter({
+    required this.host,
+    super.repaint,
+  });
+
+  final PagePainter host;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    host.paintSelectionOverlay(canvas, size);
+  }
+
+  @override
+  bool shouldRepaint(covariant _SelectionOverlayPainter oldDelegate) =>
+      host.shouldRepaint(oldDelegate.host);
+}
+
 class PagePainter extends CustomPainter {
   PagePainter({
     required this.page,
@@ -4088,6 +4571,9 @@ class PagePainter extends CustomPainter {
             bubble.tailBaseAngle ?? 0.0,
             bubble.tailBend,
             bubble.tailWidth,
+            bubble.hasExplicitTailLength,
+            bubble.hasExplicitTailBend,
+            bubble.hasExplicitTailWidth,
             bubble.customBubbleStyleId != null,
             bubble.customBubbleStyleId ?? '',
             bubble.fontSize,
@@ -4584,6 +5070,9 @@ class PagePainter extends CustomPainter {
       );
     }
     canvas.restore();
+    if (!_delegatedStaticLayers) {
+      paintSelectionOverlay(canvas, size);
+    }
   }
 
   int _sliceSignature({
@@ -4635,6 +5124,9 @@ class PagePainter extends CustomPainter {
         page.placements[i].tailBaseAngle ?? 0.0,
         page.placements[i].tailBend,
         page.placements[i].tailWidth,
+        page.placements[i].hasExplicitTailLength,
+        page.placements[i].hasExplicitTailBend,
+        page.placements[i].hasExplicitTailWidth,
         page.placements[i].customBubbleStyleId != null,
         page.placements[i].customBubbleStyleId ?? '',
         page.placements[i].fontSize,
@@ -4751,7 +5243,9 @@ class PagePainter extends CustomPainter {
     canvas.translate(-rect.center.dx, -rect.center.dy);
     final source = _placedImageSourceRect(image);
     var destination = rect;
-    if (image.fit == PlacedImageFit.contain) {
+    if (image.fit == PlacedImageFit.contain &&
+        source.height > 0 &&
+        rect.height > 0) {
       final sourceRatio = source.width / source.height;
       final targetRatio = rect.width / rect.height;
       destination = sourceRatio > targetRatio
@@ -4776,9 +5270,6 @@ class PagePainter extends CustomPainter {
         ..color = Colors.white.withOpacity(image.opacity.clamp(0, 1)),
     );
     canvas.restore();
-    if (selectedImageIndex == index) {
-      _drawImageSelection(canvas, rect, image.rotation);
-    }
   }
 
   void _drawBoundImages(
@@ -4799,10 +5290,20 @@ class PagePainter extends CustomPainter {
       }
     }
     if (!hasBound) return;
-    final clip = bubbleOutlinePath(
-      Rect.fromLTWH(bubble.x, bubble.y, bubble.width, bubble.height),
-      bubble,
-    ).transform(Float64List.fromList([
+    final rawOutline = bubble.shape == BubbleShape.plainText
+        ? (Path()
+          ..addRect(
+              Rect.fromLTWH(bubble.x, bubble.y, bubble.width, bubble.height)))
+        : bubbleOutlinePath(
+            Rect.fromLTWH(bubble.x, bubble.y, bubble.width, bubble.height),
+            bubble,
+          );
+    final effectiveOutline = rawOutline.getBounds().isEmpty
+        ? (Path()
+          ..addRect(
+              Rect.fromLTWH(bubble.x, bubble.y, bubble.width, bubble.height)))
+        : rawOutline;
+    final clip = effectiveOutline.transform(Float64List.fromList([
       sx,
       0,
       0,
@@ -4950,7 +5451,42 @@ class PagePainter extends CustomPainter {
       sy,
       PlacedImageLayer.aboveBubbles,
     );
-    if (selected) {
+  }
+
+  /// Paints active bubble / sticker selection chrome, resize squares,
+  /// rotation handle, and tail control handles unclipped on top of all layers.
+  void paintSelectionOverlay(Canvas canvas, Size size) {
+    if (!showBubbles || size.isEmpty) return;
+    final sx = size.width / page.originalWidth;
+    final sy = size.height / page.originalHeight;
+    if (selectedImageIndex != null &&
+        selectedImageIndex! >= 0 &&
+        selectedImageIndex! < page.placedImages.length) {
+      final image = page.placedImages[selectedImageIndex!];
+      final rect = Rect.fromLTWH(
+        image.x * sx,
+        image.y * sy,
+        image.width * sx,
+        image.height * sy,
+      );
+      _drawImageSelection(canvas, rect, image.rotation);
+      return;
+    }
+    if (selectedIndex == null ||
+        selectedIndex! < 0 ||
+        selectedIndex! >= page.placements.length) {
+      return;
+    }
+    final bubble = page.placements[selectedIndex!];
+    final rect = Rect.fromLTWH(
+      bubble.x * sx,
+      bubble.y * sy,
+      bubble.width * sx,
+      bubble.height * sy,
+    );
+    final sourceRect =
+        Rect.fromLTWH(bubble.x, bubble.y, bubble.width, bubble.height);
+    if (true) {
       final customStyle = bubble.shape == BubbleShape.custom
           ? CustomBubbleLibrary.instance.styleFor(bubble.customBubbleStyleId)
           : null;

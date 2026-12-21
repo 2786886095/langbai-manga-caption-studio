@@ -77,8 +77,9 @@ String buildBcsScript(List<ImagePage> pages, {int version = 3}) {
         if (bubble.customTailStyleId?.isNotEmpty == true) {
           output.writeln('@自定义尾巴ID=${_bcsSingleLine(bubble.customTailStyleId!)}');
         }
-        if ((bubble.tailLength - TextStyleLimits.defaultTailLength).abs() >
-            0.001) {
+        if (bubble.hasExplicitTailLength ||
+            (bubble.tailLength - TextStyleLimits.defaultTailLength).abs() >
+                0.001) {
           output.writeln('@尾巴长度=${bcsNumber(bubble.tailLength)}');
         }
         if (bubble.hasCustomTailTip) {
@@ -91,11 +92,12 @@ String buildBcsScript(List<ImagePage> pages, {int version = 3}) {
             '@尾根角度=${bcsNumber(_wrapAngleDegrees(bubble.tailBaseAngle! * 180.0 / math.pi))}',
           );
         }
-        if (bubble.tailBend.abs() > 0.001) {
+        if (bubble.hasExplicitTailBend || bubble.tailBend.abs() > 0.001) {
           output.writeln('@尾巴弯度=${bcsNumber(bubble.tailBend)}');
         }
-        if ((bubble.tailWidth - TextStyleLimits.defaultTailWidth).abs() >
-            0.001) {
+        if (bubble.hasExplicitTailWidth ||
+            (bubble.tailWidth - TextStyleLimits.defaultTailWidth).abs() >
+                0.001) {
           output.writeln('@尾巴宽度=${bcsNumber(bubble.tailWidth)}');
         }
         if (bubble.customBubbleStyleId?.isNotEmpty == true) {

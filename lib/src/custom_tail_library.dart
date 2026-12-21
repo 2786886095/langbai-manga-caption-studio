@@ -1097,9 +1097,25 @@ class CustomTailLibrary {
             throw FormatException('自定义尾巴「${style.name}」缺少有效图片数据');
           }
           try {
-            decodedById[style.id] = await decodeOriginalImage(bytes);
+            final decodedImg = await decodeOriginalImage(bytes);
+            final anchorPx = imageTailAnchorPixelDistance(
+              imageWidth: decodedImg.width,
+              imageHeight: decodedImg.height,
+              rootX: style.rootAnchorX,
+              rootY: style.rootAnchorY,
+              tipX: style.tipAnchorX,
+              tipY: style.tipAnchorY,
+            );
+            if (anchorPx < kMinImageTailAnchorPixels) {
+              decodedImg.dispose();
+              throw FormatException(
+                '自定义尾巴「${style.name}」的尾根与尾尖锚点距离仅 ${anchorPx.toStringAsFixed(1)}px（需至少 ${kMinImageTailAnchorPixels.toStringAsFixed(0)}px）',
+              );
+            }
+            decodedById[style.id] = decodedImg;
             decodedSourceBytesById[style.id] = bytes;
           } catch (error) {
+            if (error is FormatException) rethrow;
             throw FormatException('自定义尾巴「${style.name}」图片数据损坏，无法解析：$error');
           }
         }
@@ -1778,17 +1794,98 @@ ui.Path customTailBeadPath(
         )
         ..close();
     case CustomTailBeadShape.cloudPuff:
-      final p = ui.Path();
-      const lobes = 6;
-      for (var i = 0; i < lobes; i++) {
-        final a = i * math.pi * 2 / lobes;
-        final c = ui.Offset(
-          center.dx + math.cos(a) * r * 0.52,
-          center.dy + math.sin(a) * r * 0.44,
-        );
-        p.addOval(ui.Rect.fromCircle(center: c, radius: r * 0.58));
-      }
-      p.addOval(ui.Rect.fromCircle(center: center, radius: r * 0.65));
-      return p;
+      return _unitCloudPuffPath.transform(Float64List.fromList([
+        r, 0, 0, 0,
+        0, r, 0, 0,
+        0, 0, 1, 0,
+        center.dx, center.dy, 0, 1,
+      ]));
   }
+}
+
+final ui.Path _unitCloudPuffPath = () {
+  var merged = ui.Path()
+    ..addOval(ui.Rect.fromCircle(center: ui.Offset.zero, radius: 0.65));
+  const lobes = 6;
+  for (var i = 0; i < lobes; i++) {
+    final a = i * math.pi * 2 / lobes;
+    final c = ui.Offset(math.cos(a) * 0.52, math.sin(a) * 0.44);
+    final lobe = ui.Path()
+      ..addOval(ui.Rect.fromCircle(center: c, radius: 0.58));
+    merged = ui.Path.combine(ui.PathOperation.union, merged, lobe);
+  }
+  return merged;
+}();
+
+/// Minimum valid anchor distance in actual source image pixels shared across
+/// manager validation, live preview, and canvas/export painting.
+const double kMinImageTailAnchorPixels = 4.0;
+const double kMaxImageTailLengthScale = 12.0;
+const double kMaxImageTailWidthScale = 16.0;
+
+double imageTailAnchorPixelDistance({
+  required int imageWidth,
+  required int imageHeight,
+  required double rootX,
+  required double rootY,
+  required double tipX,
+  required double tipY,
+}) {
+  final dx = (tipX - rootX) * imageWidth;
+  final dy = (tipY - rootY) * imageHeight;
+  return math.sqrt(dx * dx + dy * dy);
+}
+
+/// Shared transform + mirror + clamp painter for image-based custom tails so
+/// manager live preview, canvas, and PNG export are 100% consistent.
+bool paintTransformedImageTail(
+  ui.Canvas canvas,
+  ui.Image img, {
+  required double rootAnchorX,
+  required double rootAnchorY,
+  required double tipAnchorX,
+  required double tipAnchorY,
+  required ui.Offset anchorOrigin,
+  required ui.Offset tipPoint,
+  double widthScaleMultiplier = 1.0,
+  double opacity = 1.0,
+  ui.FilterQuality filterQuality = ui.FilterQuality.medium,
+}) {
+  final srcRoot = ui.Offset(img.width * rootAnchorX, img.height * rootAnchorY);
+  final srcTip = ui.Offset(img.width * tipAnchorX, img.height * tipAnchorY);
+  final srcVec = srcTip - srcRoot;
+  final srcLen = srcVec.distance;
+  if (srcLen < kMinImageTailAnchorPixels) return false;
+  final srcAngle = math.atan2(srcVec.dy, srcVec.dx);
+  final dstVec = tipPoint - anchorOrigin;
+  final dstLen = math.max(6.0, dstVec.distance);
+  final dstAngle = math.atan2(dstVec.dy, dstVec.dx);
+  final scaleLen = (dstLen / srcLen).clamp(0.02, kMaxImageTailLengthScale);
+  final rawScaleW =
+      (scaleLen * widthScaleMultiplier).clamp(0.02, kMaxImageTailWidthScale);
+  final mirrorAcrossSpine = dstVec.dx.abs() > 1e-3 &&
+      ((srcVec.dx >= -1e-3) != (dstVec.dx >= 0));
+  final scaleW = mirrorAcrossSpine ? -rawScaleW : rawScaleW;
+
+  canvas.save();
+  canvas.translate(anchorOrigin.dx, anchorOrigin.dy);
+  canvas.rotate(dstAngle);
+  canvas.scale(scaleLen, scaleW);
+  canvas.rotate(-srcAngle);
+  canvas.translate(-srcRoot.dx, -srcRoot.dy);
+  canvas.drawImage(
+    img,
+    ui.Offset.zero,
+    ui.Paint()
+      ..filterQuality = filterQuality
+      ..isAntiAlias = true
+      ..color = ui.Color.fromARGB(
+        (opacity.clamp(0.0, 1.0) * 255).round(),
+        255,
+        255,
+        255,
+      ),
+  );
+  canvas.restore();
+  return true;
 }

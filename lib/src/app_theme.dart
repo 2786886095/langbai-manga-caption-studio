@@ -448,7 +448,26 @@ ThemeData buildAppTheme() {
     primary: AppColors.pink,
     onPrimary: Colors.white,
     secondary: AppColors.ink,
+    secondaryContainer: AppColors.blush,
+    onSecondaryContainer: AppColors.ink,
     outline: AppColors.line,
+  );
+  final normalizedTextTheme = TextTheme(
+    displayLarge: _uiStyle(fontSize: 32, color: AppColors.ink, wght: 660),
+    displayMedium: _uiStyle(fontSize: 28, color: AppColors.ink, wght: 660),
+    displaySmall: _uiStyle(fontSize: 24, color: AppColors.ink, wght: 660),
+    headlineLarge: _uiStyle(fontSize: 24, color: AppColors.ink, wght: 660),
+    headlineMedium: _uiStyle(fontSize: 21, color: AppColors.ink, wght: 660),
+    headlineSmall: _uiStyle(fontSize: 18, color: AppColors.ink, wght: 660),
+    titleLarge: _uiStyle(fontSize: 20, color: AppColors.ink, wght: 660),
+    titleMedium: _uiStyle(fontSize: 15, color: AppColors.ink, wght: 660),
+    titleSmall: _uiStyle(fontSize: 13.5, color: AppColors.ink, wght: 600),
+    bodyLarge: _uiStyle(fontSize: 14.5, height: 1.4, color: AppColors.ink, wght: 480),
+    bodyMedium: _uiStyle(fontSize: 14, height: 1.4, color: AppColors.ink, wght: 480),
+    bodySmall: _uiStyle(fontSize: 12, height: 1.35, color: AppColors.muted, wght: 480),
+    labelLarge: _uiStyle(fontSize: 13.5, wght: 600),
+    labelMedium: _uiStyle(fontSize: 12, wght: 600),
+    labelSmall: _uiStyle(fontSize: 11, wght: 480),
   );
   return ThemeData(
     useMaterial3: true,
@@ -471,33 +490,13 @@ ThemeData buildAppTheme() {
         TargetPlatform.linux: _InstantPageTransitionsBuilder(),
       },
     ),
-    textTheme: TextTheme(
-      displayLarge: _uiStyle(fontSize: 32, color: AppColors.ink, wght: 660),
-      displayMedium: _uiStyle(fontSize: 28, color: AppColors.ink, wght: 660),
-      displaySmall: _uiStyle(fontSize: 24, color: AppColors.ink, wght: 660),
-      headlineLarge: _uiStyle(fontSize: 24, color: AppColors.ink, wght: 660),
-      headlineMedium: _uiStyle(fontSize: 21, color: AppColors.ink, wght: 660),
-      headlineSmall: _uiStyle(fontSize: 18, color: AppColors.ink, wght: 660),
-      titleLarge: _uiStyle(fontSize: 20, color: AppColors.ink, wght: 660),
-      titleMedium: _uiStyle(fontSize: 15, color: AppColors.ink, wght: 660),
-      titleSmall: _uiStyle(fontSize: 13.5, color: AppColors.ink, wght: 600),
-      bodyLarge: _uiStyle(fontSize: 14.5, height: 1.4, color: AppColors.ink, wght: 480),
-      bodyMedium: _uiStyle(fontSize: 14, height: 1.4, color: AppColors.ink, wght: 480),
-      bodySmall: _uiStyle(fontSize: 12, height: 1.35, color: AppColors.muted, wght: 480),
-      labelLarge: _uiStyle(fontSize: 13.5, wght: 600),
-      labelMedium: _uiStyle(fontSize: 12, wght: 600),
-      labelSmall: _uiStyle(fontSize: 11, wght: 480),
+    textTheme: normalizedTextTheme,
+    primaryTextTheme: normalizedTextTheme.apply(
+      bodyColor: scheme.onPrimary,
+      displayColor: scheme.onPrimary,
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: ButtonStyle(
-        backgroundColor: WidgetStateProperty.resolveWith(
-          (states) => states.contains(WidgetState.disabled)
-              ? AppColors.line
-              : states.contains(WidgetState.pressed)
-                  ? AppColors.pinkPressed
-                  : AppColors.pink,
-        ),
-        foregroundColor: const WidgetStatePropertyAll(Colors.white),
         elevation: const WidgetStatePropertyAll(0),
         shape: WidgetStatePropertyAll(
           RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),

@@ -11,10 +11,15 @@ import 'image_decoder.dart';
 import 'models.dart';
 
 class RenderedExportImage {
-  const RenderedExportImage({required this.fileName, required this.bytes});
+  const RenderedExportImage({
+    required this.fileName,
+    required this.bytes,
+    this.fontWarnings = const [],
+  });
 
   final String fileName;
   final Uint8List bytes;
+  final List<String> fontWarnings;
 }
 
 final RegExp _legacyReservedWinName = RegExp(
@@ -235,18 +240,51 @@ Future<RenderedExportImage> renderPageForExport(
   bool numbered = true,
   String? fileNameOverride,
   FrozenCustomStyleSnapshot? frozenStyles,
+  bool strictFonts = false,
+  FontLibrary? fontLibrary,
 }) async {
   Future<RenderedExportImage> renderBody() async {
     ui.Image? originalImage;
     ui.Picture? picture;
     ui.Image? image;
     PagePainter? painter;
+    final fontWarnings = <String>[];
+    final fonts = fontLibrary ?? FontLibrary.instance;
     try {
       if (page.placements.isNotEmpty) {
         try {
-          await FontLibrary.instance.ensureFallbackFontsLoaded();
-        } catch (_) {
-          // Fallback preloading is best-effort in stripped test environments.
+          await fonts.ensureFallbackFontsLoaded();
+          // Aggregate text from ALL bubbles sharing each font key so defective
+          // glyphs or Korean/CJK characters in later bubbles are never skipped.
+          final combinedByFont = <(String, String?), StringBuffer>{};
+          for (final bubble in page.placements) {
+            final fontKey = (bubble.fontFamily, bubble.fontAssetId);
+            final buf = combinedByFont.putIfAbsent(fontKey, StringBuffer.new);
+            buf.write(bubble.caption.text);
+          }
+          for (final entry in combinedByFont.entries) {
+            final res = await fonts.resolve(
+              entry.key.$1,
+              assetId: entry.key.$2,
+              text: entry.value.toString(),
+            );
+            if (res.missingFont || res.error != null) {
+              final detail = res.error != null
+                  ? '字体「${entry.key.$1}」注册/加载失败：${res.error}'
+                  : '字体「${entry.key.$1}」缺失，将临时使用兜底字体';
+              fontWarnings.add(detail);
+              if (strictFonts) {
+                throw StateError('第 ${index + 1} 页导出中止：$detail');
+              }
+            } else if (res.missingGlyphs.isNotEmpty) {
+              fontWarnings.add(
+                '字体「${entry.key.$1}」缺少 ${res.missingGlyphs.length} 个字形',
+              );
+            }
+          }
+        } catch (error) {
+          if (strictFonts) rethrow;
+          // Font preloading is best-effort in stripped test environments.
         }
       }
       if (frozenStyles == null) {
@@ -273,6 +311,7 @@ Future<RenderedExportImage> renderPageForExport(
           ],
         };
         if (customTailIds.isNotEmpty) {
+          await CustomTailLibrary.instance.ensureLoaded();
           await CustomTailLibrary.instance.ensureDecodedIds(customTailIds);
         }
       }
@@ -309,6 +348,7 @@ Future<RenderedExportImage> renderPageForExport(
       return RenderedExportImage(
         fileName: resolvedName,
         bytes: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+        fontWarnings: List<String>.unmodifiable(fontWarnings),
       );
     } finally {
       painter?.releaseLayouts();

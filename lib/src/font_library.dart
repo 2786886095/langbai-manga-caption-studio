@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 
@@ -12,7 +13,8 @@ import 'font_engine_data.dart';
 import 'models.dart' show defaultBubbleFontFamily;
 import 'text_layout_service.dart';
 
-export 'font_metadata.dart' show SfntFontMetadata, inspectFont;
+export 'font_metadata.dart'
+    show SfntFontMetadata, inspectFont, inspectFontAsync;
 
 String fontAssetIdForBytes(Uint8List bytes) =>
     'sha256:${crypto.sha256.convert(bytes)}:face0';
@@ -151,20 +153,23 @@ class FontLibrary extends ChangeNotifier {
   final Map<String, SfntFontMetadata> _fallbackMetadata = {};
   final Map<String, FontAsset> _assets = {};
   final Map<String, String> _encodedBytesCache = {};
-  final Map<String, Future<FontAsset?>> _pendingAssets = {};
+  final Map<String, (Future<FontAsset?>, Zone)> _pendingAssets = {};
   final Map<String, String> _aliases = {};
   final Set<String> _registered = {};
-  final Map<String, Future<void>> _registrations = {};
+  final Map<String, (Future<void>, Zone)> _registrations = {};
   final Map<String, String> _runtimeContent = {};
   final Map<String, Map<String, dynamic>> _preferences = {};
   final Set<String> _pendingLegacyMigrationIds = {};
   bool _loaded = false;
   bool _fallbackFontsLoaded = false;
-  Future<void>? _loading;
-  Future<void>? _fallbackLoadingFuture;
+  bool _extendedFallbackLoaded = false;
+  (Future<void>, Zone)? _loading;
+  (Future<void>, Zone)? _fallbackLoadingFuture;
+  (Future<void>, Zone)? _extendedFallbackFuture;
   Future<void> _operations = Future.value();
   bool get isLoaded => _loaded;
   bool get fallbackFontsLoaded => _fallbackFontsLoaded;
+  bool get extendedFallbackLoaded => _extendedFallbackLoaded;
   bool isRegistered(String family) => _registered.contains(family);
   List<FontRecord> get records => List.unmodifiable(_records.values);
   List<FontRecord> get fallbackRecords => List.unmodifiable(_fallbackRecords);
@@ -177,13 +182,23 @@ class FontLibrary extends ChangeNotifier {
 
   Future<void> load() {
     if (_loaded) return Future.value();
-    return _loading ??= _load().whenComplete(() => _loading = null);
+    final existing = _loading;
+    if (existing != null && identical(existing.$2, Zone.current)) {
+      return existing.$1;
+    }
+    late final Future<void> future;
+    final zone = Zone.current;
+    future = _load().whenComplete(() {
+      if (identical(_loading?.$1, future)) _loading = null;
+    });
+    _loading = (future, zone);
+    return future;
   }
 
   Future<void> _load() async {
-    final manifest =
-        jsonDecode(await _bundle.loadString('assets/fonts/fonts_manifest.json'))
-            as Map<String, dynamic>;
+    final manifest = jsonDecode(
+      await _bundle.loadString('assets/fonts/fonts_manifest.json', cache: false),
+    ) as Map<String, dynamic>;
     final saved = await _storage.read();
     final builtins = <String, FontRecord>{};
     for (final item
@@ -259,6 +274,16 @@ class FontLibrary extends ChangeNotifier {
     _fallbackRecords
       ..clear()
       ..addAll(fallbacks);
+    _builtInRecords
+      ..clear()
+      ..addAll(builtins);
+    _builtInByRuntimeFamily.clear();
+    _builtInByName.clear();
+    for (final record in builtins.values) {
+      _builtInByRuntimeFamily[record.runtimeFamily] = record;
+      _builtInByName[record.displayName] = record;
+      _builtInByName[record.metadataFamily] = record;
+    }
     _records.addAll(builtins);
     for (final entry in imported.entries) {
       if (!builtins.containsKey(entry.key)) {
@@ -268,10 +293,17 @@ class FontLibrary extends ChangeNotifier {
     for (final entry in _records.entries.toList()) {
       final prefs = _preferences[entry.key];
       if (prefs != null) {
-        _records[entry.key] = entry.value.copyWith(
+        final updated = entry.value.copyWith(
             favorite: prefs['favorite'] == true,
             lastUsedAt:
                 DateTime.tryParse(prefs['lastUsedAt']?.toString() ?? ''));
+        _records[entry.key] = updated;
+        if (updated.source == FontSource.builtIn) {
+          _builtInRecords[entry.key] = updated;
+          _builtInByRuntimeFamily[updated.runtimeFamily] = updated;
+          _builtInByName[updated.displayName] = updated;
+          _builtInByName[updated.metadataFamily] = updated;
+        }
       }
     }
     _rebuildSecondaryIndex();
@@ -280,36 +312,83 @@ class FontLibrary extends ChangeNotifier {
     notifyListeners();
   }
 
+  final Map<String, FontRecord> _builtInRecords = <String, FontRecord>{};
+  final Map<String, FontRecord> _builtInByRuntimeFamily =
+      <String, FontRecord>{};
+  final Map<String, FontRecord> _builtInByName = <String, FontRecord>{};
   final Map<String, FontRecord> _secondaryIndex = <String, FontRecord>{};
   final LinkedHashMap<(String, String), FontResolution> _resolutionCache =
       LinkedHashMap<(String, String), FontResolution>();
   static const int _maxResolutionCacheEntries = 192;
 
+  bool _isReservedBuiltInName(String key) =>
+      _builtInByRuntimeFamily.containsKey(key) ||
+      _builtInByName.containsKey(key);
+
   void _indexRecord(FontRecord record) {
-    _secondaryIndex[record.runtimeFamily] = record;
-    _secondaryIndex[record.displayName] = record;
-    _secondaryIndex[record.metadataFamily] = record;
+    if (record.source == FontSource.builtIn) {
+      _builtInRecords[record.id] = record;
+      _builtInByRuntimeFamily[record.runtimeFamily] = record;
+      _builtInByName[record.displayName] = record;
+      _builtInByName[record.metadataFamily] = record;
+      _secondaryIndex[record.runtimeFamily] = record;
+      _secondaryIndex[record.displayName] = record;
+      _secondaryIndex[record.metadataFamily] = record;
+      return;
+    }
+    if (!_isReservedBuiltInName(record.runtimeFamily)) {
+      _secondaryIndex[record.runtimeFamily] = record;
+    }
+    if (!_isReservedBuiltInName(record.displayName)) {
+      _secondaryIndex[record.displayName] = record;
+    }
+    if (!_isReservedBuiltInName(record.metadataFamily)) {
+      _secondaryIndex[record.metadataFamily] = record;
+    }
   }
 
   void _rebuildSecondaryIndex() {
     _secondaryIndex.clear();
+    // Index built-ins first so imported/project fonts can never shadow them.
     for (final record in _records.values) {
-      _indexRecord(record);
+      if (record.source == FontSource.builtIn) _indexRecord(record);
     }
+    for (final record in _records.values) {
+      if (record.source != FontSource.builtIn) _indexRecord(record);
+    }
+  }
+
+  /// Resolves strictly among bundled manifest built-in fonts (by asset ID,
+  /// runtime family, display name, or metadata family). User-imported fonts
+  /// can never shadow or hijack built-in lookup.
+  FontRecord? builtInRecordFor(String value) {
+    return _builtInRecords[value] ??
+        _builtInByRuntimeFamily[value] ??
+        _builtInByName[value];
   }
 
   FontRecord? recordFor(String value) {
     final direct = _records[value] ?? _records[_aliases[value]];
     if (direct != null) return direct;
+    final builtIn = _builtInByRuntimeFamily[value];
+    if (builtIn != null && _records[builtIn.id] == builtIn) return builtIn;
     final indexed = _secondaryIndex[value];
     if (indexed != null && _records[indexed.id] == indexed) return indexed;
+    FontRecord? nonBuiltInMatch;
     for (final record in _records.values) {
       if (record.runtimeFamily == value ||
           record.displayName == value ||
           record.metadataFamily == value) {
-        _indexRecord(record);
-        return record;
+        if (record.source == FontSource.builtIn) {
+          _indexRecord(record);
+          return record;
+        }
+        nonBuiltInMatch ??= record;
       }
+    }
+    if (nonBuiltInMatch != null) {
+      _indexRecord(nonBuiltInMatch);
+      return nonBuiltInMatch;
     }
     return null;
   }
@@ -322,18 +401,18 @@ class FontLibrary extends ChangeNotifier {
       return FontAsset(record, cached.bytes, cached.metadata);
     }
     final inFlight = _pendingAssets[record.id];
-    if (inFlight != null) {
-      final resolved = await inFlight;
+    if (inFlight != null && identical(inFlight.$2, Zone.current)) {
+      final resolved = await inFlight.$1;
       if (resolved == null) return null;
       return FontAsset(
           _records[record.id] ?? record, resolved.bytes, resolved.metadata);
     }
     final future = _loadAndRegisterAsset(record);
-    _pendingAssets[record.id] = future;
+    _pendingAssets[record.id] = (future, Zone.current);
     try {
       return await future;
     } finally {
-      if (identical(_pendingAssets[record.id], future)) {
+      if (identical(_pendingAssets[record.id]?.$1, future)) {
         _pendingAssets.remove(record.id);
       }
     }
@@ -355,10 +434,19 @@ class FontLibrary extends ChangeNotifier {
         throw const FormatException('字体SHA256校验失败，未载入。');
       }
       bytes = bytes.asUnmodifiableView();
-      asset = FontAsset(record, bytes, inspectFont(bytes));
+      asset = FontAsset(record, bytes, await inspectFontAsync(bytes));
     }
     await _ensureRegistered(record.runtimeFamily, asset.bytes, record.id);
     _assets[asset.id] = asset;
+    if (record.source == FontSource.builtIn &&
+        record.runtimeFamily == 'LXGW WenKai' &&
+        !_fallbackMetadata.containsKey('LXGW WenKai')) {
+      _fallbackMetadata['LXGW WenKai'] = asset.metadata;
+      _extendedFallbackLoaded = true;
+      _resolutionCache.clear();
+      clearTextLayoutCache();
+      notifyListeners();
+    }
     return FontAsset(_records[record.id] ?? record, asset.bytes, asset.metadata);
   }
 
@@ -369,17 +457,23 @@ class FontLibrary extends ChangeNotifier {
     }
     if (_registered.contains(family)) return;
     final pending = _registrations[family];
-    if (pending != null) return pending;
+    if (pending != null && identical(pending.$2, Zone.current)) {
+      return pending.$1;
+    }
     final future = _registrar(family, bytes);
     _runtimeContent[family] = id;
-    _registrations[family] = future;
+    _registrations[family] = (future, Zone.current);
     try {
       await future;
       _registered.add(family);
       clearTextLayoutCache();
     } finally {
-      _registrations.remove(family);
-      if (!_registered.contains(family)) _runtimeContent.remove(family);
+      if (identical(_registrations[family]?.$1, future)) {
+        _registrations.remove(family);
+      }
+      if (!_registered.contains(family) && !_registrations.containsKey(family)) {
+        _runtimeContent.remove(family);
+      }
     }
   }
 
@@ -403,22 +497,25 @@ class FontLibrary extends ChangeNotifier {
   Future<FontAsset> ensureRegisteredAsset(Uint8List bytes,
       {String? expectedId, String? displayName, String? runtimeFamily}) async {
     final stableBytes = Uint8List.fromList(bytes).asUnmodifiableView();
-    final metadata = inspectFont(stableBytes);
     final hash = crypto.sha256.convert(stableBytes).toString();
     final id = 'sha256:$hash:face0';
     if (expectedId != null && expectedId != id) {
       throw const FormatException('项目字体SHA256与素材ID不一致，未载入。');
     }
+    final existingAsset = _assets[id];
+    final metadata = existingAsset?.metadata ?? await inspectFontAsync(stableBytes);
     final record = _recordForBytes(stableBytes, metadata, FontSource.project,
         displayName: displayName,
         runtimeFamily: runtimeFamily,
         precomputedHash: hash);
     await _ensureRegistered(record.runtimeFamily, stableBytes, record.id);
     final asset = FontAsset(record, stableBytes, metadata);
-    _aliases[record.runtimeFamily] = id;
+    if (!_isReservedBuiltInName(record.runtimeFamily)) {
+      _aliases[record.runtimeFamily] = id;
+    }
     _records.putIfAbsent(id, () => record);
     _assets.putIfAbsent(id, () => asset);
-    _indexRecord(record);
+    _indexRecord(_records[id]!);
     _resolutionCache.clear();
     clearTextLayoutCache();
     return asset;
@@ -439,13 +536,13 @@ class FontLibrary extends ChangeNotifier {
         throw const FormatException('仅可导入TTF或OTF字体文件。');
       }
       final stableBytes = Uint8List.fromList(bytes).asUnmodifiableView();
-      final metadata = inspectFont(stableBytes);
       final hash = crypto.sha256.convert(stableBytes).toString();
       final id = 'sha256:$hash:face0';
       final existing = _records[id];
       if (existing != null && existing.source != FontSource.project) {
         return (await getAsset(id))!;
       }
+      final metadata = await inspectFontAsync(stableBytes);
       final record = _recordForBytes(stableBytes, metadata, FontSource.imported,
           fileName: fileName, precomputedHash: hash);
       final asset = FontAsset(record, stableBytes, metadata);
@@ -548,15 +645,41 @@ class FontLibrary extends ChangeNotifier {
     });
   }
 
+  SfntFontMetadata? cachedMetadataFor(
+    String requestedFamily, {
+    String? assetId,
+  }) {
+    final record = (assetId != null && assetId.isNotEmpty
+            ? recordFor(assetId)
+            : null) ??
+        recordFor(requestedFamily);
+    if (record != null) {
+      return _assets[record.id]?.metadata ??
+          _fallbackMetadata[record.runtimeFamily];
+    }
+    return _fallbackMetadata[requestedFamily];
+  }
+
   Future<void> ensureFallbackFontsLoaded() {
     if (_fallbackFontsLoaded) return Future.value();
-    return _fallbackLoadingFuture ??=
-        _loadFallbackFonts().whenComplete(() => _fallbackLoadingFuture = null);
+    final existing = _fallbackLoadingFuture;
+    if (existing != null && identical(existing.$2, Zone.current)) {
+      return existing.$1;
+    }
+    late final Future<void> future;
+    final zone = Zone.current;
+    future = _loadFallbackFonts().whenComplete(() {
+      if (identical(_fallbackLoadingFuture?.$1, future)) {
+        _fallbackLoadingFuture = null;
+      }
+    });
+    _fallbackLoadingFuture = (future, zone);
+    return future;
   }
 
   Future<void> _loadFallbackFonts() async {
     await load();
-    final noto = recordFor(defaultBubbleFontFamily);
+    final noto = builtInRecordFor(defaultBubbleFontFamily);
     final targets = <FontRecord>[
       if (noto != null) noto,
       ..._fallbackRecords,
@@ -597,7 +720,7 @@ class FontLibrary extends ChangeNotifier {
             if (fontAssetIdForBytes(bytes) != record.id) {
               throw const FormatException('兜底字体SHA256校验失败，未载入。');
             }
-            final metadata = inspectFont(bytes);
+            final metadata = await inspectFontAsync(bytes);
             await _ensureRegistered(record.runtimeFamily, bytes, record.id);
             _fallbackMetadata[record.runtimeFamily] = metadata;
             changed = true;
@@ -617,37 +740,173 @@ class FontLibrary extends ChangeNotifier {
     }
   }
 
+  /// Lazily loads LXGW WenKai (full Korean Hangul + extended CJK) into
+  /// `_fallbackMetadata` only when a bubble or export actually needs glyphs
+  /// absent from Noto Sans SC + the lightweight symbol/emoji fallbacks.
+  Future<void> ensureExtendedCjkFallbackLoaded() {
+    if (_extendedFallbackLoaded) return Future.value();
+    final existing = _extendedFallbackFuture;
+    if (existing != null && identical(existing.$2, Zone.current)) {
+      return existing.$1;
+    }
+    late final Future<void> future;
+    final zone = Zone.current;
+    future = _loadExtendedCjkFallback().whenComplete(() {
+      if (identical(_extendedFallbackFuture?.$1, future)) {
+        _extendedFallbackFuture = null;
+      }
+    });
+    _extendedFallbackFuture = (future, zone);
+    return future;
+  }
+
+  Future<void> _loadExtendedCjkFallback() async {
+    await load();
+    final lxgw = builtInRecordFor('LXGW WenKai');
+    if (lxgw == null) {
+      _extendedFallbackLoaded = true;
+      return;
+    }
+    try {
+      final asset = await getAsset(lxgw.id);
+      if (asset != null) {
+        _fallbackMetadata[lxgw.runtimeFamily] = asset.metadata;
+        _extendedFallbackLoaded = true;
+        _resolutionCache.clear();
+        clearTextLayoutCache();
+        notifyListeners();
+      }
+    } catch (_) {
+      // Allow subsequent calls (e.g. export) to retry transient failures.
+    }
+  }
+
+  SfntFontMetadata? _loadedBuiltInMetadataFor(String family) {
+    final rec = builtInRecordFor(family);
+    if (rec != null) {
+      return _assets[rec.id]?.metadata ?? _fallbackMetadata[rec.runtimeFamily];
+    }
+    return _fallbackMetadata[family];
+  }
+
+  /// Finds a loaded built-in / fallback font family that contains a clean,
+  /// non-defective glyph for [rune], prioritizing [preferredFamily].
+  /// Returns `null` when no loaded built-in font covers [rune].
+  String? findCleanFallbackFamilyForRune(
+    int rune, {
+    String? preferredFamily,
+    String? excludeFamily,
+  }) {
+    bool isClean(SfntFontMetadata? meta) =>
+        meta != null && meta.hasGlyph(rune) && !meta.hasDefectiveOutline(rune);
+
+    if (preferredFamily != null &&
+        preferredFamily.isNotEmpty &&
+        preferredFamily != excludeFamily) {
+      final meta = _loadedBuiltInMetadataFor(preferredFamily);
+      if (isClean(meta)) return preferredFamily;
+    }
+    for (final candidate in const [
+      defaultBubbleFontFamily,
+      'Noto Serif SC',
+      'LXGW WenKai',
+    ]) {
+      if (candidate == excludeFamily || candidate == preferredFamily) continue;
+      if (isClean(_loadedBuiltInMetadataFor(candidate))) return candidate;
+    }
+    for (final entry in _fallbackMetadata.entries) {
+      if (entry.key == excludeFamily) continue;
+      if (isClean(entry.value)) return entry.key;
+    }
+    return null;
+  }
+
   ({List<int> missing, List<int> fallback}) classifyMissingCodePoints(
     SfntFontMetadata primary,
-    String text,
-  ) {
+    String text, {
+    String? primaryFamily,
+    String? primaryAssetId,
+  }) {
     final primaryMissing = primary.missingCodePoints(text);
-    if (primaryMissing.isEmpty) {
+    final defectRunes = <int>[];
+    final seenDefect = <int>{};
+    for (final rune in text.runes) {
+      if (primary.hasInvertedHole(rune) && seenDefect.add(rune)) {
+        defectRunes.add(rune);
+      }
+    }
+    if (primaryMissing.isEmpty && defectRunes.isEmpty) {
       return (missing: const <int>[], fallback: const <int>[]);
     }
-    if (_fallbackMetadata.isEmpty) {
-      return (missing: primaryMissing, fallback: const <int>[]);
-    }
+    final preferredDefect = defectRunes.isNotEmpty
+        ? TextLayoutService.defectFallbackTargetFor(
+            primaryFamily,
+            primaryAssetId,
+          )
+        : null;
     final stillMissing = <int>[];
     final coveredByFallback = <int>[];
+    final seenMissing = <int>{};
+    final seenFallback = <int>{};
+
     for (final rune in primaryMissing) {
       var covered = false;
       for (final meta in _fallbackMetadata.values) {
-        if (meta.hasGlyph(rune)) {
+        if (meta.hasGlyph(rune) && !meta.hasDefectiveOutline(rune)) {
           covered = true;
           break;
         }
       }
       if (covered) {
-        coveredByFallback.add(rune);
+        if (seenFallback.add(rune)) coveredByFallback.add(rune);
       } else {
-        stillMissing.add(rune);
+        if (seenMissing.add(rune)) stillMissing.add(rune);
+      }
+    }
+    for (final rune in defectRunes) {
+      final cleanFamily = findCleanFallbackFamilyForRune(
+        rune,
+        preferredFamily: preferredDefect,
+        excludeFamily: primaryFamily,
+      );
+      if (cleanFamily != null) {
+        if (seenFallback.add(rune)) coveredByFallback.add(rune);
+      } else {
+        if (seenMissing.add(rune)) stillMissing.add(rune);
       }
     }
     return (
       missing: List<int>.unmodifiable(stillMissing),
       fallback: List<int>.unmodifiable(coveredByFallback),
     );
+  }
+
+  /// Single unified readiness check used by [resolve], inspector UI, and
+  /// pickers so warm cache never bypasses extended CJK or defect-repair loading.
+  bool isCachedResolutionReady(
+    FontResolution res, {
+    String? assetId,
+    String text = '',
+  }) {
+    if (res.missingFont) {
+      if (!isRegistered(defaultBubbleFontFamily)) return false;
+      if (text.isEmpty) return true;
+      if (res.missingGlyphs.isEmpty && _fallbackFontsLoaded) return true;
+      return _fallbackFontsLoaded && _extendedFallbackLoaded;
+    }
+    final defectFallback = TextLayoutService.defectFallbackFamilyFor(
+      res.resolvedFamily,
+      assetId: res.asset?.id ?? assetId,
+      text: text,
+      metadata: res.asset?.metadata,
+    );
+    final defectReady = defectFallback == null ||
+        defectFallback == res.resolvedFamily ||
+        isRegistered(defectFallback);
+    final fallbackReady = text.isEmpty ||
+        res.missingGlyphs.isEmpty ||
+        (_fallbackFontsLoaded && _extendedFallbackLoaded);
+    return defectReady && fallbackReady;
   }
 
   FontResolution? resolveCached(
@@ -659,10 +918,23 @@ class FontLibrary extends ChangeNotifier {
     final lookup = assetId ?? requestedFamily;
     final record = recordFor(lookup);
     if (record == null) {
+      final defaultRec = builtInRecordFor(defaultBubbleFontFamily);
+      final defaultAsset = defaultRec == null ? null : _assets[defaultRec.id];
+      if (defaultAsset == null || !isRegistered(defaultBubbleFontFamily)) {
+        return null;
+      }
+      final classified = classifyMissingCodePoints(
+        defaultAsset.metadata,
+        text,
+        primaryFamily: defaultBubbleFontFamily,
+        primaryAssetId: defaultAsset.id,
+      );
       return FontResolution(
         requestedFamily: requestedFamily,
         resolvedFamily: defaultBubbleFontFamily,
         missingFont: true,
+        missingGlyphs: classified.missing,
+        fallbackGlyphs: classified.fallback,
       );
     }
     final asset = _assets[record.id];
@@ -675,7 +947,12 @@ class FontLibrary extends ChangeNotifier {
       _resolutionCache[cacheKey] = cached;
       return cached;
     }
-    final classified = classifyMissingCodePoints(asset.metadata, text);
+    final classified = classifyMissingCodePoints(
+      asset.metadata,
+      text,
+      primaryFamily: asset.runtimeFamily,
+      primaryAssetId: asset.id,
+    );
     final res = FontResolution(
       requestedFamily: requestedFamily,
       resolvedFamily: asset.runtimeFamily,
@@ -691,23 +968,103 @@ class FontLibrary extends ChangeNotifier {
     return res;
   }
 
+  Future<FontResolution> _resolveMissingPrimaryFallback(
+    String requestedFamily,
+    String text, {
+    String? error,
+  }) async {
+    var missingGlyphs = const <int>[];
+    var fallbackGlyphs = const <int>[];
+    try {
+      await ensureFallbackFontsLoaded();
+      final defaultRec = builtInRecordFor(defaultBubbleFontFamily);
+      final defaultAsset =
+          defaultRec != null ? await getAsset(defaultRec.id) : null;
+      if (defaultAsset != null && text.isNotEmpty) {
+        var classified = classifyMissingCodePoints(
+          defaultAsset.metadata,
+          text,
+          primaryFamily: defaultBubbleFontFamily,
+          primaryAssetId: defaultAsset.id,
+        );
+        if (classified.missing.isNotEmpty && !_extendedFallbackLoaded) {
+          await ensureExtendedCjkFallbackLoaded();
+          classified = classifyMissingCodePoints(
+            defaultAsset.metadata,
+            text,
+            primaryFamily: defaultBubbleFontFamily,
+            primaryAssetId: defaultAsset.id,
+          );
+        }
+        missingGlyphs = classified.missing;
+        fallbackGlyphs = classified.fallback;
+      }
+    } catch (_) {
+      // Preserve primary missing/error status even if fallback lookup also fails.
+    }
+    return FontResolution(
+      requestedFamily: requestedFamily,
+      resolvedFamily: defaultBubbleFontFamily,
+      missingFont: true,
+      missingGlyphs: missingGlyphs,
+      fallbackGlyphs: fallbackGlyphs,
+      error: error,
+    );
+  }
+
   Future<FontResolution> resolve(String requestedFamily,
       {String? assetId, String text = ''}) async {
     final fast = resolveCached(requestedFamily, assetId: assetId, text: text);
     if (fast != null &&
-        (_fallbackFontsLoaded || text.isEmpty || fast.missingGlyphs.isEmpty)) {
+        isCachedResolutionReady(fast, assetId: assetId, text: text)) {
       return fast;
     }
     await load();
     try {
       final asset = await getAsset(assetId ?? requestedFamily);
       if (asset != null) {
+        final defectFallback = TextLayoutService.defectFallbackFamilyFor(
+          asset.runtimeFamily,
+          assetId: asset.id,
+          text: text,
+          metadata: asset.metadata,
+        );
+        if (defectFallback != null && defectFallback != asset.runtimeFamily) {
+          final builtInTarget = builtInRecordFor(defectFallback);
+          if (builtInTarget != null) {
+            await getAsset(builtInTarget.id);
+          } else {
+            await getAsset(defectFallback);
+          }
+        }
+        var classified = classifyMissingCodePoints(
+          asset.metadata,
+          text,
+          primaryFamily: asset.runtimeFamily,
+          primaryAssetId: asset.id,
+        );
         if (text.isNotEmpty &&
             !_fallbackFontsLoaded &&
-            asset.metadata.missingCodePoints(text).isNotEmpty) {
+            classified.missing.isNotEmpty) {
           await ensureFallbackFontsLoaded();
+          classified = classifyMissingCodePoints(
+            asset.metadata,
+            text,
+            primaryFamily: asset.runtimeFamily,
+            primaryAssetId: asset.id,
+          );
         }
-        final classified = classifyMissingCodePoints(asset.metadata, text);
+        if (text.isNotEmpty &&
+            classified.missing.isNotEmpty &&
+            !_extendedFallbackLoaded) {
+          await ensureExtendedCjkFallbackLoaded();
+          classified = classifyMissingCodePoints(
+            asset.metadata,
+            text,
+            primaryFamily: asset.runtimeFamily,
+            primaryAssetId: asset.id,
+          );
+        }
         final cacheKey = (asset.record.id, text);
         final res = FontResolution(
             requestedFamily: requestedFamily,
@@ -723,16 +1080,13 @@ class FontLibrary extends ChangeNotifier {
         }
         return res;
       }
-      return FontResolution(
-          requestedFamily: requestedFamily,
-          resolvedFamily: defaultBubbleFontFamily,
-          missingFont: true);
+      return _resolveMissingPrimaryFallback(requestedFamily, text);
     } catch (error) {
-      return FontResolution(
-          requestedFamily: requestedFamily,
-          resolvedFamily: defaultBubbleFontFamily,
-          missingFont: true,
-          error: error.toString());
+      return _resolveMissingPrimaryFallback(
+        requestedFamily,
+        text,
+        error: error.toString(),
+      );
     }
   }
 }

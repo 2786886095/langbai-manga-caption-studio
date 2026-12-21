@@ -12,7 +12,7 @@ The header is exactly three separate lines: `@格式=BCS顺序字幕脚本`, `@�
 - Optional `@字体素材ID` identifies a supplied font asset; optional `@样式ID` links objects to a named style. Preserve known IDs; never fabricate them. Use a readable font display name, not just its runtime hash alias.
 - The final metadata line for each caption is `@正文行数=N`. The next **exactly N lines** are literal visible text, including blank lines, leading/trailing spaces, `@`, `#`, `[图片 …]`, and colons. Count body blanks, not separators between blocks. `N=0` retains an empty bubble. Invalid or unfinished counts prevent application.
 
-Default new text settings: `@字号=200`, `@字号模式=自动适配`, `@文字描边=0`, `@文字描边颜色=#000000`, `@字距=0`, `@对齐=居中`. Use only the user's actual dialogue and assigned colors. Preserve continuous story logic, speaker proximity and reading order; protect faces, hands, props, actions and existing text. Verify every image dimension, rectangle, unique ID and literal line count internally before producing the complete script.
+Default new text settings: `@字号=200`, `@字号模式=自动适配`, `@文字描边=0`, `@文字描边颜色=#000000`, `@字距=0`, `@对齐=居中`. Narration boxes (`@气泡=旁白框`) must default to hugging one of the four image corners (top-left, top-right, bottom-left, or bottom-right edge-aligned safe zone), and each character must keep a consistent `@字体` and `@颜色` across frames. Use only the user's actual dialogue and assigned colors. Preserve continuous story logic, speaker proximity and reading order; protect faces, hands, props, actions and existing text. Verify every image dimension, rectangle, unique ID and literal line count internally before producing the complete script.
 
 ```text
 @格式=BCS顺序字幕脚本
@@ -73,10 +73,10 @@ BCS field names and enum values are protocol tokens. Keep them exactly as shown 
   - `电波气泡` = phone / radio / PA / TV / AI / system voice (chamfered frame + Z-bolt tail; `Noto Sans SC`)
   - `闪光气泡` = sudden shock / epiphany / intense inner jolt (ultra-dense uni-flash needles, no tail; `Ma Shan Zheng`)
   - `柔雾气泡` = memory / tender monologue / dream / romance (pure borderless feathered glow, no tail; `LXGW WenKai`)
-  - `心理气泡` = concrete unspoken thought / scheming / internal aside (plush white cloud + dot trail; `ZCOOL XiaoWei`)
+  - `心理气泡` = concrete unspoken thought / scheming / internal aside (plush white cloud + dot trail; `LXGW WenKai`)
   - `惊喊气泡` = shouting / yelling / urgent warning (taut angular burst spikes + sleek sharp pointer; `ZCOOL QingKe HuangYou`)
   - `暗黑气泡` = menace / killing intent / dark smirk / despair (solid dark-fill negative bubble with white outer rim, auto light text; `Noto Serif SC`)
-  - `颤抖气泡` = fear / sobbing / stuttering / chills / guilt (fluid melting-wave outline + wavy tail; `ZCOOL XiaoWei`)
+  - `颤抖气泡` = fear / sobbing / stuttering / chills / guilt (fluid melting-wave outline + wavy tail; `LXGW WenKai`)
   - `耳语气泡` = whisper / secret / weak fading voice (clean fine dashed outline; `LXGW WenKai`)
   - `对话气泡` = neutral calm spoken dialogue (fallback default; `Noto Sans SC`)
 - Tail values: `左上`, `右上`, `左下`, `右下`
@@ -100,7 +100,7 @@ Understand the complete story, relationships, conflict stage, and each image’s
 Write natural, speakable dialogue appropriate to identity and situation. Characters should discuss immediate people, actions, problems, judgments, and choices rather than recite worldbuilding or themes. Humor may arise from personality, relationships, misunderstanding, stubbornness, self-deprecation, and callbacks. Keep crisis, war, sacrifice, grief, major revelations, and farewells restrained. Avoid mass-produced memes, slogans, polished aphorisms, and repetitive AI punchline templates. Prefer concise lines; split or rewrite long lines. One bubble should carry one main intent. Shouts should be especially brief. Silently read every line and rewrite anything a person would not naturally say here.
 
 [NARRATION]
-Narration must accurately add information the image cannot show: time, location change, resources, front-line change, off-screen knowledge, or causality. It may be denser than dialogue, but must not merely restate visible actions. Do not use narrator jokes, cute object personification, rhetorical questions, or twist punchlines.
+Narration must accurately add information the image cannot show: time, location change, resources, front-line change, off-screen knowledge, or causality. Narration boxes (`@气泡=旁白框`) must default to hugging one of the four image corners (top-left, top-right, bottom-left, or bottom-right edge-aligned safe zone) instead of floating in the center. It may be denser than dialogue, but must not merely restate visible actions. Do not use narrator jokes, cute object personification, rhetorical questions, or twist punchlines.
 
 [VISIBLE TEXT]
 Bubble body lines contain only the actual published text. Never include speaker names, “Narration:”, “Thought:”, image numbers, shot labels, bubble types, or editing notes. Speaker identity must be conveyed by position, bubble style, voice, and fixed text color. Preserve colons that belong to the published sentence, including all text before and after them.
@@ -121,7 +121,7 @@ Use only the exact Chinese protocol values after `@气泡=` (11 mutually exclusi
 For `旁白框`, `柔雾气泡`, `闪光气泡`, and `纯文字`, still supply any legal `@尾巴` value although no tail is rendered. For `纯文字`, the rectangle is a text-layout area, not a visible box. Font, size, color, and line spacing still apply. `@描边` means bubble-outline width, not text stroke; keep it and `@白底透明度` without forcing zero, but both are ignored while rendering plain text.
 
 [TEXT COLORS]
-Keep one fixed six-digit HEX text color for each character in the same identity/state. Use the supplied narration color or `#141518`. Change colors only when the supplied state table says so. Color changes text only; normal framed bubbles keep white fill and black outline, `暗黑气泡` uses solid dark fill with auto-lightened dark text, while plain text has neither. Never invent colors.
+Keep one fixed `@字体` and one fixed six-digit HEX text color (`@颜色`) for each character in the same identity/state across panels. Use the supplied narration font/color or `Noto Serif SC` + `#141518`. Change colors only when the supplied state table says so. Color changes text only; normal framed bubbles keep white fill and black outline, `暗黑气泡` uses solid dark fill with auto-lightened dark text, while plain text has neither. Never invent colors.
 
 [PLACEMENT]
 Read each image’s true pixel dimensions. The top-left is `(0,0)`. Every rectangle must satisfy `x>=0`, `y>=0`, `width>0`, `height>0`, `x+width<=image width`, and `y+height<=image height`.

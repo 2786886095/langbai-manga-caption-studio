@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/painting.dart';
 
 import 'custom_bubble_library.dart';
+import 'font_library.dart';
 import 'models.dart';
 
 class TextLayoutMetrics {
@@ -73,30 +74,328 @@ void _ensureSystemFontsInvalidationHook() {
 class TextLayoutService {
   const TextLayoutService();
 
-  static ui.Color effectiveTextColorFor(BubblePlacement bubble) {
-    // Dark-fill gloom bubbles automatically lift very dark unstroked text to
-    // crisp light ink so default #141518 captions remain 100% legible without
-    // mutating the user's stored fontColorValue.
-    var effectiveTextColor = ui.Color(bubble.fontColorValue);
-    if (bubble.shape == BubbleShape.gloom &&
-        bubble.fillOpacity >= .45 &&
-        effectiveTextColor.computeLuminance() < .24) {
-      final hasLightStroke = bubble.textStrokeWidth >= 1.5 &&
-          ui.Color(bubble.textStrokeColorValue).computeLuminance() > .55;
-      if (!hasLightStroke) {
-        effectiveTextColor = const ui.Color(0xfff5f6fa);
+  static const String _zcoolXiaoWeiAssetId =
+      'sha256:a42b620140f493db42f741351dfbf343c0936d58588ee8004b8b2a218d997ff1:face0';
+  static const String _zcoolXiaoWeiHashPrefix =
+      'BCS_Font_a42b620140f493db42f741351dfbf343c0936d58588ee8004b8b2a218d997ff1';
+  static const String _longCangAssetId =
+      'sha256:e5bf2c3f24ef2327c6f136d8f73e2f9dfdf44896fdbeb35a9515f44777bb91bc:face0';
+  static const String _longCangHashPrefix =
+      'BCS_Font_e5bf2c3f24ef2327c6f136d8f73e2f9dfdf44896fdbeb35a9515f44777bb91bc';
+
+  /// Upstream `ZCOOLXiaoWei-Regular.ttf` contains known defective glyphs:
+  /// - Inverted inner-hole winding producing solid black blocks:
+  ///   回/圃/圄/圊/崮/徊/痼/蛔
+  /// - Wrong/corrupted glyph shapes:
+  ///   灭 (missing top bar, looks like 火), 庭 (drawn with 疒 radical),
+  ///   棘 (drawn identically to 刺).
+  static const Set<int> _zcoolXiaoWeiDefectiveRunes = <int>{
+    0x706D, // 灭
+    0x5EAD, // 庭
+    0x68D8, // 棘
+    0x56DE, // 回
+    0x5703, // 圃
+    0x5704, // 圄
+    0x570A, // 圊
+    0x5D2E, // 崮
+    0x5F8A, // 徊
+    0x75FC, // 痼
+    0x86D4, // 蛔
+  };
+
+  /// Upstream `LongCang-Regular.ttf` draws 柘 (U+67D8) with 扌 like 拓.
+  static const Set<int> _longCangDefectiveRunes = <int>{
+    0x67D8, // 柘
+  };
+
+  static bool _isZcoolXiaoWei(String? family, String? assetId) {
+    if (assetId == _zcoolXiaoWeiAssetId) return true;
+    if (family == null || family.isEmpty) return false;
+    return family == 'ZCOOL XiaoWei' ||
+        family == '站酷小薇' ||
+        family == '站酷小薇体' ||
+        family.startsWith(_zcoolXiaoWeiHashPrefix);
+  }
+
+  static bool _isLongCang(String? family, String? assetId) {
+    if (assetId == _longCangAssetId) return true;
+    if (family == null || family.isEmpty) return false;
+    return family == 'Long Cang' ||
+        family == '龙藏体' ||
+        family.startsWith(_longCangHashPrefix);
+  }
+
+  static String defectFallbackTargetFor(String? family, String? assetId) {
+    final isZcool = _isZcoolXiaoWei(family, assetId);
+    final isLongCang = !isZcool && _isLongCang(family, assetId);
+    var target = isZcool
+        ? 'Noto Serif SC'
+        : isLongCang
+            ? 'LXGW WenKai'
+            : defaultBubbleFontFamily;
+    // Never fall back onto the same family that owns the defective outline.
+    if (target == family) {
+      target = 'LXGW WenKai';
+    }
+    return target;
+  }
+
+  static bool _isPrivateUseRune(int rune) =>
+      (rune >= 0xe000 && rune <= 0xf8ff) ||
+      (rune >= 0xf0000 && rune <= 0xffffd) ||
+      (rune >= 0x100000 && rune <= 0x10fffd);
+
+  static bool _isSequenceJoinerOrModifier(int rune) =>
+      rune == 0x200d || // ZWJ
+      (rune >= 0x0300 && rune <= 0x036f) || // Combining diacritics
+      (rune >= 0xfe00 && rune <= 0xfe0f) || // Variation selectors
+      (rune >= 0xe0020 && rune <= 0xe007f) || // Emoji TAG chars
+      (rune >= 0xe0100 && rune <= 0xe01ef); // IVS
+
+  /// Returns the bundled fallback family that must be preloaded if [text]
+  /// triggers a defective-glyph substitution under [family] / [assetId], or
+  /// `null` when no extra defect-repair font is needed.
+  static String? defectFallbackFamilyFor(
+    String? family, {
+    String? assetId,
+    required String text,
+    SfntFontMetadata? metadata,
+  }) {
+    if (text.isEmpty) return null;
+    final isZcool = _isZcoolXiaoWei(family, assetId);
+    final isLongCang = !isZcool && _isLongCang(family, assetId);
+    for (final rune in text.runes) {
+      final hit = (isZcool && _zcoolXiaoWeiDefectiveRunes.contains(rune)) ||
+          (isLongCang && _longCangDefectiveRunes.contains(rune)) ||
+          (metadata != null && metadata.hasDefectiveOutline(rune));
+      if (hit) {
+        return defectFallbackTargetFor(family, assetId);
       }
     }
-    return effectiveTextColor;
+    return null;
+  }
+
+  /// Builds a caption [TextSpan] that automatically routes known upstream wrong
+  /// glyphs AND dynamically detected TrueType outline defects (inverted-hole
+  /// solid black blocks or empty 0-contour shells on BOTH bundled and
+  /// user-imported fonts) to a verified clean bundled fallback font with
+  /// matched weight. Never substitutes to a fallback that lacks the glyph.
+  static TextSpan buildCaptionTextSpan(
+    String text,
+    TextStyle baseStyle, {
+    String? fontAssetId,
+    SfntFontMetadata? metadata,
+  }) {
+    if (text.isEmpty) {
+      return TextSpan(text: text, style: baseStyle);
+    }
+    final family = baseStyle.fontFamily;
+    final isZcool = _isZcoolXiaoWei(family, fontAssetId);
+    final isLongCang = !isZcool && _isLongCang(family, fontAssetId);
+    final resolvedMeta = metadata ??
+        (family != null && family.isNotEmpty
+            ? FontLibrary.instance
+                .cachedMetadataFor(family, assetId: fontAssetId)
+            : null);
+
+    final preferredFallback = defectFallbackTargetFor(family, fontAssetId);
+    final libraryLoaded = FontLibrary.instance.fallbackFontsLoaded ||
+        FontLibrary.instance.extendedFallbackLoaded;
+
+    String? repairFamilyForRune(int rune) {
+      final knownWrong =
+          (isZcool && _zcoolXiaoWeiDefectiveRunes.contains(rune)) ||
+              (isLongCang && _longCangDefectiveRunes.contains(rune));
+      final dynamicDefect =
+          resolvedMeta != null && resolvedMeta.hasDefectiveOutline(rune);
+      if (!knownWrong && !dynamicDefect) return null;
+
+      // Always verify that the chosen repair font actually covers `rune` cleanly
+      // once fallback metadata is available so we never replace a PUA/rare glyph
+      // with a missing tofu box.
+      final verified = FontLibrary.instance.findCleanFallbackFamilyForRune(
+        rune,
+        preferredFamily: preferredFallback,
+        excludeFamily: family,
+      );
+      if (verified != null) return verified;
+      if (knownWrong) return preferredFallback;
+      if (libraryLoaded) return null;
+      // Before fallback fonts finish loading (e.g. cold startup or pure unit
+      // tests), only speculatively repair non-PUA standard Unicode code points.
+      if (_isPrivateUseRune(rune)) return null;
+      return preferredFallback;
+    }
+
+    TextStyle styleForFallback(String fallbackFamily) {
+      final isVariableFallback = fallbackFamily == defaultBubbleFontFamily ||
+          fallbackFamily == 'Noto Serif SC';
+      final List<ui.FontVariation>? fallbackVariations;
+      if (isZcool && fallbackFamily == 'Noto Serif SC') {
+        // Match ZCOOL XiaoWei's lighter Regular stroke density instead of heavy 600.
+        fallbackVariations = const <ui.FontVariation>[
+          ui.FontVariation('wght', 430),
+        ];
+      } else if (isVariableFallback) {
+        final existingWght = baseStyle.fontVariations
+            ?.where((v) => v.axis == 'wght')
+            .firstOrNull
+            ?.value;
+        final safeWght = existingWght != null && existingWght >= 300
+            ? existingWght.clamp(300.0, 900.0).toDouble()
+            : 600.0;
+        fallbackVariations = <ui.FontVariation>[
+          ui.FontVariation('wght', safeWght),
+        ];
+      } else {
+        fallbackVariations = baseStyle.fontVariations;
+      }
+      return baseStyle.copyWith(
+        fontFamily: fallbackFamily,
+        fontFamilyFallback: appUiFontFamilyFallback,
+        fontWeight: ui.FontWeight.w400,
+        fontVariations: fallbackVariations,
+      );
+    }
+
+    var hasAnyRepair = false;
+    final runes = text.runes.toList(growable: false);
+    final targets = List<String?>.filled(runes.length, null);
+    for (var i = 0; i < runes.length; i++) {
+      final rune = runes[i];
+      if (i > 0 && _isSequenceJoinerOrModifier(rune)) {
+        // Keep ZWJ / variation selectors / TAG / combining marks attached to
+        // the preceding rune's span so grapheme/emoji shaping never splits.
+        targets[i] = targets[i - 1];
+        continue;
+      }
+      final target = repairFamilyForRune(rune);
+      if (target != null) {
+        targets[i] = target;
+        hasAnyRepair = true;
+      }
+    }
+    if (!hasAnyRepair) {
+      return TextSpan(text: text, style: baseStyle);
+    }
+
+    final fallbackStyles = <String, TextStyle>{};
+    final children = <InlineSpan>[];
+    final buffer = StringBuffer();
+    String? currentTarget = targets[0];
+    buffer.writeCharCode(runes[0]);
+    for (var i = 1; i < runes.length; i++) {
+      final nextTarget = targets[i];
+      if (nextTarget != currentTarget) {
+        children.add(TextSpan(
+          text: buffer.toString(),
+          style: currentTarget == null
+              ? null
+              : fallbackStyles.putIfAbsent(
+                  currentTarget,
+                  () => styleForFallback(currentTarget!),
+                ),
+        ));
+        buffer.clear();
+        currentTarget = nextTarget;
+      }
+      buffer.writeCharCode(runes[i]);
+    }
+    if (buffer.isNotEmpty) {
+      children.add(TextSpan(
+        text: buffer.toString(),
+        style: currentTarget == null
+            ? null
+            : fallbackStyles.putIfAbsent(
+                currentTarget,
+                () => styleForFallback(currentTarget!),
+              ),
+      ));
+    }
+    return TextSpan(style: baseStyle, children: children);
+  }
+
+  /// Unified dark-background automatic text contrast rule shared across
+  /// workspace canvas, bubble frame editor preview, and MCP preview.
+  static ui.Color resolveCustomBubbleContrastTextColor({
+    required ui.Color requestedColor,
+    CustomBubbleStyle? customStyle,
+    double instanceFillOpacity = 1.0,
+    int? recipeFillColorOverride,
+    double? recipeFillOpacityOverride,
+    double textStrokeWidth = 0.0,
+    int textStrokeColorValue = 0xff000000,
+  }) {
+    final hasLightStroke = textStrokeWidth >= 1.5 &&
+        ui.Color(textStrokeColorValue).computeLuminance() > .55;
+    if (requestedColor.computeLuminance() >= .24 || hasLightStroke) {
+      return requestedColor;
+    }
+    final safeInstanceOpacity =
+        instanceFillOpacity.isFinite ? instanceFillOpacity.clamp(0.0, 1.0) : 1.0;
+    final recipeFillInt =
+        recipeFillColorOverride ?? customStyle?.recipeFillColorValue;
+    final recipeOpacity =
+        recipeFillOpacityOverride ?? customStyle?.recipeFillOpacity ?? 1.0;
+    final effectiveOpacity = safeInstanceOpacity * recipeOpacity;
+    if (effectiveOpacity < .45) return requestedColor;
+
+    final isDarkRecipe =
+        recipeFillInt != null && ui.Color(recipeFillInt).computeLuminance() < .24;
+    final recText = customStyle?.recommendedTextColorValue;
+    final isDarkImported = customStyle != null &&
+        customStyle.editorRecipe == null &&
+        recipeFillColorOverride == null &&
+        recText != null &&
+        ui.Color(recText).computeLuminance() > .65;
+    if (isDarkRecipe || isDarkImported) {
+      return recText != null && ui.Color(recText).computeLuminance() > .45
+          ? ui.Color(recText)
+          : const ui.Color(0xfff5f6fa);
+    }
+    return requestedColor;
+  }
+
+  static ui.Color effectiveTextColorFor(BubblePlacement bubble) {
+    // Dark-fill gloom or dark custom bubbles automatically lift very dark
+    // unstroked text to crisp light ink so default #141518 captions remain
+    // 100% legible without mutating the user's stored fontColorValue (so
+    // switching back to a white bubble never leaves white-on-white text).
+    final requested = ui.Color(bubble.fontColorValue);
+    final hasLightStroke = bubble.textStrokeWidth >= 1.5 &&
+        ui.Color(bubble.textStrokeColorValue).computeLuminance() > .55;
+    if (requested.computeLuminance() < .24 && !hasLightStroke) {
+      if (bubble.shape == BubbleShape.gloom && bubble.fillOpacity >= .45) {
+        return const ui.Color(0xfff5f6fa);
+      }
+      if (bubble.shape == BubbleShape.custom &&
+          bubble.customBubbleStyleId?.isNotEmpty == true) {
+        final style = CustomBubbleLibrary.instance
+            .styleFor(bubble.customBubbleStyleId);
+        if (style != null) {
+          return resolveCustomBubbleContrastTextColor(
+            requestedColor: requested,
+            customStyle: style,
+            instanceFillOpacity: bubble.fillOpacity,
+            textStrokeWidth: bubble.textStrokeWidth,
+            textStrokeColorValue: bubble.textStrokeColorValue,
+          );
+        }
+      }
+    }
+    return requested;
   }
 
   _TextMetricsKey _metricsKey(BubblePlacement bubble) {
     final isCustom = bubble.shape == BubbleShape.custom;
-    final requestedSize = bubble.textSizeMode == TextSizeMode.fit
-        ? TextStyleLimits.maxFontSize
-        : (bubble.fontSize.isFinite && bubble.fontSize > 0
-            ? bubble.fontSize
-            : TextStyleLimits.maxFontSize);
+    final isEmptyFit = bubble.textSizeMode == TextSizeMode.fit &&
+        bubble.caption.text.trim().isEmpty;
+    final requestedSize =
+        (bubble.textSizeMode == TextSizeMode.fit && !isEmptyFit)
+            ? TextStyleLimits.maxFontSize
+            : (bubble.fontSize.isFinite && bubble.fontSize > 0
+                ? bubble.fontSize
+                : TextStyleLimits.maxFontSize);
     return (
       bubble.caption.text,
       bubble.shape,
@@ -162,35 +461,45 @@ class TextLayoutService {
         : TextStyleLimits.maxFontSize;
     final effectiveTextColor = effectiveTextColorFor(bubble);
 
+    final cachedMeta = FontLibrary.instance.cachedMetadataFor(
+      bubble.fontFamily,
+      assetId: bubble.fontAssetId,
+    );
+    final targetWght = cachedMeta?.recommendedWght(target: 600.0) ?? 600.0;
+
     TextPainter create(double size, {bool stroke = false}) {
       final outline = stroke
           ? (ui.Paint()
             ..color = ui.Color(bubble.textStrokeColorValue)
             ..style = ui.PaintingStyle.stroke
+            ..strokeCap = ui.StrokeCap.round
             ..strokeJoin = ui.StrokeJoin.round
             ..strokeWidth = bubble.textStrokeWidth)
           : null;
+      final baseStyle = TextStyle(
+        color: stroke ? null : effectiveTextColor,
+        foreground: outline,
+        fontFamily: bubble.fontFamily,
+        fontFamilyFallback: bubbleFontFamilyFallbackFor(bubble.fontFamily),
+        fontSize: size,
+        height: bubble.lineHeight,
+        letterSpacing: bubble.letterSpacing,
+        // Drive semi-bold weight through the OpenType `wght` axis while
+        // keeping FontStyle weight at w400 so Skia/FreeType WebGL glyph
+        // atlases never synthesize fake-bold (`FT_Outline_EmboldenXY`)
+        // and clip tall CJK ascenders on variable (usWeightClass 100/200)
+        // or single-face Regular (usWeightClass 400) fonts.
+        fontWeight: ui.FontWeight.w400,
+        fontVariations: <ui.FontVariation>[
+          ui.FontVariation('wght', targetWght),
+        ],
+      );
       return TextPainter(
-        text: TextSpan(
-          text: bubble.caption.text,
-          style: TextStyle(
-            color: stroke ? null : effectiveTextColor,
-            foreground: outline,
-            fontFamily: bubble.fontFamily,
-            fontFamilyFallback: bubbleFontFamilyFallbackFor(bubble.fontFamily),
-            fontSize: size,
-            height: bubble.lineHeight,
-            letterSpacing: bubble.letterSpacing,
-            // Drive semi-bold weight through the OpenType `wght` axis while
-            // keeping FontStyle weight at w400 so Skia/FreeType WebGL glyph
-            // atlases never synthesize fake-bold (`FT_Outline_EmboldenXY`)
-            // and clip tall CJK ascenders on variable (usWeightClass 100/200)
-            // or single-face Regular (usWeightClass 400) fonts.
-            fontWeight: ui.FontWeight.w400,
-            fontVariations: const <ui.FontVariation>[
-              ui.FontVariation('wght', 600),
-            ],
-          ),
+        text: buildCaptionTextSpan(
+          bubble.caption.text,
+          baseStyle,
+          fontAssetId: bubble.fontAssetId,
+          metadata: cachedMeta,
         ),
         textAlign: bubble.textAlign,
         textDirection: ui.TextDirection.ltr,
@@ -215,9 +524,19 @@ class TextLayoutService {
       );
     }
 
-    bool fitsWithMetrics(TextPainter p, List<ui.LineMetrics> lines) =>
-        p.height <= availableHeight + .0001 &&
-        lines.every((line) => line.width <= availableWidth + .0001);
+    bool fitsWithMetrics(TextPainter p, List<ui.LineMetrics> lines, double size) {
+      // When lineHeight < 1.0 (e.g. 0.8), painter.height can shrink below the
+      // actual glyph cap-to-descender span `(lines - 1) * size * lineHeight + size`,
+      // which would let auto-fit inflate a single line up to 1.25x availableHeight.
+      final effectiveHeight = bubble.lineHeight < 1.0 && lines.isNotEmpty
+          ? math.max(
+              p.height,
+              (lines.length - 1) * size * bubble.lineHeight + size,
+            )
+          : p.height;
+      return effectiveHeight <= availableHeight + .0001 &&
+          lines.every((line) => line.width <= availableWidth + .0001);
+    }
 
     final hintKey = (
       bubble.caption.bubbleId.isNotEmpty
@@ -233,12 +552,19 @@ class TextLayoutService {
 
     if (bubble.textSizeMode != TextSizeMode.fit ||
         bubble.caption.text.trim().isEmpty) {
+      final lineCountEstimate = math.max(1, '\n'.allMatches(bubble.caption.text).length + 1);
+      final lineH = math.max(1.0, bubble.lineHeight);
+      final safeEmptyFit =
+          availableHeight / (lineCountEstimate * lineH) * 0.45;
       effectiveSize = bubble.textSizeMode != TextSizeMode.fit
           ? requestedSize
-          : math.min(requestedSize, math.max(TextStyleLimits.minFontSize, availableHeight * 0.45));
+          : math.min(
+              requestedSize,
+              math.max(TextStyleLimits.minFontSize, safeEmptyFit),
+            );
       painter = create(effectiveSize);
       metrics = painter.computeLineMetrics();
-      didFit = fitsWithMetrics(painter, metrics);
+      didFit = fitsWithMetrics(painter, metrics, effectiveSize);
     } else {
       // Warm-start bracketed search: during bubble resize the new fitting size
       // is almost always within a few pixels of the previous frame's result,
@@ -254,7 +580,7 @@ class TextLayoutService {
           hint < TextStyleLimits.maxFontSize) {
         final probe = create(hint);
         final probeMetrics = probe.computeLineMetrics();
-        if (fitsWithMetrics(probe, probeMetrics)) {
+        if (fitsWithMetrics(probe, probeMetrics, hint)) {
           bracketLow = hint;
           bestPainter = probe;
           bestMetrics = probeMetrics;
@@ -263,7 +589,7 @@ class TextLayoutService {
           if (tinyUp > hint) {
             final upProbe = create(tinyUp);
             final upMetrics = upProbe.computeLineMetrics();
-            if (!fitsWithMetrics(upProbe, upMetrics)) {
+            if (!fitsWithMetrics(upProbe, upMetrics, tinyUp)) {
               bracketHigh = tinyUp;
               upProbe.dispose();
             } else {
@@ -279,7 +605,7 @@ class TextLayoutService {
                 );
                 final p = create(next);
                 final m = p.computeLineMetrics();
-                if (fitsWithMetrics(p, m)) {
+                if (fitsWithMetrics(p, m, next)) {
                   bracketLow = next;
                   bestPainter!.dispose();
                   bestPainter = p;
@@ -304,7 +630,7 @@ class TextLayoutService {
             );
             final p = create(next);
             final m = p.computeLineMetrics();
-            if (fitsWithMetrics(p, m)) {
+            if (fitsWithMetrics(p, m, next)) {
               bracketLow = next;
               bestPainter = p;
               bestMetrics = m;
@@ -326,7 +652,7 @@ class TextLayoutService {
             final middle = (low + high) / 2;
             final probe = create(middle);
             final probeMetrics = probe.computeLineMetrics();
-            if (fitsWithMetrics(probe, probeMetrics)) {
+            if (fitsWithMetrics(probe, probeMetrics, middle)) {
               low = middle;
               bestPainter!.dispose();
               bestPainter = probe;
@@ -346,18 +672,18 @@ class TextLayoutService {
         effectiveSize = TextStyleLimits.minFontSize;
         painter = create(effectiveSize);
         metrics = painter.computeLineMetrics();
-        didFit = fitsWithMetrics(painter, metrics);
+        didFit = fitsWithMetrics(painter, metrics, effectiveSize);
       } else {
         effectiveSize = TextStyleLimits.maxFontSize;
         painter = create(effectiveSize);
         metrics = painter.computeLineMetrics();
-        didFit = fitsWithMetrics(painter, metrics);
+        didFit = fitsWithMetrics(painter, metrics, effectiveSize);
         if (!didFit) {
           painter.dispose();
           effectiveSize = TextStyleLimits.minFontSize;
           painter = create(effectiveSize);
           metrics = painter.computeLineMetrics();
-          didFit = fitsWithMetrics(painter, metrics);
+          didFit = fitsWithMetrics(painter, metrics, effectiveSize);
           if (didFit) {
             var coldBestPainter = painter;
             var coldBestMetrics = metrics;
@@ -367,7 +693,7 @@ class TextLayoutService {
               final middle = (low + high) / 2;
               final probe = create(middle);
               final probeMetrics = probe.computeLineMetrics();
-              if (fitsWithMetrics(probe, probeMetrics)) {
+              if (fitsWithMetrics(probe, probeMetrics, middle)) {
                 low = middle;
                 coldBestPainter.dispose();
                 coldBestPainter = probe;

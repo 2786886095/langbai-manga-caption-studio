@@ -14,6 +14,7 @@ import 'custom_tail_library.dart';
 import 'interactive_bubble_guide.dart';
 import 'models.dart';
 import 'text_context_menu.dart';
+import 'text_layout_service.dart';
 
 enum BubbleFrameBaseShape {
   roundedRect,
@@ -255,7 +256,10 @@ void paintBubbleFrameRecipe(
     case BubbleFrameBaseShape.softGlow:
       shapePath = Path()..addOval(inner);
     case BubbleFrameBaseShape.chamfer:
-      final c = inner.shortestSide * (0.08 + recipe.cornerRadius * 0.45);
+      final c = math.min(
+        inner.shortestSide * 0.45,
+        inner.shortestSide * (0.08 + recipe.cornerRadius.clamp(0.0, 0.48) * 0.45),
+      );
       shapePath = Path()
         ..moveTo(inner.left + c, inner.top)
         ..lineTo(inner.right - c, inner.top)
@@ -291,13 +295,32 @@ void paintBubbleFrameRecipe(
 
   if (shapePath != null) {
     if (recipe.shadowBlur > 0.5) {
-      canvas.drawPath(
-        shapePath.shift(Offset(0, 4.0 * scale)),
-        Paint()
-          ..color = Color(recipe.shadowColorValue)
-          ..maskFilter =
-              MaskFilter.blur(BlurStyle.normal, recipe.shadowBlur * scale),
-      );
+      if (recipe.fillOpacity < 0.999) {
+        // Clip shadow strictly outside shapePath so semi-transparent bubbles
+        // are not muddied by their own drop shadow underneath.
+        final exteriorClip = Path()
+          ..fillType = PathFillType.evenOdd
+          ..addRect(bounds.inflate(recipe.shadowBlur * scale * 3.5 + 16))
+          ..addPath(shapePath, Offset.zero);
+        canvas.save();
+        canvas.clipPath(exteriorClip);
+        canvas.drawPath(
+          shapePath.shift(Offset(0, 4.0 * scale)),
+          Paint()
+            ..color = Color(recipe.shadowColorValue)
+            ..maskFilter =
+                MaskFilter.blur(BlurStyle.normal, recipe.shadowBlur * scale),
+        );
+        canvas.restore();
+      } else {
+        canvas.drawPath(
+          shapePath.shift(Offset(0, 4.0 * scale)),
+          Paint()
+            ..color = Color(recipe.shadowColorValue)
+            ..maskFilter =
+                MaskFilter.blur(BlurStyle.normal, recipe.shadowBlur * scale),
+        );
+      }
     }
 
     if (recipe.baseShape == BubbleFrameBaseShape.softGlow) {
@@ -353,16 +376,59 @@ void paintBubbleFrameRecipe(
         final gap = math.max(strokeW * 1.9, 10.0 * scale);
         final insetRect = inner.deflate(gap);
         if (insetRect.width > 12 && insetRect.height > 12) {
-          final r2 = math.max(
-            0.0,
-            inner.shortestSide * recipe.cornerRadius.clamp(0.0, 0.48) - gap * 0.6,
-          );
-          final innerPath = recipe.baseShape == BubbleFrameBaseShape.oval
-              ? (Path()..addOval(insetRect))
-              : (Path()
+          final Path innerPath;
+          switch (recipe.baseShape) {
+            case BubbleFrameBaseShape.oval:
+              innerPath = Path()..addOval(insetRect);
+            case BubbleFrameBaseShape.chamfer:
+              final c2 = math.min(
+                insetRect.shortestSide * 0.45,
+                math.max(
+                  2.0,
+                  insetRect.shortestSide *
+                      (0.08 + recipe.cornerRadius.clamp(0.0, 0.48) * 0.45),
+                ),
+              );
+              innerPath = Path()
+                ..moveTo(insetRect.left + c2, insetRect.top)
+                ..lineTo(insetRect.right - c2, insetRect.top)
+                ..lineTo(insetRect.right, insetRect.top + c2)
+                ..lineTo(insetRect.right, insetRect.bottom - c2)
+                ..lineTo(insetRect.right - c2, insetRect.bottom)
+                ..lineTo(insetRect.left + c2, insetRect.bottom)
+                ..lineTo(insetRect.left, insetRect.bottom - c2)
+                ..lineTo(insetRect.left, insetRect.top + c2)
+                ..close();
+            case BubbleFrameBaseShape.cloud:
+              innerPath = _recipeCloudPath(
+                insetRect,
+                lobes: recipe.detailCount.clamp(8, 28),
+                ampRatio: recipe.detailAmplitude.clamp(0.03, 0.18),
+              );
+            case BubbleFrameBaseShape.burst:
+              innerPath = _recipeBurstPath(
+                inner,
+                spikes: recipe.detailCount.clamp(10, 32),
+                depthRatio: recipe.detailAmplitude.clamp(0.04, 0.22),
+                radialInset: gap + strokeW * 0.5,
+              );
+            case BubbleFrameBaseShape.wavy:
+              innerPath = _recipeWavyPath(
+                insetRect,
+                waves: recipe.detailCount.clamp(8, 28),
+                ampRatio: recipe.detailAmplitude.clamp(0.02, 0.14),
+              );
+            default:
+              final r2 = math.max(
+                0.0,
+                inner.shortestSide * recipe.cornerRadius.clamp(0.0, 0.48) -
+                    gap * 0.6,
+              );
+              innerPath = Path()
                 ..addRRect(
                   RRect.fromRectAndRadius(insetRect, Radius.circular(r2)),
-                ));
+                );
+          }
           canvas.drawPath(
             innerPath,
             strokePaint..strokeWidth = math.max(1.2 * scale, strokeW * 0.58),
@@ -482,19 +548,34 @@ Path _recipeCloudPath(Rect rect, {required int lobes, required double ampRatio})
   return path..close();
 }
 
-Path _recipeBurstPath(Rect rect, {required int spikes, required double depthRatio}) {
+Path _recipeBurstPath(
+  Rect rect, {
+  required int spikes,
+  required double depthRatio,
+  double radialInset = 0.0,
+}) {
   final depth = rect.shortestSide * depthRatio;
   final rx = rect.width / 2;
   final ry = rect.height / 2;
+  // Cap radialInset so inner star stays strictly inside the outer burst at
+  // every tip and valley (zero self-intersection or inner/outer line crossing).
+  final maxSafeInset = math.max(
+    0.0,
+    math.min(rx, ry) - depth - 4.0,
+  );
+  final safeInset = radialInset.clamp(0.0, math.max(0.0, maxSafeInset));
+  final tipExtra = safeInset * 1.18;
+  final valleyExtra = safeInset * 0.96;
   final path = Path();
   final total = spikes * 2;
   for (var i = 0; i < total; i++) {
     final a = i * math.pi * 2 / total - math.pi / 2;
     final isTip = i.isEven;
     final jitter = isTip ? (1.0 - 0.16 * (i % 3) / 2.0) : 1.0;
-    final inset = isTip ? depth * (1.0 - jitter) : depth;
-    final px = rect.center.dx + math.max(2.0, rx - inset) * math.cos(a);
-    final py = rect.center.dy + math.max(2.0, ry - inset) * math.sin(a);
+    final baseInset = isTip ? depth * (1.0 - jitter) : depth;
+    final totalInset = baseInset + (isTip ? tipExtra : valleyExtra);
+    final px = rect.center.dx + math.max(2.0, rx - totalInset) * math.cos(a);
+    final py = rect.center.dy + math.max(2.0, ry - totalInset) * math.sin(a);
     if (i == 0) {
       path.moveTo(px, py);
     } else {
@@ -1049,6 +1130,7 @@ class _BubbleFrameEditorDialogState extends State<_BubbleFrameEditorDialog> {
                                   .clamp(0.0, 1.0),
                             );
                         return Container(
+                          clipBehavior: Clip.antiAlias,
                           decoration: BoxDecoration(
                             color: AppColors.canvas,
                             borderRadius: BorderRadius.circular(12),
@@ -1793,10 +1875,11 @@ class _BubbleFrameEditorCanvasPainter extends CustomPainter {
     );
 
     if (showSampleText && safeRect.width > 12 && safeRect.height > 12) {
-      final fillLum = Color(recipe.fillColorValue).computeLuminance();
-      final textColor = fillLum < 0.25 && recipe.fillOpacity > 0.5
-          ? const Color(0xfff8fafc)
-          : const Color(0xff141518);
+      final textColor = TextLayoutService.resolveCustomBubbleContrastTextColor(
+        requestedColor: const Color(0xff141518),
+        recipeFillColorOverride: recipe.fillColorValue,
+        recipeFillOpacityOverride: recipe.fillOpacity,
+      );
       final tp = TextPainter(
         text: TextSpan(
           text: sampleTitle,

@@ -527,6 +527,9 @@ Map<String, Object?> _encodePlacement(BubblePlacement bubble) => {
       if (bubble.tailBend.abs() > 0.0001) 'tailBend': bubble.tailBend,
       if ((bubble.tailWidth - TextStyleLimits.defaultTailWidth).abs() > 0.0001)
         'tailWidth': bubble.tailWidth,
+      if (bubble.hasExplicitTailLength) 'hasExplicitTailLength': true,
+      if (bubble.hasExplicitTailBend) 'hasExplicitTailBend': true,
+      if (bubble.hasExplicitTailWidth) 'hasExplicitTailWidth': true,
       if (bubble.customBubbleStyleId != null)
         'customBubbleStyleId': bubble.customBubbleStyleId,
       'fontSize': bubble.fontSize,
@@ -1145,6 +1148,9 @@ BubblePlacement _decodePlacement(
       'tailWidth',
       TextStyleLimits.defaultTailWidth,
     ).clamp(TextStyleLimits.minTailWidth, TextStyleLimits.maxTailWidth),
+    hasExplicitTailLength: item['hasExplicitTailLength'] == true,
+    hasExplicitTailBend: item['hasExplicitTailBend'] == true,
+    hasExplicitTailWidth: item['hasExplicitTailWidth'] == true,
     customBubbleStyleId: _nonEmptyCodecString(item['customBubbleStyleId']),
     fontSize: _number(item, 'fontSize', TextStyleLimits.maxFontSize),
     textSizeMode:

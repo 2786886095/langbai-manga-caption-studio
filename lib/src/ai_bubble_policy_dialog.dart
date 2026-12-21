@@ -11,6 +11,7 @@ import 'bubble_frame_editor_dialog.dart';
 import 'bubble_painter.dart';
 import 'custom_bubble_library.dart';
 import 'custom_bubble_manager_dialog.dart';
+import 'custom_tail_library.dart';
 import 'mcp_bridge.dart';
 import 'models.dart';
 import 'text_context_menu.dart';
@@ -21,7 +22,10 @@ Future<AppSettings?> showAiBubblePolicyDialog(
   BuildContext context,
   AppSettings currentSettings,
 ) async {
-  await CustomBubbleLibrary.instance.ensureLoaded();
+  await Future.wait([
+    CustomBubbleLibrary.instance.ensureLoaded(),
+    CustomTailLibrary.instance.ensureLoaded(),
+  ]);
   if (!context.mounted) return null;
   return showDialog<AppSettings>(
     context: context,
@@ -41,6 +45,10 @@ class _AiBubblePolicyDialog extends StatefulWidget {
 }
 
 class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
+  late final Listenable _libraryRevisions = Listenable.merge([
+    CustomBubbleLibrary.instance.revision,
+    CustomTailLibrary.instance.revision,
+  ]);
   late Set<BubbleShape> _allowedBuiltins;
   late Set<String> _allowedCustomIds;
   late bool _customFollowDefault;
@@ -290,9 +298,9 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
       content: SizedBox(
         width: width,
         height: height,
-        child: ValueListenableBuilder<int>(
-          valueListenable: CustomBubbleLibrary.instance.revision,
-          builder: (context, _, __) {
+        child: ListenableBuilder(
+          listenable: _libraryRevisions,
+          builder: (context, _) {
             final customStyles = CustomBubbleLibrary.instance.styles;
             final installedIds = {for (final s in customStyles) s.id};
             final totalAllowed = _allowedBuiltins.length +
@@ -455,10 +463,10 @@ class _AiBubblePolicyDialogState extends State<_AiBubblePolicyDialog> {
                               ),
                               title: Text(
                                 '${style.name}（${style.category}）',
-                                style: const TextStyle(
+                                style: normalizeAppFontStyle(const TextStyle(
                                   fontSize: 13,
                                   fontWeight: FontWeight.w800,
-                                ),
+                                )),
                               ),
                               subtitle: Text(
                                 style.effectiveUsageGuide.isEmpty

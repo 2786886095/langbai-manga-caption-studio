@@ -462,8 +462,8 @@ class _CustomTailManagerDialogState extends State<_CustomTailManagerDialog> {
                       : GridView.builder(
                           gridDelegate:
                               const SliverGridDelegateWithMaxCrossAxisExtent(
-                            maxCrossAxisExtent: 256,
-                            mainAxisExtent: 224,
+                            maxCrossAxisExtent: 288,
+                            mainAxisExtent: 228,
                             crossAxisSpacing: 12,
                             mainAxisSpacing: 12,
                           ),
@@ -494,6 +494,7 @@ class _CustomTailManagerDialogState extends State<_CustomTailManagerDialog> {
                                       Expanded(
                                         child: Container(
                                           width: double.infinity,
+                                          clipBehavior: Clip.antiAlias,
                                           decoration: BoxDecoration(
                                             color: AppColors.paper,
                                             borderRadius:
@@ -518,9 +519,11 @@ class _CustomTailManagerDialogState extends State<_CustomTailManagerDialog> {
                                         style.name,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontSize: 13,
-                                          fontWeight: FontWeight.w800,
+                                        style: normalizeAppFontStyle(
+                                          const TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w800,
+                                          ),
                                         ),
                                       ),
                                       const SizedBox(height: 2),
@@ -1045,6 +1048,8 @@ Future<CustomTailStyle?> _showTailImageConfiguratorDialog(
                                     },
                                     onPanEnd: (_) =>
                                         setDialogState(() => dragging = null),
+                                    onPanCancel: () =>
+                                        setDialogState(() => dragging = null),
                                     child: CustomPaint(
                                       painter: _TailImageAnchorPainter(
                                         image: currentDecoded,
@@ -1217,10 +1222,20 @@ Future<CustomTailStyle?> _showTailImageConfiguratorDialog(
                       final dx = tipX - rootX;
                       final dy = tipY - rootY;
                       final sep = math.sqrt(dx * dx + dy * dy);
-                      if (sep < 0.05) {
+                      final anchorPx = imageTailAnchorPixelDistance(
+                        imageWidth: imgW,
+                        imageHeight: imgH,
+                        rootX: rootX,
+                        rootY: rootY,
+                        tipX: tipX,
+                        tipY: tipY,
+                      );
+                      if (sep < 0.05 || anchorPx < kMinImageTailAnchorPixels) {
                         ScaffoldMessenger.of(dialogContext).showSnackBar(
-                          const SnackBar(
-                            content: Text('尾根与尾尖锚点重合过近，请稍微拉开距离再保存'),
+                          SnackBar(
+                            content: Text(
+                              '尾根与尾尖锚点距离过近（当前 ${anchorPx.toStringAsFixed(1)}px，需至少 ${kMinImageTailAnchorPixels.toStringAsFixed(0)}px），请拉开距离再保存',
+                            ),
                           ),
                         );
                         return;
@@ -1303,30 +1318,17 @@ class _TailBubbleLivePreviewPainter extends CustomPainter {
       math.min(size.height - 10.0, bubbleRect.bottom + 42.0),
     );
 
-    final srcRoot = Offset(image.width * rootX, image.height * rootY);
-    final srcTip = Offset(image.width * tipX, image.height * tipY);
-    final srcVec = srcTip - srcRoot;
-    final srcLen = math.max(1.0, srcVec.distance);
-    final srcAngle = math.atan2(srcVec.dy, srcVec.dx);
-    final dstVec = tipPt - basePt;
-    final dstLen = math.max(8.0, dstVec.distance);
-    final dstAngle = math.atan2(dstVec.dy, dstVec.dx);
-    final scale = dstLen / srcLen;
-
-    canvas.save();
-    canvas.translate(basePt.dx, basePt.dy);
-    canvas.rotate(dstAngle);
-    canvas.scale(scale, scale);
-    canvas.rotate(-srcAngle);
-    canvas.translate(-srcRoot.dx, -srcRoot.dy);
-    canvas.drawImage(
+    paintTransformedImageTail(
+      canvas,
       image,
-      Offset.zero,
-      Paint()
-        ..filterQuality = FilterQuality.medium
-        ..isAntiAlias = true,
+      rootAnchorX: rootX,
+      rootAnchorY: rootY,
+      tipAnchorX: tipX,
+      tipAnchorY: tipY,
+      anchorOrigin: basePt,
+      tipPoint: tipPt,
+      filterQuality: FilterQuality.medium,
     );
-    canvas.restore();
 
     canvas.drawOval(
       bubbleRect,

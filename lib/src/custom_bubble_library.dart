@@ -130,6 +130,23 @@ class CustomBubbleStyle {
   String get effectiveUsageGuide =>
       usageGuide.trim().isNotEmpty ? usageGuide.trim() : description.trim();
 
+  /// Safely parsed `editorRecipe['fillColorValue']`, immune to non-numeric
+  /// external share-bundle payloads.
+  int? get recipeFillColorValue =>
+      _parseRecipeColorInt(editorRecipe?['fillColorValue']);
+
+  /// Safely parsed `editorRecipe['strokeColorValue']`.
+  int? get recipeStrokeColorValue =>
+      _parseRecipeColorInt(editorRecipe?['strokeColorValue']);
+
+  /// Safely parsed and clamped `editorRecipe['fillOpacity']` in `[0.0, 1.0]`.
+  double? get recipeFillOpacity {
+    final raw = editorRecipe?['fillOpacity'];
+    if (raw == null) return null;
+    final parsed = _parseRecipeFiniteDouble(raw);
+    return parsed?.clamp(0.0, 1.0).toDouble();
+  }
+
   bool get isFrameOnly => !supportsTail;
 
   TailStyle get resolvedDefaultTailStyle {
@@ -165,13 +182,14 @@ class CustomBubbleStyle {
     final right = width * rFrac;
     final top = height * tFrac;
     final bottom = height * bFrac;
-    final innerW = (width - left - right - stroke).clamp(0.0001, width);
-    final innerH = (height - top - bottom - stroke).clamp(0.0001, height);
-    return ui.Rect.fromLTWH(
-      left + stroke / 2,
-      top + stroke / 2,
-      innerW.toDouble(),
-      innerH.toDouble(),
+    final baseW = (width - left - right).clamp(0.0001, width).toDouble();
+    final baseH = (height - top - bottom).clamp(0.0001, height).toDouble();
+    final innerW = (baseW - stroke).clamp(0.0001, baseW).toDouble();
+    final innerH = (baseH - stroke).clamp(0.0001, baseH).toDouble();
+    return ui.Rect.fromCenter(
+      center: ui.Offset(left + baseW * 0.5, top + baseH * 0.5),
+      width: innerW,
+      height: innerH,
     );
   }
 
@@ -398,7 +416,7 @@ class CustomBubbleStyle {
           : (json['description']?.toString().trim() ?? ''),
       allowAiUse: json['allowAiUse'] != false,
       editorRecipe: json['editorRecipe'] is Map
-          ? Map<String, dynamic>.from(json['editorRecipe'] as Map)
+          ? sanitizeEditorRecipeMap(json['editorRecipe'] as Map)
           : null,
       bytes: bytes,
       imageWidth: ((json['imageWidth'] as num?)?.toInt() ?? 0).clamp(0, 16384),
@@ -465,6 +483,85 @@ double _clampInset(Object? raw, double fallback, double min, double max) {
   final n = raw is num ? raw.toDouble() : double.tryParse(raw?.toString() ?? '');
   if (n == null || !n.isFinite) return fallback;
   return n.clamp(min, max).toDouble();
+}
+
+int? _parseRecipeColorInt(Object? raw) {
+  if (raw is int) return raw & 0xffffffff;
+  if (raw is num && raw.isFinite) return raw.round() & 0xffffffff;
+  if (raw is String) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    if (trimmed.startsWith('#')) {
+      final hex = trimmed.substring(1);
+      if (hex.length == 6) {
+        final v = int.tryParse(hex, radix: 16);
+        return v == null ? null : (0xff000000 | v);
+      }
+      if (hex.length == 8) {
+        return int.tryParse(hex, radix: 16);
+      }
+      return null;
+    }
+    final asInt = int.tryParse(trimmed);
+    if (asInt != null) return asInt & 0xffffffff;
+    final asDouble = double.tryParse(trimmed);
+    if (asDouble != null && asDouble.isFinite) {
+      return asDouble.round() & 0xffffffff;
+    }
+  }
+  return null;
+}
+
+double? _parseRecipeFiniteDouble(Object? raw) {
+  final n = raw is num ? raw.toDouble() : double.tryParse(raw?.toString() ?? '');
+  return (n != null && n.isFinite) ? n : null;
+}
+
+/// Normalizes an untrusted `editorRecipe` JSON map from share bundles so
+/// downstream layout, painting, export preflight, and MCP preview never throw
+/// `TypeError` on stringified numbers, NaN/Infinity, or invalid color values.
+Map<String, dynamic> sanitizeEditorRecipeMap(Map<dynamic, dynamic> raw) {
+  final out = <String, dynamic>{};
+  for (final entry in raw.entries) {
+    final key = entry.key?.toString();
+    if (key == null || key.isEmpty) continue;
+    final value = entry.value;
+    switch (key) {
+      case 'fillColorValue':
+      case 'strokeColorValue':
+      case 'shadowColorValue':
+        final color = _parseRecipeColorInt(value);
+        if (color != null) out[key] = color;
+      case 'fillOpacity':
+        final d = _parseRecipeFiniteDouble(value);
+        if (d != null) out[key] = d.clamp(0.0, 1.0).toDouble();
+      case 'strokeWidth':
+        final d = _parseRecipeFiniteDouble(value);
+        if (d != null) out[key] = d.clamp(0.0, 40.0).toDouble();
+      case 'cornerRadius':
+        final d = _parseRecipeFiniteDouble(value);
+        if (d != null) out[key] = d.clamp(0.0, 0.5).toDouble();
+      case 'detailCount':
+        final d = _parseRecipeFiniteDouble(value);
+        if (d != null) out[key] = d.round().clamp(4, 64);
+      case 'detailAmplitude':
+        final d = _parseRecipeFiniteDouble(value);
+        if (d != null) out[key] = d.clamp(0.0, 0.4).toDouble();
+      case 'shadowBlur':
+        final d = _parseRecipeFiniteDouble(value);
+        if (d != null) out[key] = d.clamp(0.0, 64.0).toDouble();
+      case 'sparkleAccents':
+        if (value is bool) {
+          out[key] = value;
+        } else if (value is String) {
+          if (value.toLowerCase() == 'true') out[key] = true;
+          if (value.toLowerCase() == 'false') out[key] = false;
+        }
+      default:
+        out[key] = value;
+    }
+  }
+  return out;
 }
 
 int _customBubbleCounter = 0;

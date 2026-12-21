@@ -414,8 +414,8 @@ class _CustomBubbleManagerDialogState
                       : GridView.builder(
                           gridDelegate:
                               SliverGridDelegateWithMaxCrossAxisExtent(
-                            maxCrossAxisExtent: 256,
-                            mainAxisExtent: 238,
+                            maxCrossAxisExtent: 288,
+                            mainAxisExtent: 242,
                             crossAxisSpacing: 12,
                             mainAxisSpacing: 12,
                           ),
@@ -457,6 +457,7 @@ class _CustomBubbleManagerDialogState
                                       Expanded(
                                         child: Container(
                                           width: double.infinity,
+                                          clipBehavior: Clip.antiAlias,
                                           decoration: BoxDecoration(
                                             color: AppColors.paper,
                                             borderRadius:
@@ -490,9 +491,11 @@ class _CustomBubbleManagerDialogState
                                               style.name,
                                               maxLines: 1,
                                               overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                fontSize: 13,
-                                                fontWeight: FontWeight.w800,
+                                              style: normalizeAppFontStyle(
+                                                const TextStyle(
+                                                  fontSize: 13,
+                                                  fontWeight: FontWeight.w800,
+                                                ),
                                               ),
                                             ),
                                           ),
@@ -1485,6 +1488,8 @@ class _CheckerboardImagePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
     const cell = 12.0;
     final light = Paint()..color = const Color(0xfff5f6f8);
     final dark = Paint()..color = const Color(0xffe4e7ec);
@@ -1516,6 +1521,7 @@ class _CheckerboardImagePainter extends CustomPainter {
         );
       },
     );
+    canvas.restore();
   }
 
   @override

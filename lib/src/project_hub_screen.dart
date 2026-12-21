@@ -42,6 +42,7 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
   @override
   void initState() {
     super.initState();
+    AppLocaleController.instance.addListener(_onLocaleChanged);
     McpBridgeController.instance.registerHubHandler(
       _handleHubMcpCommand,
       token: _mcpRegistrationToken,
@@ -51,8 +52,13 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
     _checkUpdates();
   }
 
+  void _onLocaleChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
+    AppLocaleController.instance.removeListener(_onLocaleChanged);
     McpBridgeController.instance.unregisterHubHandler(
       _handleHubMcpCommand,
       token: _mcpRegistrationToken,
@@ -477,7 +483,11 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
                   children: [
                     Expanded(child: message),
                     const SizedBox(width: 16),
-                    SizedBox(width: 190, child: action),
+                    ConstrainedBox(
+                      constraints:
+                          const BoxConstraints(minWidth: 160, maxWidth: 260),
+                      child: action,
+                    ),
                   ],
                 ),
         );
@@ -748,6 +758,30 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
         '${two(local.hour)}:${two(local.minute)}';
   }
 
+  Widget _coverPlaceholder() => Container(
+        width: 96,
+        height: 96,
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        decoration: BoxDecoration(
+          color: AppColors.blush,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(Icons.auto_stories_outlined, color: AppColors.pink),
+            const SizedBox(height: 5),
+            LText(
+              '暂无首图',
+              maxLines: 2,
+              textAlign: TextAlign.center,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: AppColors.muted, fontSize: 10),
+            ),
+          ],
+        ),
+      );
+
   Widget _projectCover(LocalProjectSummary project) {
     final thumbnail = _thumbnailFor(project);
     if (thumbnail != null) {
@@ -762,9 +796,9 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
                 thumbnail,
                 width: 96,
                 height: 96,
-                cacheWidth: 220,
                 fit: BoxFit.cover,
                 gaplessPlayback: true,
+                errorBuilder: (_, __, ___) => _coverPlaceholder(),
               ),
             ),
             Positioned(
@@ -790,25 +824,7 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
         ),
       );
     }
-    return Container(
-      width: 96,
-      height: 96,
-      decoration: BoxDecoration(
-        color: AppColors.blush,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          const Icon(Icons.auto_stories_outlined, color: AppColors.pink),
-          const SizedBox(height: 5),
-          LText(
-            '暂无首图',
-            style: const TextStyle(color: AppColors.muted, fontSize: 10),
-          ),
-        ],
-      ),
-    );
+    return _coverPlaceholder();
   }
 
   @override
@@ -855,6 +871,8 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
                             children: [
                               LText(
                                 '浪白漫画字幕工坊',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
                                   fontSize: 23,
                                   fontWeight: FontWeight.w900,
@@ -862,6 +880,8 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
                               ),
                               LText(
                                 '本地项目 · 图片与字幕不会上传',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
                                   color: AppColors.pink,
                                   fontSize: 12,
@@ -909,37 +929,40 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
                   ? const Center(child: CircularProgressIndicator())
                   : _loadError != null && _projects.isEmpty
                       ? Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 460),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const Icon(Icons.error_outline,
-                                    size: 42, color: AppColors.pink),
-                                const SizedBox(height: 12),
-                                LText(
-                                  '无法读取本地项目列表',
-                                  style: const TextStyle(
-                                      fontSize: 18,
-                                      fontWeight: FontWeight.w800),
-                                ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  _loadError!,
-                                  textAlign: TextAlign.center,
-                                  style: const TextStyle(
-                                      color: AppColors.muted, fontSize: 12),
-                                ),
-                                const SizedBox(height: 16),
-                                FilledButton.icon(
-                                  onPressed: () {
-                                    setState(() => _loading = true);
-                                    _refresh();
-                                  },
-                                  icon: const Icon(Icons.refresh),
-                                  label: LText('重试'),
-                                ),
-                              ],
+                          child: SingleChildScrollView(
+                            padding: const EdgeInsets.all(24),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 460),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.error_outline,
+                                      size: 42, color: AppColors.pink),
+                                  const SizedBox(height: 12),
+                                  LText(
+                                    '无法读取本地项目列表',
+                                    style: const TextStyle(
+                                        fontSize: 18,
+                                        fontWeight: FontWeight.w800),
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    _loadError!,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                        color: AppColors.muted, fontSize: 12),
+                                  ),
+                                  const SizedBox(height: 16),
+                                  FilledButton.icon(
+                                    onPressed: () {
+                                      setState(() => _loading = true);
+                                      _refresh();
+                                    },
+                                    icon: const Icon(Icons.refresh),
+                                    label: LText('重试'),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
                         )
@@ -954,46 +977,49 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
   }
 
   Widget _emptyState() => Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 480),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 82,
-                height: 82,
-                decoration: BoxDecoration(
-                  color: AppColors.blush,
-                  border: Border.all(color: AppColors.line),
-                  borderRadius: BorderRadius.circular(20),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 480),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 82,
+                  height: 82,
+                  decoration: BoxDecoration(
+                    color: AppColors.blush,
+                    border: Border.all(color: AppColors.line),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: const Icon(
+                    Icons.folder_copy_outlined,
+                    size: 38,
+                    color: AppColors.pink,
+                  ),
                 ),
-                child: const Icon(
-                  Icons.folder_copy_outlined,
-                  size: 38,
-                  color: AppColors.pink,
+                const SizedBox(height: 20),
+                LText(
+                  '还没有项目',
+                  style: const TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.w900,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 20),
-              LText(
-                '还没有项目',
-                style: const TextStyle(
-                  fontSize: 24,
-                  fontWeight: FontWeight.w900,
+                const SizedBox(height: 8),
+                LText(
+                  '每个项目独立保存图片、字幕和排版。创建后即可添加图片。',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: AppColors.muted, height: 1.55),
                 ),
-              ),
-              const SizedBox(height: 8),
-              LText(
-                '每个项目独立保存图片、字幕和排版。创建后即可添加图片。',
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: AppColors.muted, height: 1.55),
-              ),
-              const SizedBox(height: 20),
-              FilledButton.icon(
-                onPressed: _createProject,
-                icon: const Icon(Icons.add),
-                label: LText('创建第一个项目'),
-              ),
-            ],
+                const SizedBox(height: 20),
+                FilledButton.icon(
+                  onPressed: _createProject,
+                  icon: const Icon(Icons.add),
+                  label: LText('创建第一个项目'),
+                ),
+              ],
+            ),
           ),
         ),
       );
@@ -1007,7 +1033,7 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
                   ? 2
                   : 1;
           final textScale = MediaQuery.textScalerOf(context).scale(1.0);
-          final cardHeight = (216.0 * textScale.clamp(1.0, 1.35)).ceilToDouble();
+          final cardHeight = (226.0 * textScale.clamp(1.0, 1.45)).ceilToDouble();
           return GridView.builder(
             padding: EdgeInsets.all(compact ? 12 : 24),
             gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -1070,12 +1096,15 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
                             Expanded(
                               child: LText(
                                 project.hasData ? '已有工程内容' : '等待添加图片',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
                                   color: AppColors.muted,
                                   fontSize: 12,
                                 ),
                               ),
                             ),
+                            const SizedBox(width: 8),
                             Text(
                               _updatedLabel(project.updatedAt),
                               style: const TextStyle(
