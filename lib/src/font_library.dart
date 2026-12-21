@@ -1080,7 +1080,6 @@ class FontLibrary extends ChangeNotifier {
         }
         return res;
       }
-      return _resolveMissingPrimaryFallback(requestedFamily, text);
     } catch (error) {
       return _resolveMissingPrimaryFallback(
         requestedFamily,
@@ -1088,5 +1087,6 @@ class FontLibrary extends ChangeNotifier {
         error: error.toString(),
       );
     }
+    return _resolveMissingPrimaryFallback(requestedFamily, text);
   }
 }
