@@ -1,1 +1,5 @@
-Future<String?> invokeDesktopUpdate(String method) async => null;
+Future<String?> invokeDesktopUpdate(
+  String method, [
+  Map<String, Object?>? request,
+]) async =>
+    null;

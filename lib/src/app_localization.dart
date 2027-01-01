@@ -775,12 +775,57 @@ final _dynamicPatterns = <_TranslationPattern>[
     },
   ),
   _TranslationPattern(
-    RegExp(r'^发现 (.+)，当前平台需前往 GitHub 更新$'),
+    RegExp(r'^正在从 (.+) 下载 (.+) · (.+)%$'),
     const {
-      'en': 'Version {1} is available. Update from GitHub on this platform.',
-      'ja': 'バージョン {1} があります。この環境では GitHub から更新してください。',
-      'ko': '버전 {1}을(를) 사용할 수 있습니다. 이 플랫폼에서는 GitHub에서 업데이트하세요.',
-      'zh_TW': '發現 {1}，目前平台需前往 GitHub 更新',
+      'en': 'Downloading {2} from {1} · {3}%',
+      'ja': '{1} から {2} をダウンロード中 · {3}%',
+      'ko': '{1}에서 {2} 다운로드 중 · {3}%',
+      'zh_TW': '正在從 {1} 下載 {2} · {3}%',
+    },
+  ),
+  _TranslationPattern(
+    RegExp(r'^(.+) 已下载并校验完成，可以立即安装(.*)$'),
+    const {
+      'en': '{1} downloaded and verified, ready to install{2}',
+      'ja': '{1} のダウンロードと検証が完了し、インストールできます{2}',
+      'ko': '{1} 다운로드 및 무결성 검증이 완료되어 설치할 수 있습니다{2}',
+      'zh_TW': '{1} 已下載並校驗完成，可以立即安裝{2}',
+    },
+  ),
+  _TranslationPattern(
+    RegExp(r'^发现 (.+)，当前平台需前往 CNB\.cool 更新(.*)$'),
+    const {
+      'en': 'Version {1} is available. Update from CNB.cool on this platform.{2}',
+      'ja': 'バージョン {1} があります。この環境では CNB.cool から更新してください。{2}',
+      'ko': '버전 {1}을(를) 사용할 수 있습니다. 이 플랫폼에서는 CNB.cool에서 업데이트하세요.{2}',
+      'zh_TW': '發現 {1}，目前平台需前往 CNB.cool 更新{2}',
+    },
+  ),
+  _TranslationPattern(
+    RegExp(r'^发现 (.+)，当前平台需前往 GitHub 更新(.*)$'),
+    const {
+      'en': 'Version {1} is available. Update from GitHub on this platform.{2}',
+      'ja': 'バージョン {1} があります。この環境では GitHub から更新してください。{2}',
+      'ko': '버전 {1}을(를) 사용할 수 있습니다. 이 플랫폼에서는 GitHub에서 업데이트하세요.{2}',
+      'zh_TW': '發現 {1}，目前平台需前往 GitHub 更新{2}',
+    },
+  ),
+  _TranslationPattern(
+    RegExp(r'^发现 (.+)，等待你确认下载(.*)$'),
+    const {
+      'en': 'Version {1} found, waiting for download confirmation{2}',
+      'ja': 'バージョン {1} が見つかりました。ダウンロード確認待ちです{2}',
+      'ko': '버전 {1}을(를) 찾았습니다. 다운로드 확인 대기 중입니다{2}',
+      'zh_TW': '發現 {1}，等待你確認下載{2}',
+    },
+  ),
+  _TranslationPattern(
+    RegExp(r'^当前已经是最新版本（已自动切换并记住 (.+)）$'),
+    const {
+      'en': 'You are using the latest version (switched and remembered {1})',
+      'ja': '現在のバージョンは最新です（{1} に自動切替して記憶しました）',
+      'ko': '현재 최신 버전입니다 ({1}(으)로 자동 전환 및 저장됨)',
+      'zh_TW': '目前已是最新版本（已自動切換並記住 {1}）',
     },
   ),
 ];
@@ -1192,6 +1237,72 @@ const _translations = <String, Map<String, String>>{
     'ja': 'GitHub で更新',
     'ko': 'GitHub에서 업데이트',
     'zh_TW': '前往 GitHub 更新',
+  },
+  '前往 CNB.cool': {
+    'en': 'Open CNB.cool',
+    'ja': 'CNB.cool へ',
+    'ko': 'CNB.cool 열기',
+    'zh_TW': '前往 CNB.cool',
+  },
+  '前往 CNB.cool 更新': {
+    'en': 'Update on CNB.cool',
+    'ja': 'CNB.cool で更新',
+    'ko': 'CNB.cool에서 업데이트',
+    'zh_TW': '前往 CNB.cool 更新',
+  },
+  '当前平台请前往 CNB.cool 中国站镜像免登录高速下载最新版本。': {
+    'en':
+        'On this platform, download the latest release from the CNB.cool China mirror without signing in.',
+    'ja': 'この環境では CNB.cool 中国ミラーからログイン不要で最新版をダウンロードできます。',
+    'ko': '이 플랫폼에서는 로그인 없이 CNB.cool 중국 미러에서 최신 버전을 다운로드할 수 있습니다.',
+    'zh_TW': '目前平台請前往 CNB.cool 中國站鏡像免登入高速下載最新版本。',
+  },
+  '更新源': {
+    'en': 'Update source',
+    'ja': '更新ソース',
+    'ko': '업데이트 소스',
+    'zh_TW': '更新來源',
+  },
+  '默认走 GitHub；失败时自动切换另一官方源并记住可用源': {
+    'en':
+        'Defaults to GitHub; automatically switches to the other official mirror on failure and remembers it.',
+    'ja': '既定は GitHub。失敗時はもう一方の公式ミラーへ自動切替して記憶します。',
+    'ko': '기본값은 GitHub이며 실패 시 다른 공식 미러로 자동 전환하고 기억합니다.',
+    'zh_TW': '預設走 GitHub；失敗時自動切換另一官方來源並記住可用來源',
+  },
+  'GitHub 官方源（默认）': {
+    'en': 'GitHub Official (Default)',
+    'ja': 'GitHub 公式（既定）',
+    'ko': 'GitHub 공식 (기본값)',
+    'zh_TW': 'GitHub 官方來源（預設）',
+  },
+  'CNB.cool 中国站镜像（免登录高速）': {
+    'en': 'CNB.cool China Mirror (No login required)',
+    'ja': 'CNB.cool 中国ミラー（ログイン不要・高速）',
+    'ko': 'CNB.cool 중국 미러 (로그인 불필요 · 고속)',
+    'zh_TW': 'CNB.cool 中國站鏡像（免登入高速）',
+  },
+  'CNB.cool 中国站免登录高速下载': {
+    'en': 'CNB.cool China Mirror',
+    'ja': 'CNB.cool 中国ミラー',
+    'ko': 'CNB.cool 중국 미러',
+    'zh_TW': 'CNB.cool 中國站免登入高速下載',
+  },
+  'GitHub Releases': {
+    'en': 'GitHub Releases',
+    'ja': 'GitHub Releases',
+    'ko': 'GitHub Releases',
+    'zh_TW': 'GitHub Releases',
+  },
+  'Windows Setup 版支持双源自动切换、SHA-512 校验与软件内更新；Portable 和其他平台会打开发行页。': {
+    'en':
+        'Windows Setup supports automatic GitHub/CNB.cool failover, SHA-512 verification, and in-app updates. Portable and other platforms open the release page.',
+    'ja':
+        'Windows Setup 版は GitHub / CNB.cool 自動切替・SHA-512 検証・アプリ内更新に対応。Portable と他環境はリリースページを開きます。',
+    'ko':
+        'Windows Setup 버전은 GitHub/CNB.cool 자동 전환, SHA-512 검증 및 앱 내 업데이트를 지원합니다. Portable 및 기타 플랫폼은 릴리스 페이지를 엽니다.',
+    'zh_TW':
+        'Windows Setup 版支援雙源自動切換、SHA-512 校驗與軟體內更新；Portable 和其他平台會開啟發行頁。',
   },
   '当前已经是最新版本': {
     'en': 'You are using the latest version',

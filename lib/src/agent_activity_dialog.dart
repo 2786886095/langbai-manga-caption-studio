@@ -1467,9 +1467,11 @@ class _McpSettingsSectionState extends State<McpSettingsSection> {
                       color: AppColors.pink,
                     ),
                     const SizedBox(width: 6),
-                    LText(
-                      'AI / MCP 外部 Agent 接入',
-                      style: const TextStyle(fontWeight: FontWeight.w900),
+                    Flexible(
+                      child: LText(
+                        'AI / MCP 外部 Agent 接入',
+                        style: const TextStyle(fontWeight: FontWeight.w900),
+                      ),
                     ),
                   ],
                 ),

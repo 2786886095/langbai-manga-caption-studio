@@ -4,10 +4,15 @@ const fs = require('fs/promises');
 const path = require('path');
 const { fileURLToPath } = require('node:url');
 const { createMcpBridge } = require('./mcp-bridge');
+const {
+  GITHUB_RELEASE_PAGE_URL,
+  createDesktopUpdater,
+  normalizeUpdateSource,
+} = require('./updater');
 
-const releasePageUrl = 'https://github.com/2786886095/langbai-manga-caption-studio/releases/latest';
+const releasePageUrl = GITHUB_RELEASE_PAGE_URL;
 const installUpdateSupported = process.platform === 'win32' && !process.env.PORTABLE_EXECUTABLE_FILE;
-let autoUpdater = null;
+let desktopUpdater = null;
 let mainWindow = null;
 let mcpBridge = null;
 let rendererMcpReady = false;
@@ -214,106 +219,39 @@ function waitForRendererMcpReady(timeoutMs = 15000) {
   });
 }
 
-function parseSemverParts(raw) {
-  return String(raw || '')
-    .trim()
-    .replace(/^v/i, '')
-    .split(/[-+]/)[0]
-    .split('.')
-    .map((part) => {
-      const n = Number.parseInt(part, 10);
-      return Number.isFinite(n) ? n : 0;
-    });
-}
-let updateState = {
-  state: 'idle',
-  currentVersion: app.getVersion(),
-  latestVersion: null,
-  progress: 0,
-  releaseUrl: releasePageUrl,
-  installSupported: installUpdateSupported,
-  message: '',
-};
-
-function setUpdateState(changes) {
-  updateState = { ...updateState, ...changes };
-}
-
-async function checkExternalRelease() {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10000);
-    let response;
-    try {
-      response = await fetch(
-        'https://api.github.com/repos/2786886095/langbai-manga-caption-studio/releases/latest',
-        {
-          headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'langbai-manga-caption-studio' },
-          signal: controller.signal,
-        },
+function ensureDesktopUpdater() {
+  if (desktopUpdater) return desktopUpdater;
+  desktopUpdater = createDesktopUpdater({
+    currentVersion: app.getVersion(),
+    installSupported: installUpdateSupported,
+    updatesDir: path.join(app.getPath('userData'), 'updates'),
+    readSettings,
+    saveSettings: async (patch) => queueSettingsOp(async () => {
+      const existing = await readSettings();
+      const merged = {
+        ...existing,
+        ...patch,
+        ...(patch.updateSource !== undefined
+          ? { updateSource: normalizeUpdateSource(patch.updateSource) }
+          : {}),
+      };
+      await atomicWriteWithBackup(
+        path.join(app.getPath('userData'), 'settings.json'),
+        Buffer.from(JSON.stringify(merged, null, 2), 'utf8'),
+        isValidSettingsJson,
       );
-    } finally {
-      clearTimeout(timer);
-    }
-    if (!response.ok) return updateState;
-    const release = await response.json();
-    const latestVersion = String(release.tag_name || '').replace(/^v/i, '');
-    const current = parseSemverParts(app.getVersion());
-    const latest = parseSemverParts(latestVersion);
-    let newer = false;
-    for (let index = 0; index < Math.max(current.length, latest.length); index++) {
-      const currentPart = current[index] || 0;
-      const latestPart = latest[index] || 0;
-      if (latestPart === currentPart) continue;
-      newer = latestPart > currentPart;
-      break;
-    }
-    setUpdateState({
-      state: newer ? 'external' : 'upToDate',
-      latestVersion,
-      releaseUrl: release.html_url || releasePageUrl,
-      installSupported: false,
-    });
-  } catch (error) {
-    setUpdateState({ state: 'idle', message: String(error.message || error) });
-  }
-  return updateState;
+    }),
+    openExternal: (url) => {
+      void shell.openExternal(url);
+    },
+    quitApp: () => app.quit(),
+  });
+  return desktopUpdater;
 }
 
 function configureAutoUpdater() {
-  if (!installUpdateSupported) return;
-  try {
-    ({ autoUpdater } = require('electron-updater'));
-    // Checking stays cheap; the installer downloads only after user consent.
-    autoUpdater.autoDownload = false;
-    autoUpdater.autoInstallOnAppQuit = true;
-    autoUpdater.on('checking-for-update', () => setUpdateState({ state: 'checking', progress: 0 }));
-    autoUpdater.on('update-available', (info) => setUpdateState({
-      state: 'available',
-      latestVersion: info.version,
-      progress: 0,
-    }));
-    autoUpdater.on('update-not-available', (info) => setUpdateState({
-      state: 'upToDate',
-      latestVersion: info.version || app.getVersion(),
-      progress: 0,
-    }));
-    autoUpdater.on('download-progress', (progress) => setUpdateState({
-      state: 'downloading',
-      progress: Number(progress.percent || 0),
-    }));
-    autoUpdater.on('update-downloaded', (info) => setUpdateState({
-      state: 'downloaded',
-      latestVersion: info.version,
-      progress: 100,
-    }));
-    autoUpdater.on('error', (error) => setUpdateState({
-      state: 'error',
-      message: String(error.message || error),
-    }));
-  } catch (error) {
-    setUpdateState({ state: 'error', message: String(error.message || error) });
-  }
+  const updater = ensureDesktopUpdater();
+  void updater.syncSourceFromSettings().catch(() => {});
 }
 
 async function projectDirectory() {
@@ -664,6 +602,7 @@ function isValidSettingsJson(parsed) {
   }
   if (parsed.aiBubblePolicy !== undefined && !isPlainObject(parsed.aiBubblePolicy)) return false;
   if (parsed.exportNaming !== undefined && !isPlainObject(parsed.exportNaming)) return false;
+  if (parsed.updateSource !== undefined && typeof parsed.updateSource !== 'string') return false;
   return true;
 }
 
@@ -3154,6 +3093,11 @@ ipcMain.handle('desktop:save-settings', async (_event, request) => trackSaveTran
     ...(existing.mcpPort !== undefined && incoming.mcpPort === undefined
       ? { mcpPort: existing.mcpPort }
       : {}),
+    ...(incoming.updateSource !== undefined
+      ? { updateSource: normalizeUpdateSource(incoming.updateSource) }
+      : existing.updateSource !== undefined
+        ? { updateSource: normalizeUpdateSource(existing.updateSource) }
+        : {}),
   };
   if (merged.exportDirectory && path.isAbsolute(merged.exportDirectory)) {
     authorizeExportDirectory(merged.exportDirectory);
@@ -3163,6 +3107,9 @@ ipcMain.handle('desktop:save-settings', async (_event, request) => trackSaveTran
     Buffer.from(JSON.stringify(merged, null, 2), 'utf8'),
     isValidSettingsJson,
   );
+  if (desktopUpdater) {
+    void desktopUpdater.syncSourceFromSettings().catch(() => {});
+  }
   return 'ok';
 })));
 
@@ -3240,44 +3187,57 @@ ipcMain.handle('desktop:write-export-image', async (_event, request) => {
   return target;
 });
 
-ipcMain.handle('desktop:check-for-updates', async () => {
-  if (!installUpdateSupported) {
-    return JSON.stringify(await checkExternalRelease());
+ipcMain.handle('desktop:check-for-updates', async (_event, request = {}) => {
+  const updater = ensureDesktopUpdater();
+  const preferredSource = request && typeof request.preferredSource === 'string'
+    ? request.preferredSource
+    : undefined;
+  return JSON.stringify(await updater.checkForUpdates({ preferredSource }));
+});
+
+ipcMain.handle('desktop:get-update-status', async () => {
+  const updater = ensureDesktopUpdater();
+  await updater.syncSourceFromSettings().catch(() => {});
+  return JSON.stringify(updater.getState());
+});
+
+ipcMain.handle('desktop:set-update-source', async (_event, request = {}) => {
+  const updater = ensureDesktopUpdater();
+  const next = await updater.setUpdateSource(request?.source);
+  return JSON.stringify(next);
+});
+
+ipcMain.handle('desktop:download-update', async (_event, request = {}) => {
+  const updater = ensureDesktopUpdater();
+  const current = updater.getState();
+  if (!current.installSupported) {
+    return JSON.stringify(current);
   }
-  if (!autoUpdater) return JSON.stringify(updateState);
-  setUpdateState({ state: 'checking', message: '', progress: 0 });
+  const preferredSource = request && typeof request.preferredSource === 'string'
+    ? request.preferredSource
+    : undefined;
+  void updater.downloadUpdate({ preferredSource }).catch(() => {});
+  return JSON.stringify(updater.getState());
+});
+
+ipcMain.handle('desktop:cancel-update-download', () => {
+  const updater = ensureDesktopUpdater();
+  return JSON.stringify(updater.cancelDownload());
+});
+
+ipcMain.handle('desktop:install-update', async () => {
+  const updater = ensureDesktopUpdater();
   try {
-    await autoUpdater.checkForUpdates();
-  } catch (error) {
-    setUpdateState({ state: 'error', message: String(error.message || error) });
+    return await updater.installUpdate();
+  } catch {
+    return 'error';
   }
-  return JSON.stringify(updateState);
 });
 
-ipcMain.handle('desktop:get-update-status', () => JSON.stringify(updateState));
-
-ipcMain.handle('desktop:download-update', () => {
-  if (!installUpdateSupported || !autoUpdater || updateState.state !== 'available') {
-    return JSON.stringify(updateState);
-  }
-  setUpdateState({ state: 'downloading', message: '', progress: 0 });
-  void autoUpdater.downloadUpdate().catch((error) => {
-    setUpdateState({ state: 'error', message: String(error?.message || error) });
-  });
-  return JSON.stringify(updateState);
-});
-
-ipcMain.handle('desktop:install-update', () => {
-  if (autoUpdater && updateState.state === 'downloaded') {
-    setImmediate(() => autoUpdater.quitAndInstall(false, true));
-    return 'ok';
-  }
-  void shell.openExternal(releasePageUrl);
-  return 'external';
-});
-
-ipcMain.handle('desktop:open-update-page', () => {
-  void shell.openExternal(updateState.releaseUrl || releasePageUrl);
+ipcMain.handle('desktop:open-update-page', (_event, request = {}) => {
+  const updater = ensureDesktopUpdater();
+  const source = request && typeof request.source === 'string' ? request.source : undefined;
+  updater.openUpdatePage(source);
   return 'ok';
 });
 

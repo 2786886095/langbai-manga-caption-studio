@@ -10,15 +10,22 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/2786886095/langbai-manga-caption-studio/releases/latest"><strong>下载已发布版本</strong></a>
+  <a href="https://github.com/2786886095/langbai-manga-caption-studio/releases/latest"><strong>GitHub 最新版下载</strong></a>
   ·
-  <a href="https://2786886095.github.io/langbai-manga-caption-studio/"><strong>打开已发布 Web 在线版</strong></a>
+  <a href="https://cnb.cool/langbai-studio/langbai-manga-caption-studio/-/releases/latest"><strong>CNB.cool 中国站免登录高速下载</strong></a>
+  ·
+  <a href="https://2786886095.github.io/langbai-manga-caption-studio/"><strong>打开 Web 在线版</strong></a>
   ·
   <a href="AI字幕脚本生成指南.md">AI 字幕脚本指南</a>
   ·
   <a href="字幕导入格式规范.md">字幕格式规范</a>
   ·
   <a href="自定义气泡样式导入规范.md">自定义气泡导入规范</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/2786886095/langbai-manga-caption-studio/releases/latest"><img src="https://img.shields.io/badge/下载最新版-GitHub-2563EB?style=for-the-badge&amp;labelColor=2563EB" alt="下载最新版 · GitHub" /></a>
+  <a href="https://cnb.cool/langbai-studio/langbai-manga-caption-studio/-/releases/latest"><img src="https://img.shields.io/badge/中国站免登录高速下载-CNB.cool-059669?style=for-the-badge&amp;labelColor=059669" alt="中国站免登录高速下载 · CNB.cool" /></a>
 </p>
 
 > **1.3.0：编辑工作台重构。** 本次发布增加项目级撤销、固定字号、十种本地字体、BCS v3 和统一保存/导出流程。源码实现、自动测试、平台构建、安装及实机使用是不同证据层次，不能互相替代。Windows Setup 内更新、手机真机和性能指标仍需独立验收。详见[操作指南](docs/commercial-refactor.md)和[设计与交互验证记录](design-qa.md)。
@@ -60,7 +67,7 @@
 | 精准脚本 | 原图像素尺寸、稳定气泡 ID 和矩形坐标；可随时导出整个项目完整 BCS 文本 |
 | 本地工程与成图 | 原图和文字分开编辑，工程备份用于继续修改，PNG 用于阅读；BCS 不包含图片素材 |
 
-编辑和渲染不依赖图片生成服务或字体 CDN。检查软件更新、访问 GitHub，以及用户另行使用外部 AI 服务仍需要网络。Web 本地数据属于当前浏览器和站点存储；清除站点数据或更换浏览器不会自动转移项目。
+编辑和渲染不依赖图片生成服务或字体 CDN。检查软件更新（默认走 GitHub，失败时自动切换至 CNB.cool 中国站免登录镜像并记住可用源）、访问发行页，以及用户另行使用外部 AI 服务仍需要网络。Web 本地数据属于当前浏览器和站点存储；清除站点数据或更换浏览器不会自动转移项目。
 
 ## 统一编辑工作台
 
@@ -165,7 +172,12 @@ v2 兼容导出先提示属性损失；它不记录固定字号模式、字体�
 
 ## 下载与设备验证边界
 
-[GitHub Releases](https://github.com/2786886095/langbai-manga-caption-studio/releases/latest) 是正式版本入口。下面是发布渠道的包形式；提供安装包不表示所有平台真机流程均已验证。
+正式版本双源同步发布，提供一致的安装包与完整性校验清单：
+
+- **海外 / 代理首选（默认）**：[GitHub Releases Latest](https://github.com/2786886095/langbai-manga-caption-studio/releases/latest)
+- **中国大陆直连推荐（免登录高速）**：[CNB.cool 中国站镜像 Latest](https://cnb.cool/langbai-studio/langbai-manga-caption-studio/-/releases/latest)
+
+软件内更新默认走 GitHub，遇到超时、断连、限流或异常网页响应时自动切换至 CNB.cool 中国站镜像并自动记住可用源（亦可在「设置 → 软件与更新 → 更新源」手动切换）。下面是发布渠道的包形式；提供安装包不表示所有平台真机流程均已验证。
 
 | 平台 | 包形式 | 限制与待验证范围 |
 | --- | --- | --- |

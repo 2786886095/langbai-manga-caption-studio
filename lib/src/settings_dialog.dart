@@ -34,6 +34,7 @@ Future<AppSettingsDialogResult?> showAppSettingsDialog(
   var settings = initial;
   var applyToCurrentProject = false;
   var exportNamingTouched = false;
+  var updateSourceTouched = false;
   var saving = false;
   String? saveError;
   final formKey = GlobalKey<FormState>();
@@ -380,7 +381,15 @@ Future<AppSettingsDialogResult?> showAppSettingsDialog(
                       },
                     ),
                     const Divider(height: 28),
-                    const _UpdateSettingsSection(),
+                    _UpdateSettingsSection(
+                      updateSource: settings.updateSource,
+                      onUpdateSourceChanged: (nextSource, {bool userInitiated = false}) {
+                        setDialogState(() {
+                          if (userInitiated) updateSourceTouched = true;
+                          settings = settings.copyWith(updateSource: nextSource);
+                        });
+                      },
+                    ),
                   ],
                 ),
               ),
@@ -425,6 +434,9 @@ Future<AppSettingsDialogResult?> showAppSettingsDialog(
                             askExportLocation: settings.askExportLocation,
                             numberedExportNames: settings.numberedExportNames,
                             exportNaming: mergedExportNaming,
+                            updateSource: updateSourceTouched
+                                ? settings.updateSource
+                                : latest.updateSource,
                           );
                         });
                         AppLocaleController.instance
@@ -469,7 +481,14 @@ Future<AppSettingsDialogResult?> showAppSettingsDialog(
 }
 
 class _UpdateSettingsSection extends StatefulWidget {
-  const _UpdateSettingsSection();
+  const _UpdateSettingsSection({
+    required this.updateSource,
+    required this.onUpdateSourceChanged,
+  });
+
+  final String updateSource;
+  final void Function(String source, {bool userInitiated})
+      onUpdateSourceChanged;
 
   @override
   State<_UpdateSettingsSection> createState() => _UpdateSettingsSectionState();
@@ -479,13 +498,24 @@ class _UpdateSettingsSectionState extends State<_UpdateSettingsSection> {
   Timer? _pollTimer;
   AppUpdateInfo? _info;
   String _currentVersion = '读取中';
+  late String _selectedSource;
   bool _checking = false;
   bool _polling = false;
 
   @override
   void initState() {
     super.initState();
+    _selectedSource = normalizeUpdateSource(widget.updateSource);
     _loadStatus();
+  }
+
+  @override
+  void didUpdateWidget(covariant _UpdateSettingsSection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final normalized = normalizeUpdateSource(widget.updateSource);
+    if (normalized != _selectedSource) {
+      _selectedSource = normalized;
+    }
   }
 
   @override
@@ -507,10 +537,21 @@ class _UpdateSettingsSectionState extends State<_UpdateSettingsSection> {
     }
   }
 
+  Future<void> _changeUpdateSource(String source) async {
+    final normalized = normalizeUpdateSource(source);
+    setState(() => _selectedSource = normalized);
+    widget.onUpdateSourceChanged(normalized, userInitiated: true);
+    final updated = await setAppUpdateSource(normalized);
+    if (!mounted) return;
+    if (updated != null) {
+      _updateInfo(updated);
+    }
+  }
+
   Future<void> _checkForUpdates() async {
     setState(() => _checking = true);
     try {
-      final info = await checkForAppUpdate();
+      final info = await checkForAppUpdate(preferredSource: _selectedSource);
       if (!mounted) return;
       _updateInfo(info);
     } catch (_) {
@@ -522,7 +563,7 @@ class _UpdateSettingsSectionState extends State<_UpdateSettingsSection> {
 
   Future<void> _downloadUpdate() async {
     try {
-      final info = await downloadAppUpdate();
+      final info = await downloadAppUpdate(preferredSource: _selectedSource);
       if (!mounted) return;
       _updateInfo(info);
     } catch (_) {
@@ -530,8 +571,29 @@ class _UpdateSettingsSectionState extends State<_UpdateSettingsSection> {
     }
   }
 
+  Future<void> _cancelDownload() async {
+    try {
+      final info = await cancelAppUpdateDownload();
+      if (!mounted) return;
+      _updateInfo(info);
+    } catch (_) {
+      // Ignore cancel errors.
+    }
+  }
+
+  void _syncSelectedSourceFromInfo(AppUpdateInfo info) {
+    final nextSource = normalizeUpdateSource(info.updateSource);
+    if (nextSource != _selectedSource) {
+      _selectedSource = nextSource;
+      widget.onUpdateSourceChanged(nextSource, userInitiated: false);
+    }
+  }
+
   void _updateInfo(AppUpdateInfo info) {
-    setState(() => _info = info);
+    setState(() {
+      _info = info;
+      _syncSelectedSourceFromInfo(info);
+    });
     if (!const {'checking', 'downloading'}.contains(info.state)) {
       _pollTimer?.cancel();
       return;
@@ -543,7 +605,10 @@ class _UpdateSettingsSectionState extends State<_UpdateSettingsSection> {
       try {
         final next = await getAppUpdateStatus();
         if (!mounted) return;
-        setState(() => _info = next);
+        setState(() {
+          _info = next;
+          _syncSelectedSourceFromInfo(next);
+        });
         if (!const {'checking', 'downloading'}.contains(next.state)) {
           _pollTimer?.cancel();
         }
@@ -559,13 +624,19 @@ class _UpdateSettingsSectionState extends State<_UpdateSettingsSection> {
     final info = _info;
     if (_checking || info?.state == 'checking') return '正在检测更新…';
     if (info == null) return '正在读取更新状态…';
+    final sourceLabel = updateSourceDisplayName(info.effectiveSource);
+    final switchPrefix = info.switchedFrom != null
+        ? '（已自动切换并记住 $sourceLabel）'
+        : '';
     return switch (info.state) {
-      'available' => '发现 ${info.latestVersion}，等待你确认下载',
+      'available' => '发现 ${info.latestVersion}，等待你确认下载$switchPrefix',
       'downloading' =>
-        '正在下载 ${info.latestVersion} · ${info.progress.clamp(0, 100).round()}%',
-      'downloaded' => '${info.latestVersion} 已下载，可以立即安装',
-      'external' => '发现 ${info.latestVersion}，当前平台需前往 GitHub 更新',
-      'upToDate' => '当前已经是最新版本',
+        '正在从 $sourceLabel 下载 ${info.latestVersion} · ${info.progress.clamp(0, 100).round()}%',
+      'downloaded' => '${info.latestVersion} 已下载并校验完成，可以立即安装$switchPrefix',
+      'external' => info.effectiveSource == updateSourceCnb
+          ? '发现 ${info.latestVersion}，当前平台需前往 CNB.cool 更新$switchPrefix'
+          : '发现 ${info.latestVersion}，当前平台需前往 GitHub 更新$switchPrefix',
+      'upToDate' => '当前已经是最新版本$switchPrefix',
       'error' => info.message.isEmpty ? '检测更新失败，请稍后重试' : info.message,
       _ => '尚未检测更新',
     };
@@ -577,7 +648,9 @@ class _UpdateSettingsSectionState extends State<_UpdateSettingsSection> {
     final canInstall = info?.state == 'downloaded';
     final canDownload =
         info?.state == 'available' && info?.installSupported == true;
-    final openGitHub = info?.state == 'external';
+    final isDownloading = info?.state == 'downloading';
+    final openExternal = info?.state == 'external';
+    final isCnbActive = info?.effectiveSource == updateSourceCnb;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -586,44 +659,130 @@ class _UpdateSettingsSectionState extends State<_UpdateSettingsSection> {
           style: const TextStyle(fontWeight: FontWeight.w900),
         ),
         const SizedBox(height: 8),
+        DropdownButtonFormField<String>(
+          key: const ValueKey('settings-update-source'),
+          initialValue: _selectedSource,
+          isExpanded: true,
+          decoration: InputDecoration(
+            labelText: tr('更新源'),
+            helperText: tr('默认走 GitHub；失败时自动切换另一官方源并记住可用源'),
+            helperMaxLines: 2,
+            prefixIcon: const Icon(Icons.cloud_download_outlined),
+          ),
+          items: [
+            DropdownMenuItem(
+              value: updateSourceGitHub,
+              child: Text(
+                tr('GitHub 官方源（默认）'),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            DropdownMenuItem(
+              value: updateSourceCnb,
+              child: Text(
+                tr('CNB.cool 中国站镜像（免登录高速）'),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+          onChanged: (_checking || isDownloading)
+              ? null
+              : (value) {
+                  if (value != null) {
+                    unawaited(_changeUpdateSource(value));
+                  }
+                },
+        ),
+        const SizedBox(height: 10),
         ListTile(
           contentPadding: EdgeInsets.zero,
           leading: const Icon(Icons.system_update_alt),
           title: LText('浪白漫画字幕工坊 $_currentVersion'),
           subtitle: LText(_statusText),
-          trailing: FilledButton.icon(
-            onPressed: _checking
-                ? null
-                : canDownload
-                    ? _downloadUpdate
-                    : canInstall || openGitHub
-                        ? () => installOrOpenAppUpdate(info!)
-                        : _checkForUpdates,
-            icon: Icon(
-              canInstall
-                  ? Icons.restart_alt
-                  : canDownload
-                      ? Icons.download_outlined
-                      : openGitHub
-                          ? Icons.open_in_new
-                          : Icons.refresh,
-              size: 18,
-            ),
-            label: LText(
-              canInstall
-                  ? '安装并重启'
-                  : canDownload
-                      ? '下载更新'
-                      : openGitHub
-                          ? '前往 GitHub'
-                          : _checking
-                              ? '检测中'
-                              : '检测更新',
-            ),
-          ),
+          trailing: isDownloading
+              ? OutlinedButton.icon(
+                  onPressed: _cancelDownload,
+                  icon: const Icon(Icons.close, size: 18),
+                  label: LText('取消'),
+                )
+              : FilledButton.icon(
+                  onPressed: _checking
+                      ? null
+                      : canDownload
+                          ? _downloadUpdate
+                          : canInstall || openExternal
+                              ? () => installOrOpenAppUpdate(info!)
+                              : _checkForUpdates,
+                  icon: Icon(
+                    canInstall
+                        ? Icons.restart_alt
+                        : canDownload
+                            ? Icons.download_outlined
+                            : openExternal
+                                ? Icons.open_in_new
+                                : Icons.refresh,
+                    size: 18,
+                  ),
+                  label: LText(
+                    canInstall
+                        ? '安装并重启'
+                        : canDownload
+                            ? '下载更新'
+                            : openExternal
+                                ? (isCnbActive ? '前往 CNB.cool' : '前往 GitHub')
+                                : _checking
+                                    ? '检测中'
+                                    : '检测更新',
+                  ),
+                ),
         ),
+        const SizedBox(height: 4),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            OutlinedButton(
+              key: const ValueKey('settings-open-cnb-releases'),
+              onPressed: () => openUpdateReleasePage(source: updateSourceCnb),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.bolt_outlined, size: 16),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: LText(
+                      'CNB.cool 中国站免登录高速下载',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            OutlinedButton(
+              key: const ValueKey('settings-open-github-releases'),
+              onPressed: () =>
+                  openUpdateReleasePage(source: updateSourceGitHub),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.open_in_new, size: 16),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: LText(
+                      'GitHub Releases',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
         LText(
-          'Windows Setup 版可在软件内下载并安装；Portable 和其他平台会打开 GitHub Releases。',
+          'Windows Setup 版支持双源自动切换、SHA-512 校验与软件内更新；Portable 和其他平台会打开发行页。',
           style: const TextStyle(color: Colors.black54, fontSize: 12),
         ),
       ],

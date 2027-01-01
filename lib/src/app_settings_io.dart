@@ -35,6 +35,10 @@ bool _isValidSettingsJson(Object? decoded) {
   if (decoded.containsKey('exportNaming') && decoded['exportNaming'] is! Map) {
     return false;
   }
+  if (decoded.containsKey('updateSource') &&
+      decoded['updateSource'] is! String) {
+    return false;
+  }
   try {
     AppSettings.fromJson(decoded);
     return true;

@@ -387,6 +387,7 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
     final downloaded = info.state == 'downloaded';
     final available = info.state == 'available';
     final external = !info.installSupported || info.state == 'external';
+    final isCnb = info.effectiveSource == updateSourceCnb;
     final progress = info.progress.clamp(0, 100).round();
     final title = downloaded
         ? '新版本 ${info.latestVersion} 已准备完成'
@@ -398,7 +399,9 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
     final description = downloaded
         ? '点击后将关闭软件、安装更新并重新启动。项目数据不会被删除。'
         : external
-            ? '当前平台请前往 GitHub Releases 下载最新版本。'
+            ? (isCnb
+                ? '当前平台请前往 CNB.cool 中国站镜像免登录高速下载最新版本。'
+                : '当前平台请前往 GitHub Releases 下载最新版本。')
             : available
                 ? '检测完成。只有点击下载后才会获取安装包，不再启动即后台下载。'
                 : '安装包正在后台下载，完成后可以直接在软件内安装。';
@@ -423,7 +426,7 @@ class _ProjectHubScreenState extends State<ProjectHubScreen> {
                   ? '立即安装并重启'
                   : available
                       ? '下载更新'
-                      : '前往 GitHub 更新',
+                      : (isCnb ? '前往 CNB.cool 更新' : '前往 GitHub 更新'),
             ),
           )
         : LinearProgressIndicator(

@@ -18,7 +18,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
+      - name: Verify CNB mirror script and desktop updater tests
+        run: |
+          node --check scripts/sync-cnb-release.mjs
+          node --check desktop-shell/updater.js
+          node --test desktop-shell/updater.test.mjs
       - name: Read and verify app version
         id: version
         shell: bash
@@ -165,7 +170,7 @@ jobs:
           version: 9
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
       - name: Build Flutter web shell
         shell: pwsh
         run: |
@@ -203,6 +208,12 @@ jobs:
     needs: [android, linux, apple, web, windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -212,6 +223,30 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft --title "浪白漫画字幕工坊 $RELEASE_TAG" --generate-notes
+          mkdir -p .tmp
+          cat <<'EOF' > .tmp/release-header.md
+          ### 下载入口 / Downloads
+          - **GitHub Latest**：https://github.com/2786886095/langbai-manga-caption-studio/releases/latest
+          - **CNB.cool 中国站免登录高速镜像**：https://cnb.cool/langbai-studio/langbai-manga-caption-studio/-/releases/latest
+
+          > 软件内更新默认使用 GitHub；若直连受阻将自动切换至 CNB.cool 中国站镜像并记住可用源，所有安装包均严格执行白名单域名与 SHA-512 完整性校验。
+          EOF
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft --title "浪白漫画字幕工坊 $RELEASE_TAG" --notes-file .tmp/release-header.md --generate-notes
           find release-assets -maxdepth 1 -type f -print0 | xargs -0 gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body // ""' > .tmp/cnb-notes.md
+      - name: Mirror release tag and assets to CNB.cool
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REPO: langbai-studio/langbai-manga-caption-studio
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${CNB_TOKEN:-}" || { echo "CNB_TOKEN secret is not configured"; exit 1; }
+          git config http.postBuffer 524288000
+          git config http.version HTTP/1.1
+          git remote remove cnb 2>/dev/null || true
+          git remote add cnb "https://cnb:${CNB_TOKEN}@cnb.cool/${CNB_REPO}.git"
+          git push --force cnb "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          node scripts/sync-cnb-release.mjs "$RELEASE_TAG" --dir release-assets --title "浪白漫画字幕工坊 $RELEASE_TAG" --notes-file .tmp/cnb-notes.md

@@ -23,7 +23,7 @@
     "asar": true,
     "compression": "maximum",
     "directories": { "output": "dist" },
-    "files": ["main.js", "preload.js", "mcp-bridge.js", "mcp-server.js", "package.json", "web/**", "assets/**"],
+    "files": ["main.js", "preload.js", "updater.js", "mcp-bridge.js", "mcp-server.js", "package.json", "web/**", "assets/**"],
     "publish": [
       {
         "provider": "github",

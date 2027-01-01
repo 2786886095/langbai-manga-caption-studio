@@ -7,6 +7,15 @@ import 'models.dart' show TextSizeMode, TextStyleLimits;
 import 'app_settings_io.dart'
     if (dart.library.js_interop) 'app_settings_web.dart' as implementation;
 
+const updateSourceGitHub = 'github';
+const updateSourceCnb = 'cnb';
+
+String normalizeUpdateSource(Object? raw) {
+  return raw?.toString().trim().toLowerCase() == updateSourceCnb
+      ? updateSourceCnb
+      : updateSourceGitHub;
+}
+
 class AppSettings {
   const AppSettings({
     this.exportDirectory = '',
@@ -17,6 +26,7 @@ class AppSettings {
     this.defaultManualFontSize = 34,
     this.aiBubblePolicy = const AiBubblePolicy(),
     this.exportNaming = const ExportNamingSettings(),
+    this.updateSource = updateSourceGitHub,
   });
 
   final String exportDirectory;
@@ -29,6 +39,7 @@ class AppSettings {
   final double defaultManualFontSize;
   final AiBubblePolicy aiBubblePolicy;
   final ExportNamingSettings exportNaming;
+  final String updateSource;
 
   AppSettings copyWith({
     String? exportDirectory,
@@ -39,6 +50,7 @@ class AppSettings {
     double? defaultManualFontSize,
     AiBubblePolicy? aiBubblePolicy,
     ExportNamingSettings? exportNaming,
+    String? updateSource,
   }) =>
       AppSettings(
         exportDirectory: exportDirectory ?? this.exportDirectory,
@@ -51,6 +63,9 @@ class AppSettings {
             : _readManualFontSize(defaultManualFontSize),
         aiBubblePolicy: aiBubblePolicy ?? this.aiBubblePolicy,
         exportNaming: exportNaming ?? this.exportNaming,
+        updateSource: updateSource == null
+            ? this.updateSource
+            : normalizeUpdateSource(updateSource),
       );
 
   factory AppSettings.fromJson(Map<String, dynamic> json) => AppSettings(
@@ -84,6 +99,7 @@ class AppSettings {
                     Map<String, dynamic>.from(json['exportNaming'] as Map),
                   )
                 : const ExportNamingSettings(),
+        updateSource: normalizeUpdateSource(json['updateSource']),
       );
 
   Map<String, Object?> toJson() => {
@@ -93,6 +109,7 @@ class AppSettings {
         'languageCode': languageCode,
         'defaultTextSizeMode': defaultTextSizeMode.name,
         'defaultManualFontSize': defaultManualFontSize,
+        'updateSource': normalizeUpdateSource(updateSource),
         if (aiBubblePolicy.isCustomized)
           'aiBubblePolicy': aiBubblePolicy.toJson(),
         if (exportNaming.isCustomized) 'exportNaming': exportNaming.toJson(),
